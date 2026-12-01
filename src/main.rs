@@ -4,13 +4,18 @@ mod analytics;
 mod archive;
 mod config;
 mod fs_ops;
+mod gdrive;
+mod network;
 mod preview;
+mod updater;
 mod win_shell;
 
 use notify::{Config as NotifyConfig, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,8 +23,8 @@ use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::{Icon, WindowBuilder};
-use wry::{WebContext, WebViewBuilder};
 use wry::http::{Request, Response, StatusCode, header};
+use wry::{DragDropEvent, WebContext, WebViewBuilder};
 
 const INDEX_HTML: &[u8] = include_bytes!("../ui/index.html");
 const STYLES_CSS: &[u8] = include_bytes!("../ui/styles.css");
@@ -27,6 +32,11 @@ const APP_JS: &[u8] = include_bytes!("../ui/app.js");
 const FONT_UNBOUNDED: &[u8] = include_bytes!("../assets/fonts/unbounded.ttf");
 const FONT_ONEST: &[u8] = include_bytes!("../assets/fonts/onest.ttf");
 const ICON_PNG: &[u8] = include_bytes!("../assets/rika.png");
+const RICO_EASTER_JPG: &[u8] = include_bytes!("../assets/rico_easter.jpg");
+
+const MAX_LOCAL_IMAGE_BYTES: u64 = 32 * 1024 * 1024; // 32 MB
+const APP_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'";
+const SVG_SANDBOX_CSP: &str = "default-src 'none'; sandbox";
 
 #[derive(Debug)]
 enum UserEvent {
@@ -37,7 +47,15 @@ enum UserEvent {
         payload: Value,
     },
     FsChanged(String),
+    UpdaterState(Value),
     WindowAction(String),
+    OsDragDrop {
+        kind: String,
+        paths: Vec<String>,
+        x: i32,
+        y: i32,
+    },
+    ExitApp,
 }
 
 #[derive(Debug, Deserialize)]
@@ -51,17 +69,54 @@ struct RpcIncoming {
 #[derive(Serialize)]
 struct BootstrapPayload {
     config: config::RikaConfig,
+    config_path: String,
     drives: Vec<fs_ops::DriveInfo>,
     system_folders: Vec<fs_ops::SystemFolder>,
+    user_home: Option<fs_ops::UserHomeInfo>,
     installed_apps: Vec<win_shell::InstalledApp>,
     has_winrar: bool,
+    has_7zip_cli: bool,
+    has_rar: bool,
+    has_7z: bool,
+    has_rclone: bool,
+    network_drives: Vec<network::MappedNetworkDrive>,
+    available_letters: Vec<String>,
+    cloud_env: network::CloudEnvironment,
+    win_light_theme: bool,
+    win_accent_hue: Option<f32>,
     initial_path: String,
+    gdrive_status: gdrive::GDrivePublicStatus,
+    updater_state: updater::UpdaterState,
+    default_fm_status: win_shell::DefaultFileManagerStatus,
+    app_version: String,
 }
 
 struct DirWatchState {
     watcher: Option<RecommendedWatcher>,
     watched_path: String,
-    last_emit: Instant,
+    generation: Arc<AtomicU64>,
+}
+
+struct SharedState {
+    cfg: Arc<Mutex<config::RikaConfig>>,
+    gdrive: Arc<Mutex<gdrive::GDriveAuthConfig>>,
+    watch: Arc<Mutex<DirWatchState>>,
+    active_dirs: Arc<Mutex<Vec<PathBuf>>>,
+    updater: Arc<updater::UpdaterManager>,
+    search_gen: Arc<AtomicU64>,
+}
+
+impl Clone for SharedState {
+    fn clone(&self) -> Self {
+        Self {
+            cfg: Arc::clone(&self.cfg),
+            gdrive: Arc::clone(&self.gdrive),
+            watch: Arc::clone(&self.watch),
+            active_dirs: Arc::clone(&self.active_dirs),
+            updater: Arc::clone(&self.updater),
+            search_gen: Arc::clone(&self.search_gen),
+        }
+    }
 }
 
 fn load_window_icon() -> Option<Icon> {
@@ -83,40 +138,147 @@ fn load_window_icon() -> Option<Icon> {
     Icon::from_rgba(rgba, info.width, info.height).ok()
 }
 
-fn guess_mime(path: &Path) -> &'static str {
-    match path
+fn allowed_image_mime(path: &Path) -> Option<(&'static str, bool)> {
+    let ext = path
         .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase()
-        .as_str()
-    {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "bmp" => "image/bmp",
-        "svg" => "image/svg+xml",
-        "ico" => "image/x-icon",
-        "avif" => "image/avif",
-        _ => "application/octet-stream",
+        .and_then(|e| e.to_str())?
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some(("image/png", false)),
+        "jpg" | "jpeg" => Some(("image/jpeg", false)),
+        "webp" => Some(("image/webp", false)),
+        "gif" => Some(("image/gif", false)),
+        "bmp" => Some(("image/bmp", false)),
+        "ico" => Some(("image/x-icon", false)),
+        "avif" => Some(("image/avif", false)),
+        "svg" => Some(("image/svg+xml", true)),
+        _ => None,
     }
 }
 
-fn handle_custom_protocol(req: Request<Vec<u8>>) -> Response<std::borrow::Cow<'static, [u8]>> {
+fn record_active_dir(active_dirs: &Arc<Mutex<Vec<PathBuf>>>, dir: &str) {
+    if dir.is_empty() || dir.starts_with("__") {
+        return;
+    }
+    if let Ok(canon) = std::fs::canonicalize(dir)
+        && let Ok(mut list) = active_dirs.lock()
+    {
+        list.retain(|p| p != &canon);
+        list.push(canon);
+        if list.len() > 16 {
+            let excess = list.len() - 16;
+            list.drain(0..excess);
+        }
+    }
+}
+
+fn is_local_drive_path(canon: &Path) -> bool {
+    let s = canon.to_string_lossy();
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let b = stripped.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\'
+}
+
+fn is_allowed_local_image(
+    canon_file: &Path,
+    cfg_state: &Arc<Mutex<config::RikaConfig>>,
+    active_dirs: &Arc<Mutex<Vec<PathBuf>>>,
+) -> bool {
+    // Explicit match against configured wallpaper path
+    let configured_bg = cfg_state
+        .lock()
+        .ok()
+        .and_then(|g| g.bg_photo_path.clone())
+        .and_then(|p| std::fs::canonicalize(p).ok());
+    if let Some(ref bg) = configured_bg
+        && bg == canon_file
+    {
+        return true;
+    }
+
+    // Never serve anything from Rika's config directory (config.json / gdrive.dpapi / backups)
+    if let Ok(cfg_dir_canon) = std::fs::canonicalize(config::config_dir())
+        && canon_file.starts_with(&cfg_dir_canon)
+    {
+        return false;
+    }
+
+    // Allow images inside actively browsed directories (including UNC/network folders the user opened)
+    if let Ok(dirs) = active_dirs.lock()
+        && dirs.iter().any(|d| canon_file.starts_with(d))
+    {
+        return true;
+    }
+
+    // Allow images on local user drives (never arbitrary UNC paths that weren't opened)
+    is_local_drive_path(canon_file)
+}
+
+fn build_response(
+    status: StatusCode,
+    mime: &str,
+    body: Cow<'static, [u8]>,
+    csp: Option<&str>,
+    nosniff: bool,
+) -> Response<Cow<'static, [u8]>> {
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CACHE_CONTROL, "no-cache");
+    if let Some(policy) = csp {
+        builder = builder.header("Content-Security-Policy", policy);
+    }
+    if nosniff {
+        builder = builder.header("X-Content-Type-Options", "nosniff");
+    }
+    builder
+        .body(body)
+        .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"Response build error".as_slice())))
+}
+
+fn handle_custom_protocol(
+    req: Request<Vec<u8>>,
+    cfg_state: &Arc<Mutex<config::RikaConfig>>,
+    active_dirs: &Arc<Mutex<Vec<PathBuf>>>,
+) -> Response<Cow<'static, [u8]>> {
     let uri = req.uri();
     let path = uri.path();
 
-    let (status, mime, body): (StatusCode, &str, std::borrow::Cow<'static, [u8]>) = match path {
-        "/" | "/index.html" => (StatusCode::OK, "text/html; charset=utf-8", INDEX_HTML.into()),
-        "/styles.css" => (StatusCode::OK, "text/css; charset=utf-8", STYLES_CSS.into()),
-        "/app.js" => (
+    match path {
+        "/" | "/index.html" => build_response(
+            StatusCode::OK,
+            "text/html; charset=utf-8",
+            INDEX_HTML.into(),
+            Some(APP_CSP),
+            true,
+        ),
+        "/styles.css" => build_response(
+            StatusCode::OK,
+            "text/css; charset=utf-8",
+            STYLES_CSS.into(),
+            None,
+            true,
+        ),
+        "/app.js" => build_response(
             StatusCode::OK,
             "application/javascript; charset=utf-8",
             APP_JS.into(),
+            None,
+            true,
         ),
-        "/fonts/unbounded.ttf" => (StatusCode::OK, "font/ttf", FONT_UNBOUNDED.into()),
-        "/fonts/onest.ttf" => (StatusCode::OK, "font/ttf", FONT_ONEST.into()),
+        "/fonts/unbounded.ttf" => {
+            build_response(StatusCode::OK, "font/ttf", FONT_UNBOUNDED.into(), None, true)
+        }
+        "/fonts/onest.ttf" => {
+            build_response(StatusCode::OK, "font/ttf", FONT_ONEST.into(), None, true)
+        }
+        "/assets/rico.jpg" => build_response(
+            StatusCode::OK,
+            "image/jpeg",
+            RICO_EASTER_JPG.into(),
+            None,
+            true,
+        ),
         "/local-file" => {
             let query = uri.query().unwrap_or("");
             let file_path = query
@@ -129,50 +291,180 @@ fn handle_custom_protocol(req: Request<Vec<u8>>) -> Response<std::borrow::Cow<'s
                 })
                 .unwrap_or_default();
 
+            if file_path.is_empty() || file_path.contains('\0') {
+                return build_response(
+                    StatusCode::BAD_REQUEST,
+                    "text/plain",
+                    b"Bad path".as_slice().into(),
+                    None,
+                    true,
+                );
+            }
+
             let p = Path::new(&file_path);
-            if !file_path.is_empty() && p.is_file() {
-                match std::fs::read(p) {
-                    Ok(bytes) => (StatusCode::OK, guess_mime(p), bytes.into()),
-                    Err(_) => (StatusCode::NOT_FOUND, "text/plain", b"Not found".as_slice().into()),
-                }
-            } else {
-                (StatusCode::NOT_FOUND, "text/plain", b"Not found".as_slice().into())
+            let Some((mime, is_svg)) = allowed_image_mime(p) else {
+                return build_response(
+                    StatusCode::FORBIDDEN,
+                    "text/plain",
+                    b"Unsupported file type".as_slice().into(),
+                    None,
+                    true,
+                );
+            };
+
+            let Ok(canon) = std::fs::canonicalize(p) else {
+                return build_response(
+                    StatusCode::NOT_FOUND,
+                    "text/plain",
+                    b"Not found".as_slice().into(),
+                    None,
+                    true,
+                );
+            };
+
+            if !is_allowed_local_image(&canon, cfg_state, active_dirs) {
+                return build_response(
+                    StatusCode::FORBIDDEN,
+                    "text/plain",
+                    b"Access denied".as_slice().into(),
+                    None,
+                    true,
+                );
+            }
+
+            let Ok(meta) = std::fs::metadata(&canon) else {
+                return build_response(
+                    StatusCode::NOT_FOUND,
+                    "text/plain",
+                    b"Not found".as_slice().into(),
+                    None,
+                    true,
+                );
+            };
+            if !meta.is_file() {
+                return build_response(
+                    StatusCode::NOT_FOUND,
+                    "text/plain",
+                    b"Not a file".as_slice().into(),
+                    None,
+                    true,
+                );
+            }
+            if meta.len() > MAX_LOCAL_IMAGE_BYTES {
+                return build_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "text/plain",
+                    b"Image too large (>32 MB)".as_slice().into(),
+                    None,
+                    true,
+                );
+            }
+
+            match std::fs::read(&canon) {
+                Ok(bytes) => build_response(
+                    StatusCode::OK,
+                    mime,
+                    bytes.into(),
+                    if is_svg { Some(SVG_SANDBOX_CSP) } else { None },
+                    true,
+                ),
+                Err(_) => build_response(
+                    StatusCode::NOT_FOUND,
+                    "text/plain",
+                    b"Read error".as_slice().into(),
+                    None,
+                    true,
+                ),
             }
         }
-        _ => (StatusCode::NOT_FOUND, "text/plain", b"404".as_slice().into()),
-    };
-
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, mime)
-        .header(header::CACHE_CONTROL, "no-cache")
-        .body(body)
-        .unwrap()
+        _ => build_response(
+            StatusCode::NOT_FOUND,
+            "text/plain",
+            b"404".as_slice().into(),
+            None,
+            true,
+        ),
+    }
 }
 
-fn resolve_initial_path(cfg: &config::RikaConfig) -> String {
-    if let Some(arg) = std::env::args().nth(1) {
-        let p = PathBuf::from(&arg);
-        if p.is_dir() {
-            return arg;
-        }
-        if let Some(parent) = p.parent()
-            && parent.is_dir()
-        {
-            return parent.to_string_lossy().into_owned();
-        }
+fn normalize_cli_path_arg(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    if let Some(last) = &cfg.last_path
-        && (last == "__PC__" || Path::new(last).is_dir())
+    // Windows Explorer "This PC" shell CLSID
+    if trimmed.eq_ignore_ascii_case("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")
+        || trimmed.eq_ignore_ascii_case("shell:MyComputerFolder")
     {
-        return last.clone();
+        return Some("__PC__".to_string());
     }
-    if Path::new(r"E:\Projects").is_dir() {
-        return r"E:\Projects".to_string();
+    // Handle Windows "%1" quoting edge case on drive roots like `C:"` -> `C:\`
+    let cleaned = if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        format!("{trimmed}\\")
+    } else {
+        trimmed.to_string()
+    };
+    let p = PathBuf::from(&cleaned);
+    if p.is_dir() {
+        return Some(cleaned);
+    }
+    if let Some(parent) = p.parent()
+        && parent.is_dir()
+    {
+        return Some(parent.to_string_lossy().into_owned());
+    }
+    None
+}
+
+fn resolve_initial_path(cfg: &config::RikaConfig, gdrive_connected: bool) -> String {
+    if let Some(arg) = std::env::args().nth(1)
+        && let Some(resolved) = normalize_cli_path_arg(&arg)
+    {
+        return resolved;
+    }
+    if cfg.startup_mode == "pc" {
+        return "__PC__".to_string();
+    }
+    if cfg.startup_mode == "home"
+        && let Some(h) = dirs::home_dir()
+    {
+        return h.to_string_lossy().into_owned();
+    }
+    if let Some(last) = &cfg.last_path {
+        if last == "__PC__" {
+            return last.clone();
+        }
+        if (last == "__GDRIVE__" || last.starts_with("__GDRIVE__/")) && gdrive_connected {
+            return last.clone();
+        }
+        if !last.starts_with("__") && Path::new(last).is_dir() {
+            return last.clone();
+        }
     }
     dirs::home_dir()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| r"C:\".to_string())
+}
+
+fn is_virtual_path(path: &str) -> bool {
+    path.is_empty()
+        || path == "__PC__"
+        || path == "__SETTINGS__"
+        || path == "__GDRIVE__"
+        || path.starts_with("__GDRIVE__/")
+}
+
+fn stop_watcher(watch_state: &Arc<Mutex<DirWatchState>>) {
+    let old = {
+        let Ok(mut guard) = watch_state.lock() else {
+            return;
+        };
+        guard.watched_path.clear();
+        guard.generation.fetch_add(1, Ordering::SeqCst);
+        guard.watcher.take()
+    };
+    // Drop watcher strictly OUTSIDE mutex to eliminate AB-BA deadlock
+    drop(old);
 }
 
 fn update_watcher(
@@ -180,33 +472,51 @@ fn update_watcher(
     proxy: &EventLoopProxy<UserEvent>,
     new_path: &str,
 ) {
-    let mut guard = match watch_state.lock() {
-        Ok(g) => g,
-        Err(_) => return,
-    };
-    if guard.watched_path == new_path {
+    if is_virtual_path(new_path) || !Path::new(new_path).is_dir() {
+        stop_watcher(watch_state);
         return;
     }
-    guard.watcher = None;
-    guard.watched_path.clear();
 
-    if new_path == "__PC__" || !Path::new(new_path).is_dir() {
-        return;
-    }
+    let (old_watcher, gen_arc, my_gen) = {
+        let Ok(mut guard) = watch_state.lock() else {
+            return;
+        };
+        if guard.watched_path == new_path {
+            return;
+        }
+        guard.watched_path.clear();
+        let next_gen = guard.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let old = guard.watcher.take();
+        (old, Arc::clone(&guard.generation), next_gen)
+    };
+    // Drop previous watcher OUTSIDE the mutex!
+    drop(old_watcher);
 
     let watched_owned = new_path.to_string();
     let proxy_clone = proxy.clone();
-    let ws_clone = Arc::clone(watch_state);
+    let debounce_pending = Arc::new(AtomicBool::new(false));
 
     let watcher = RecommendedWatcher::new(
         move |res: notify::Result<notify::Event>| {
-            if res.is_ok() {
-                if let Ok(mut st) = ws_clone.lock() {
-                    if st.last_emit.elapsed() >= Duration::from_millis(260) {
-                        st.last_emit = Instant::now();
-                        let _ = proxy_clone.send_event(UserEvent::FsChanged(watched_owned.clone()));
+            if res.is_err() || gen_arc.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
+            // Trailing-edge debounce: coalesces rapid bursts and guarantees final refresh
+            if debounce_pending
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                let flag = Arc::clone(&debounce_pending);
+                let g = Arc::clone(&gen_arc);
+                let p = proxy_clone.clone();
+                let path_emit = watched_owned.clone();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(240));
+                    flag.store(false, Ordering::SeqCst);
+                    if g.load(Ordering::SeqCst) == my_gen {
+                        let _ = p.send_event(UserEvent::FsChanged(path_emit));
                     }
-                }
+                });
             }
         },
         NotifyConfig::default(),
@@ -215,17 +525,30 @@ fn update_watcher(
     if let Ok(mut w) = watcher
         && w.watch(Path::new(new_path), RecursiveMode::NonRecursive).is_ok()
     {
-        guard.watcher = Some(w);
-        guard.watched_path = new_path.to_string();
+        let Ok(mut guard) = watch_state.lock() else {
+            return;
+        };
+        // Only install if no newer navigation superseded us while starting watcher
+        if guard.generation.load(Ordering::SeqCst) == my_gen {
+            guard.watcher = Some(w);
+            guard.watched_path = new_path.to_string();
+        }
     }
 }
 
-fn dispatch_rpc(
-    req: RpcIncoming,
-    proxy: EventLoopProxy<UserEvent>,
-    cfg_state: Arc<Mutex<config::RikaConfig>>,
-    watch_state: Arc<Mutex<DirWatchState>>,
+fn commit_gdrive_update(
+    gdrive_state: &Arc<Mutex<gdrive::GDriveAuthConfig>>,
+    updated: gdrive::GDriveAuthConfig,
 ) {
+    if let Ok(mut guard) = gdrive_state.lock()
+        && guard.connected
+    {
+        *guard = updated;
+        let _ = gdrive::save_credentials(&guard);
+    }
+}
+
+fn dispatch_rpc(req: RpcIncoming, proxy: EventLoopProxy<UserEvent>, state: SharedState) {
     // Fast window controls on main thread
     if matches!(
         req.method.as_str(),
@@ -243,39 +566,178 @@ fn dispatch_rpc(
     thread::spawn(move || {
         let result: Result<Value, String> = match req.method.as_str() {
             "bootstrap" => {
-                let cfg = cfg_state.lock().map(|g| g.clone()).unwrap_or_default();
-                let initial_path = resolve_initial_path(&cfg);
+                let cfg = state.cfg.lock().map(|g| g.clone()).unwrap_or_default();
+                let gd_status = state
+                    .gdrive
+                    .lock()
+                    .map(|g| g.to_public_status())
+                    .unwrap_or_default();
+                let initial_path = resolve_initial_path(&cfg, gd_status.connected);
+                record_active_dir(&state.active_dirs, &initial_path);
+
+                let has_winrar = win_shell::has_winrar();
+                let has_7zip_cli = archive::has_7zip_cli();
+                let cloud_env = network::detect_cloud_environment_fast();
+                let has_rclone = cloud_env.has_rclone;
+
                 let payload = BootstrapPayload {
                     config: cfg,
-                    drives: fs_ops::list_drives(),
+                    config_path: config::config_path().to_string_lossy().into_owned(),
+                    drives: fs_ops::list_drives_fast(),
                     system_folders: fs_ops::list_system_folders(),
+                    user_home: fs_ops::get_user_home(),
                     installed_apps: win_shell::detect_installed_apps(),
-                    has_winrar: win_shell::has_winrar(),
+                    has_winrar,
+                    has_7zip_cli,
+                    has_rar: has_winrar,
+                    has_7z: has_7zip_cli,
+                    has_rclone,
+                    network_drives: Vec::new(), // loaded asynchronously by list_network_and_cloud
+                    available_letters: network::available_drive_letters(),
+                    cloud_env,
+                    win_light_theme: network::detect_windows_light_theme(),
+                    win_accent_hue: network::detect_windows_accent_hue(),
                     initial_path,
+                    gdrive_status: gd_status,
+                    updater_state: state.updater.get_state(),
+                    default_fm_status: win_shell::get_default_file_manager_status(),
+                    app_version: env!("CARGO_PKG_VERSION").to_string(),
                 };
                 serde_json::to_value(payload).map_err(|e| e.to_string())
             }
             "list_drives" => serde_json::to_value(fs_ops::list_drives()).map_err(|e| e.to_string()),
+            "list_network_and_cloud" => {
+                let payload = json!({
+                    "drives": fs_ops::list_drives(),
+                    "network_drives": network::list_mapped_network_drives(),
+                    "available_letters": network::available_drive_letters(),
+                    "cloud_env": network::detect_cloud_environment(),
+                });
+                Ok(payload)
+            }
+            "map_network_drive" => {
+                let letter = req.params["letter"].as_str().unwrap_or("AUTO");
+                let remote = req.params["remote"].as_str().unwrap_or("");
+                let username = req.params["username"].as_str().unwrap_or("");
+                let password = req.params["password"].as_str().unwrap_or("");
+                let persistent = req.params["persistent"].as_bool().unwrap_or(true);
+                network::map_network_drive(letter, remote, username, password, persistent)
+                    .map(|p| json!({ "path": p }))
+            }
+            "disconnect_network_drive" => {
+                let letter = req.params["letter"].as_str().unwrap_or("");
+                network::disconnect_network_drive(letter).map(|_| json!(null))
+            }
+            "pick_folder" => {
+                let title = req.params["title"].as_str().unwrap_or("Выберите папку");
+                Ok(json!({ "path": network::pick_folder(title) }))
+            }
+            "launch_gdrive_desktop" => network::launch_gdrive_desktop().map(|_| json!(null)),
+            "rclone_mount_drive" => {
+                let remote = req.params["remote"].as_str().unwrap_or("");
+                let letter = req.params["letter"].as_str().unwrap_or("G:");
+                network::rclone_mount_drive(remote, letter).map(|p| json!({ "path": p }))
+            }
+            "open_recycle_bin" => network::open_recycle_bin().map(|_| json!(null)),
+            "open_url" => {
+                let url = req.params["url"].as_str().unwrap_or("");
+                win_shell::open_url(url).map(|_| json!(null))
+            }
+            "default_fm_status" => serde_json::to_value(win_shell::get_default_file_manager_status())
+                .map_err(|e| e.to_string()),
+            "set_default_file_manager" => {
+                let enable = req.params["enable"].as_bool().unwrap_or(false);
+                win_shell::set_default_file_manager(enable)
+                    .and_then(|st| serde_json::to_value(st).map_err(|e| e.to_string()))
+            }
+            "search_dir" => {
+                let path = req.params["path"].as_str().unwrap_or("");
+                if path != "__PC__" && is_virtual_path(path) {
+                    Ok(json!([]))
+                } else {
+                    let query = req.params["query"].as_str().unwrap_or("");
+                    let show_hidden = req.params["show_hidden"].as_bool().unwrap_or(false);
+                    let case_sensitive = req.params["case_sensitive"].as_bool().unwrap_or(false);
+                    let my_gen = state.search_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    fs_ops::search_directory_cancelable(
+                        path,
+                        query,
+                        show_hidden,
+                        case_sensitive,
+                        &state.search_gen,
+                        my_gen,
+                    )
+                    .and_then(|res| serde_json::to_value(res).map_err(|e| e.to_string()))
+                }
+            }
+            "export_config" => {
+                let cfg = state.cfg.lock().map(|g| g.clone()).unwrap_or_default();
+                config::export_config_to_file(&cfg).map(|p| json!({ "path": p }))
+            }
+            "import_config" => config::import_config_from_file().and_then(|opt| match opt {
+                Some(new_cfg) => {
+                    if let Ok(mut g) = state.cfg.lock() {
+                        *g = new_cfg.clone();
+                        config::save_config(&g)?;
+                    }
+                    serde_json::to_value(new_cfg).map_err(|e| e.to_string())
+                }
+                None => Ok(json!(null)),
+            }),
+            "reset_config" => {
+                let def = config::RikaConfig::default();
+                match state.cfg.lock() {
+                    Ok(mut g) => {
+                        *g = def.clone();
+                        config::save_config(&g)
+                            .and_then(|_| serde_json::to_value(def).map_err(|e| e.to_string()))
+                    }
+                    Err(_) => Err("Ошибка блокировки конфига".to_string()),
+                }
+            }
+            "save_config" => match config::parse_and_migrate_value(req.params) {
+                Ok(migrated) => match state.cfg.lock() {
+                    Ok(mut g) => {
+                        *g = migrated.config;
+                        config::save_config(&g).map(|_| json!(null))
+                    }
+                    Err(_) => Err("Ошибка блокировки конфига".to_string()),
+                },
+                Err(e) => Err(format!("Некорректный конфиг: {e}")),
+            },
+            "unwatch" => {
+                stop_watcher(&state.watch);
+                Ok(json!(null))
+            }
             "read_dir" => {
                 let path = req.params["path"].as_str().unwrap_or("");
                 let show_hidden = req.params["show_hidden"].as_bool().unwrap_or(false);
                 let watch = req.params["watch"].as_bool().unwrap_or(true);
                 if watch {
-                    update_watcher(&watch_state, &proxy, path);
+                    update_watcher(&state.watch, &proxy, path);
                 }
+                record_active_dir(&state.active_dirs, path);
                 fs_ops::read_directory(path, show_hidden)
                     .and_then(|d| serde_json::to_value(d).map_err(|e| e.to_string()))
             }
             "read_preview" => {
                 let path = req.params["path"].as_str().unwrap_or("");
-                preview::read_file_preview(path)
-                    .and_then(|p| serde_json::to_value(p).map_err(|e| e.to_string()))
+                if is_virtual_path(path) {
+                    Err("Предпросмотр недоступен для виртуальных путей".into())
+                } else {
+                    preview::read_file_preview(path)
+                        .and_then(|p| serde_json::to_value(p).map_err(|e| e.to_string()))
+                }
             }
             "analyze_properties" => {
                 let path = req.params["path"].as_str().unwrap_or("");
-                let sha = req.params["sha256"].as_bool().unwrap_or(false);
-                analytics::analyze_properties(path, sha)
-                    .and_then(|p| serde_json::to_value(p).map_err(|e| e.to_string()))
+                if is_virtual_path(path) {
+                    Err("Анализ свойств недоступен для виртуальных путей".into())
+                } else {
+                    let sha = req.params["sha256"].as_bool().unwrap_or(false);
+                    analytics::analyze_properties(path, sha)
+                        .and_then(|p| serde_json::to_value(p).map_err(|e| e.to_string()))
+                }
             }
             "compute_sha256" => {
                 let path = req.params["path"].as_str().unwrap_or("");
@@ -298,38 +760,44 @@ fn dispatch_rpc(
                 fs_ops::rename_item(old_path, new_name).map(|p| json!({ "path": p }))
             }
             "delete_items" => {
-                let paths: Vec<String> = serde_json::from_value(req.params["paths"].clone())
-                    .unwrap_or_default();
+                let paths: Vec<String> =
+                    serde_json::from_value(req.params["paths"].clone()).unwrap_or_default();
                 fs_ops::delete_to_trash(&paths).map(|n| json!({ "count": n }))
             }
             "copy_or_move" => {
-                let sources: Vec<String> = serde_json::from_value(req.params["sources"].clone())
-                    .unwrap_or_default();
+                let sources: Vec<String> =
+                    serde_json::from_value(req.params["sources"].clone()).unwrap_or_default();
                 let target_dir = req.params["target_dir"].as_str().unwrap_or("");
                 let is_move = req.params["is_move"].as_bool().unwrap_or(false);
                 fs_ops::copy_or_move_items(&sources, target_dir, is_move)
                     .map(|created| json!({ "created": created }))
             }
             "duplicate_items" => {
-                let paths: Vec<String> = serde_json::from_value(req.params["paths"].clone())
-                    .unwrap_or_default();
+                let paths: Vec<String> =
+                    serde_json::from_value(req.params["paths"].clone()).unwrap_or_default();
                 fs_ops::duplicate_items(&paths).map(|created| json!({ "created": created }))
             }
             "move_to_new_folder" => {
-                let paths: Vec<String> = serde_json::from_value(req.params["paths"].clone())
-                    .unwrap_or_default();
+                let paths: Vec<String> =
+                    serde_json::from_value(req.params["paths"].clone()).unwrap_or_default();
                 let parent = req.params["parent"].as_str().unwrap_or("");
                 fs_ops::move_to_new_folder(&paths, parent).map(|folder| json!({ "folder": folder }))
             }
             "compress_zip" => {
-                let sources: Vec<String> = serde_json::from_value(req.params["sources"].clone())
-                    .unwrap_or_default();
+                let sources: Vec<String> =
+                    serde_json::from_value(req.params["sources"].clone()).unwrap_or_default();
                 let target_dir = req.params["target_dir"].as_str().unwrap_or("");
                 archive::compress_zip(&sources, target_dir).map(|p| json!({ "path": p }))
             }
+            "compress_7z" => {
+                let sources: Vec<String> =
+                    serde_json::from_value(req.params["sources"].clone()).unwrap_or_default();
+                let target_dir = req.params["target_dir"].as_str().unwrap_or("");
+                archive::compress_7z(&sources, target_dir).map(|p| json!({ "path": p }))
+            }
             "compress_rar" => {
-                let sources: Vec<String> = serde_json::from_value(req.params["sources"].clone())
-                    .unwrap_or_default();
+                let sources: Vec<String> =
+                    serde_json::from_value(req.params["sources"].clone()).unwrap_or_default();
                 let target_dir = req.params["target_dir"].as_str().unwrap_or("");
                 archive::compress_rar(&sources, target_dir).map(|p| json!({ "path": p }))
             }
@@ -372,25 +840,174 @@ fn dispatch_rpc(
                 win_shell::clipboard_set_text(text).map(|_| json!(null))
             }
             "clipboard_set_files" => {
-                let paths: Vec<String> = serde_json::from_value(req.params["paths"].clone())
-                    .unwrap_or_default();
+                let paths: Vec<String> =
+                    serde_json::from_value(req.params["paths"].clone()).unwrap_or_default();
                 let is_cut = req.params["is_cut"].as_bool().unwrap_or(false);
                 win_shell::clipboard_set_files(&paths, is_cut).map(|_| json!(null))
             }
             "clipboard_get_files" => win_shell::clipboard_get_files()
                 .and_then(|c| serde_json::to_value(c).map_err(|e| e.to_string())),
             "pick_bg_photo" => Ok(json!({ "path": win_shell::pick_background_photo() })),
-            "save_config" => {
-                match serde_json::from_value::<config::RikaConfig>(req.params) {
-                    Ok(new_cfg) => {
-                        if let Ok(mut g) = cfg_state.lock() {
-                            *g = new_cfg.clone();
-                        }
-                        config::save_config(&new_cfg).map(|_| json!(null))
+
+            // Google Drive IPC (DPAPI encrypted, returns sanitized GDrivePublicStatus only)
+            "gdrive_status" => {
+                let status = state
+                    .gdrive
+                    .lock()
+                    .map(|g| g.to_public_status())
+                    .unwrap_or_default();
+                serde_json::to_value(status).map_err(|e| e.to_string())
+            }
+            "gdrive_connect_token" => {
+                let token = req.params["token"].as_str().unwrap_or("");
+                gdrive::connect_with_access_token(token).and_then(|auth| {
+                    let public = auth.to_public_status();
+                    if let Ok(mut g) = state.gdrive.lock() {
+                        *g = auth;
+                        gdrive::save_credentials(&g)?;
                     }
-                    Err(e) => Err(format!("Некорректный конфиг: {e}")),
+                    serde_json::to_value(public).map_err(|e| e.to_string())
+                })
+            }
+            "gdrive_connect_oauth" => {
+                let cid = req.params["client_id"].as_str().unwrap_or("");
+                let csec = req.params["client_secret"].as_str().unwrap_or("");
+                gdrive::connect_with_oauth(cid, csec).and_then(|auth| {
+                    let public = auth.to_public_status();
+                    if let Ok(mut g) = state.gdrive.lock() {
+                        *g = auth;
+                        gdrive::save_credentials(&g)?;
+                    }
+                    serde_json::to_value(public).map_err(|e| e.to_string())
+                })
+            }
+            "gdrive_disconnect" => {
+                let def = gdrive::GDriveAuthConfig::default();
+                let public = def.to_public_status();
+                if let Ok(mut g) = state.gdrive.lock() {
+                    *g = def;
+                    let _ = gdrive::clear_credentials();
+                }
+                serde_json::to_value(public).map_err(|e| e.to_string())
+            }
+            "gdrive_list" => {
+                stop_watcher(&state.watch);
+                let folder_id = req.params["folder_id"].as_str().unwrap_or("root");
+                let search_q = req.params["query"].as_str();
+                let mut auth = state.gdrive.lock().map(|g| g.clone()).unwrap_or_default();
+                let res = gdrive::list_folder(&mut auth, folder_id, search_q);
+                if res.is_ok() {
+                    commit_gdrive_update(&state.gdrive, auth);
+                }
+                res.and_then(|l| serde_json::to_value(l).map_err(|e| e.to_string()))
+            }
+            "gdrive_upload" => {
+                let paths: Vec<String> =
+                    serde_json::from_value(req.params["paths"].clone()).unwrap_or_default();
+                let folder_id = req.params["folder_id"].as_str().unwrap_or("root");
+                let mut auth = state.gdrive.lock().map(|g| g.clone()).unwrap_or_default();
+                let res = gdrive::upload_items(&mut auth, &paths, folder_id);
+                if res.is_ok() {
+                    commit_gdrive_update(&state.gdrive, auth);
+                }
+                res.map(|count| json!({ "count": count }))
+            }
+            "gdrive_pick_and_upload" => {
+                let folder_id = req.params["folder_id"].as_str().unwrap_or("root");
+                let paths = gdrive::pick_files_to_upload();
+                if paths.is_empty() {
+                    Ok(json!({ "count": 0 }))
+                } else {
+                    let mut auth = state.gdrive.lock().map(|g| g.clone()).unwrap_or_default();
+                    let res = gdrive::upload_items(&mut auth, &paths, folder_id);
+                    if res.is_ok() {
+                        commit_gdrive_update(&state.gdrive, auth);
+                    }
+                    res.map(|count| json!({ "count": count }))
                 }
             }
+            "gdrive_download" => {
+                let file_id = req.params["file_id"].as_str().unwrap_or("");
+                let name = req.params["name"].as_str().unwrap_or("file");
+                let mime_type = req.params["mime_type"].as_str().unwrap_or("");
+                let dest_dir = req.params["dest_dir"].as_str();
+                let mut auth = state.gdrive.lock().map(|g| g.clone()).unwrap_or_default();
+                let res = gdrive::download_file(&mut auth, file_id, name, mime_type, dest_dir);
+                if res.is_ok() {
+                    commit_gdrive_update(&state.gdrive, auth);
+                }
+                res.map(|p| json!({ "path": p }))
+            }
+            "gdrive_create_folder" => {
+                let parent_id = req.params["parent_id"].as_str().unwrap_or("root");
+                let name = req.params["name"].as_str().unwrap_or("Новая папка");
+                let mut auth = state.gdrive.lock().map(|g| g.clone()).unwrap_or_default();
+                let res = gdrive::create_folder(&mut auth, parent_id, name);
+                if res.is_ok() {
+                    commit_gdrive_update(&state.gdrive, auth);
+                }
+                res.map(|id| json!({ "id": id }))
+            }
+            "gdrive_rename" => {
+                let file_id = req.params["file_id"].as_str().unwrap_or("");
+                let new_name = req.params["new_name"].as_str().unwrap_or("");
+                let mut auth = state.gdrive.lock().map(|g| g.clone()).unwrap_or_default();
+                let res = gdrive::rename_item(&mut auth, file_id, new_name);
+                if res.is_ok() {
+                    commit_gdrive_update(&state.gdrive, auth);
+                }
+                res.map(|_| json!(null))
+            }
+            "gdrive_move" => {
+                let file_id = req.params["file_id"].as_str().unwrap_or("");
+                let target_folder_id = req.params["target_folder_id"].as_str().unwrap_or("root");
+                let mut auth = state.gdrive.lock().map(|g| g.clone()).unwrap_or_default();
+                let res = gdrive::move_file(&mut auth, file_id, target_folder_id);
+                if res.is_ok() {
+                    commit_gdrive_update(&state.gdrive, auth);
+                }
+                res.map(|_| json!(null))
+            }
+            "gdrive_delete" => {
+                let ids: Vec<String> =
+                    serde_json::from_value(req.params["ids"].clone()).unwrap_or_default();
+                let mut auth = state.gdrive.lock().map(|g| g.clone()).unwrap_or_default();
+                let res = gdrive::delete_items(&mut auth, &ids);
+                if res.is_ok() {
+                    commit_gdrive_update(&state.gdrive, auth);
+                }
+                res.map(|count| json!({ "count": count }))
+            }
+
+            // GitHub Releases Auto-Updater IPC
+            "updater_get_state" => {
+                serde_json::to_value(state.updater.get_state()).map_err(|e| e.to_string())
+            }
+            "updater_check" => {
+                let manual = req.params["manual"].as_bool().unwrap_or(true);
+                state
+                    .updater
+                    .check_for_updates(manual)
+                    .and_then(|st| serde_json::to_value(st).map_err(|e| e.to_string()))
+            }
+            "updater_download" => state
+                .updater
+                .download_update()
+                .and_then(|st| serde_json::to_value(st).map_err(|e| e.to_string())),
+            "updater_cancel" => {
+                serde_json::to_value(state.updater.cancel_download()).map_err(|e| e.to_string())
+            }
+            "updater_install" => state.updater.install_update().map(|should_exit| {
+                if should_exit {
+                    let exit_proxy = proxy.clone();
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(150));
+                        let _ = exit_proxy.send_event(UserEvent::ExitApp);
+                    });
+                }
+                json!({ "restarting": should_exit })
+            }),
+
             other => Err(format!("Неизвестная команда: {other}")),
         };
 
@@ -407,16 +1024,68 @@ fn dispatch_rpc(
     });
 }
 
+fn spawn_update_scheduler(
+    cfg_state: Arc<Mutex<config::RikaConfig>>,
+    updater_mgr: Arc<updater::UpdaterManager>,
+) {
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(12));
+        loop {
+            let (auto_check, auto_download) = cfg_state
+                .lock()
+                .map(|g| (g.auto_check_updates, g.auto_download_updates))
+                .unwrap_or((true, false));
+
+            if auto_check
+                && let Ok(st) = updater_mgr.check_for_updates(false)
+                && st.status == "available"
+                && auto_download
+                && st.can_self_update
+            {
+                let _ = updater_mgr.download_update();
+            }
+
+            thread::sleep(Duration::from_secs(4 * 60 * 60));
+        }
+    });
+}
+
 fn main() -> wry::Result<()> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    let cfg_state = Arc::new(Mutex::new(config::load_config()));
+    let (loaded_cfg, legacy_gdrive_json) = config::load_config();
+    let loaded_gdrive = match legacy_gdrive_json {
+        Some(v) => gdrive::migrate_legacy_credentials(v),
+        None => gdrive::load_credentials(),
+    };
+
+    let cfg_state = Arc::new(Mutex::new(loaded_cfg));
+    let gdrive_state = Arc::new(Mutex::new(loaded_gdrive));
     let watch_state = Arc::new(Mutex::new(DirWatchState {
         watcher: None,
         watched_path: String::new(),
-        last_emit: Instant::now() - Duration::from_secs(5),
+        generation: Arc::new(AtomicU64::new(0)),
     }));
+    let active_dirs = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+
+    let updater_proxy = proxy.clone();
+    let updater_mgr = Arc::new(updater::UpdaterManager::new(Arc::new(move |st| {
+        if let Ok(val) = serde_json::to_value(st) {
+            let _ = updater_proxy.send_event(UserEvent::UpdaterState(val));
+        }
+    })));
+
+    spawn_update_scheduler(Arc::clone(&cfg_state), Arc::clone(&updater_mgr));
+
+    let shared_state = SharedState {
+        cfg: Arc::clone(&cfg_state),
+        gdrive: Arc::clone(&gdrive_state),
+        watch: Arc::clone(&watch_state),
+        active_dirs: Arc::clone(&active_dirs),
+        updater: Arc::clone(&updater_mgr),
+        search_gen: Arc::new(AtomicU64::new(0)),
+    };
 
     let mut win_builder = WindowBuilder::new()
         .with_title("Rika")
@@ -437,14 +1106,83 @@ fn main() -> wry::Result<()> {
     let _ = std::fs::create_dir_all(&wv_data_dir);
     let mut web_context = WebContext::new(Some(wv_data_dir));
 
+    let proto_cfg = Arc::clone(&cfg_state);
+    let proto_dirs = Arc::clone(&active_dirs);
     let ipc_proxy = proxy.clone();
+    let dnd_proxy = proxy.clone();
+    let last_dnd_over = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
+
     let webview = WebViewBuilder::with_web_context(&mut web_context)
         .with_background_color((20, 19, 26, 255))
         .with_custom_protocol("rika".into(), move |_id, request| {
-            handle_custom_protocol(request)
+            handle_custom_protocol(request, &proto_cfg, &proto_dirs)
         })
         .with_ipc_handler(move |msg| {
             let _ = ipc_proxy.send_event(UserEvent::RpcRequest(msg.body().to_string()));
+        })
+        .with_drag_drop_handler(move |ev| {
+            match ev {
+                DragDropEvent::Enter { paths, position } => {
+                    let ps = paths
+                        .into_iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                    let _ = dnd_proxy.send_event(UserEvent::OsDragDrop {
+                        kind: "enter".into(),
+                        paths: ps,
+                        x: position.0,
+                        y: position.1,
+                    });
+                }
+                DragDropEvent::Over { position } => {
+                    // Throttle Over events to <= 10 Hz so WebView isn't flooded per mouse pixel
+                    let should_emit = last_dnd_over
+                        .lock()
+                        .map(|mut t| {
+                            if t.elapsed() >= Duration::from_millis(100) {
+                                *t = Instant::now();
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if should_emit {
+                        let _ = dnd_proxy.send_event(UserEvent::OsDragDrop {
+                            kind: "over".into(),
+                            paths: Vec::new(),
+                            x: position.0,
+                            y: position.1,
+                        });
+                    }
+                }
+                DragDropEvent::Drop { paths, position } => {
+                    let ps = paths
+                        .into_iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                    let _ = dnd_proxy.send_event(UserEvent::OsDragDrop {
+                        kind: "drop".into(),
+                        paths: ps,
+                        x: position.0,
+                        y: position.1,
+                    });
+                }
+                DragDropEvent::Leave => {
+                    let _ = dnd_proxy.send_event(UserEvent::OsDragDrop {
+                        kind: "leave".into(),
+                        paths: Vec::new(),
+                        x: 0,
+                        y: 0,
+                    });
+                }
+                _ => {}
+            }
+            true
+        })
+        .with_back_forward_navigation_gestures(false)
+        .with_navigation_handler(|url| {
+            url.starts_with("http://rika.localhost/") || url.starts_with("rika://")
         })
         .with_url("http://rika.localhost/")
         .build(&window)?;
@@ -456,17 +1194,15 @@ fn main() -> wry::Result<()> {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
-            } => {
+            }
+            | Event::UserEvent(UserEvent::ExitApp) => {
+                stop_watcher(&shared_state.watch);
+                network::cleanup_rclone_mounts();
                 *control_flow = ControlFlow::Exit;
             }
             Event::UserEvent(UserEvent::RpcRequest(raw)) => {
                 if let Ok(req) = serde_json::from_str::<RpcIncoming>(&raw) {
-                    dispatch_rpc(
-                        req,
-                        proxy.clone(),
-                        Arc::clone(&cfg_state),
-                        Arc::clone(&watch_state),
-                    );
+                    dispatch_rpc(req, proxy.clone(), shared_state.clone());
                 }
             }
             Event::UserEvent(UserEvent::RpcResponse { id, ok, payload }) => {
@@ -476,7 +1212,20 @@ fn main() -> wry::Result<()> {
             }
             Event::UserEvent(UserEvent::FsChanged(path)) => {
                 let p_json = serde_json::to_string(&path).unwrap_or_else(|_| "\"\"".into());
-                let script = format!("window.__rikaFsChanged && window.__rikaFsChanged({p_json});");
+                let script =
+                    format!("window.__rikaFsChanged && window.__rikaFsChanged({p_json});");
+                let _ = webview.evaluate_script(&script);
+            }
+            Event::UserEvent(UserEvent::UpdaterState(val)) => {
+                let detail = val.to_string();
+                let script = format!(
+                    "window.dispatchEvent(new CustomEvent('rika:update', {{ detail: {detail} }}));"
+                );
+                let _ = webview.evaluate_script(&script);
+            }
+            Event::UserEvent(UserEvent::OsDragDrop { kind, paths, x, y }) => {
+                let payload = json!({ "kind": kind, "paths": paths, "x": x, "y": y }).to_string();
+                let script = format!("window.__rikaOsDrop && window.__rikaOsDrop({payload});");
                 let _ = webview.evaluate_script(&script);
             }
             Event::UserEvent(UserEvent::WindowAction(act)) => match act.as_str() {
@@ -485,10 +1234,46 @@ fn main() -> wry::Result<()> {
                 }
                 "win_minimize" => window.set_minimized(true),
                 "win_maximize" => window.set_maximized(!window.is_maximized()),
-                "win_close" => *control_flow = ControlFlow::Exit,
+                "win_close" => {
+                    stop_watcher(&shared_state.watch);
+                    network::cleanup_rclone_mounts();
+                    *control_flow = ControlFlow::Exit;
+                }
                 _ => {}
             },
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_local_file_mime_allowlist_and_svg_sandbox() {
+        assert_eq!(allowed_image_mime(Path::new("photo.png")), Some(("image/png", false)));
+        assert_eq!(allowed_image_mime(Path::new("pic.WEBP")), Some(("image/webp", false)));
+        assert_eq!(allowed_image_mime(Path::new("icon.svg")), Some(("image/svg+xml", true)));
+
+        // Non-image / sensitive files MUST be rejected
+        assert_eq!(allowed_image_mime(Path::new("config.json")), None);
+        assert_eq!(allowed_image_mime(Path::new("gdrive.dpapi")), None);
+        assert_eq!(allowed_image_mime(Path::new("id_rsa")), None);
+        assert_eq!(allowed_image_mime(Path::new("payload.html")), None);
+        assert_eq!(allowed_image_mime(Path::new("app.exe")), None);
+    }
+
+    #[test]
+    fn test_resolve_initial_path_respects_gdrive_and_avoids_hardcoded_projects() {
+        let mut cfg = config::RikaConfig::default();
+        cfg.startup_mode = "last".to_string();
+        cfg.last_path = Some("__GDRIVE__/root".to_string());
+        assert_eq!(resolve_initial_path(&cfg, true), "__GDRIVE__/root");
+        // If disconnected, should not open __GDRIVE__
+        assert_ne!(resolve_initial_path(&cfg, false), "__GDRIVE__/root");
+
+        cfg.startup_mode = "pc".to_string();
+        assert_eq!(resolve_initial_path(&cfg, false), "__PC__");
+    }
 }

@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="ru" data-theme="dark" data-has-bg="0">
+<html lang="ru" data-theme="dark" data-surface-tone="tonal" data-sidebar-tone="match" data-accent-neutral="0" data-warm="0" data-has-bg="0" data-bg-scope="window" data-density="normal" data-font="rika">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -8,16 +8,16 @@
 </head>
 <body>
   <div class="rika-app" id="rikaApp" tabindex="0">
-    <!-- Custom User Background Photo + GPU Blur Layer (Zero CPU at idle) -->
+    <!-- Unified Window-Scope Background Photo + GPU Blur Layer -->
     <div class="bg-photo-host" id="bgPhotoHost" aria-hidden="true">
       <img class="bg-photo-img" id="bgPhotoImg" alt="">
       <div class="bg-photo-veil"></div>
     </div>
 
-    <!-- Main UI Foreground -->
-    <div class="rika-fg">
+    <!-- Main UI Foreground (Grid-Aligned Shell) -->
+    <div class="rika-fg" id="rikaFg">
       <header class="win-titlebar" id="winTitlebar"></header>
-      <div class="top-ribbon" id="topRibbon"></div>
+      <div class="tabs-ribbon" id="topRibbon"></div>
       <main class="workspace" id="workspace"></main>
       <footer class="win-statusbar" id="winStatusbar"></footer>
     </div>
@@ -27,13 +27,15 @@
       <span id="snackbarMsg"></span>
     </div>
 
-    <!-- Modal Backdrop (Properties Charts / Appearance Settings / New Folder) -->
+    <!-- Modal Backdrop (Properties / Network & Google Drive / New Folder / Rico) -->
     <div class="rika-modal-backdrop" id="modalBackdrop"></div>
   </div>
 
-  <!-- Custom Split-Island Context Menu + Marquee Box -->
+  <!-- Custom Split-Island Context Menu + Marquee Box + Drag Ghost + OS Drop -->
   <div class="ctx-menu" id="ctxMenu" role="menu"></div>
   <div class="marquee-rect" id="marqueeRect"></div>
+  <div class="drag-ghost" id="dragGhost"></div>
+  <div class="os-drop-overlay" id="osDropOverlay"><div class="os-drop-card" id="osDropCard"></div></div>
 
   <script src="/app.js"></script>
 </body>

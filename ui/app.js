@@ -2,7 +2,7 @@
   'use strict';
 
   /* =====================================================================
-     RUST IPC BRIDGE
+     RUST IPC BRIDGE & EVENT LISTENERS
      ===================================================================== */
   let reqSeq = 1;
   const pending = new Map();
@@ -30,30 +30,124 @@
     fsWatchTimer = setTimeout(() => refreshCurrentDir(true), 220);
   };
 
+  let lastOsDropKey = '';
+  window.__rikaOsDrop = async (ev) => {
+    const overlay = document.getElementById('osDropOverlay');
+    const card = document.getElementById('osDropCard');
+    if (!overlay || !card) return;
+    if (ev.kind === 'leave') {
+      overlay.classList.remove('show');
+      lastOsDropKey = '';
+      return;
+    }
+    const cur = currentPath();
+    if (cur === '__SETTINGS__' || cur === '__PC__') {
+      if (ev.kind === 'drop') {
+        overlay.classList.remove('show');
+        lastOsDropKey = '';
+        showToast('Откройте папку или Google Диск для перетаскивания файлов');
+      }
+      return;
+    }
+    if (ev.kind === 'enter' || ev.kind === 'over') {
+      const isCloud = isGDrivePath(cur);
+      const label = isCloud
+        ? `Загрузить в Google Диск (${baseNameOf(cur)})`
+        : `Копировать в «${baseNameOf(cur)}»`;
+      const key = (isCloud ? 'gd:' : 'fs:') + label;
+      if (key !== lastOsDropKey) {
+        lastOsDropKey = key;
+        card.innerHTML = `${isCloud ? ICONS.gdrive : ICONS.upload} <span>${escapeHtml(label)}</span>`;
+      }
+      if (!overlay.classList.contains('show')) overlay.classList.add('show');
+      return;
+    }
+    if (ev.kind === 'drop') {
+      overlay.classList.remove('show');
+      lastOsDropKey = '';
+      const paths = ev.paths || [];
+      if (!paths.length) return;
+      if (isGDrivePath(cur)) {
+        const fid = gdriveFolderIdOf(cur);
+        showToast(`Загружаем в Google Диск (${paths.length})…`);
+        try {
+          const res = await rika('gdrive_upload', { paths, folder_id: fid });
+          showToast(`Загружено на Google Диск: ${res.count}`);
+          await refreshCurrentDir(true);
+        } catch (err) { showToast(err.message); }
+      } else {
+        try {
+          const res = await rika('copy_or_move', { sources: paths, target_dir: cur, is_move: false });
+          state.selected = new Set(res.created || []);
+          showToast(`Скопировано в папку: ${(res.created || []).length}`);
+          await refreshCurrentDir(true);
+        } catch (err) { showToast(err.message); }
+      }
+    }
+  };
+
+  window.addEventListener('rika:update', (e) => {
+    if (!e || !e.detail) return;
+    state.updater = { ...state.updater, ...e.detail };
+    if (state.updater.current_version) state.appVersion = state.updater.current_version;
+    updateUpdaterUiLive();
+  });
+
   /* =====================================================================
-     SVG LOGO (05 · Слои-спринт) & MATERIAL SYMBOLS ICONS
+     CONSTANTS: LOGO, M3E ACCENT PRESETS (5x2 WITH WINDOWS), CLEAN SVGS
      ===================================================================== */
   const RIKA_LOGO_SVG = `<svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
-    <path d="M7 18C7 13.58 10.58 10 15 10H24C26 10 27.9 11 29 12.6L30.8 15.2H43C47.42 15.2 51 18.78 51 23.2V37C51 41.42 47.42 45 43 45H15C10.58 45 7 41.42 7 37V18Z" fill="var(--primary-container)"/>
-    <path d="M13 26C13 21.58 16.58 18 21 18H30C32 18 33.9 19 35 20.6L36.8 23.2H49C53.42 23.2 57 26.78 57 31.2V46C57 50.42 53.42 54 49 54H21C16.58 54 13 50.42 13 46V26Z" fill="var(--primary)"/>
-    <path d="M31 32L39 38.5L31 45" stroke="var(--on-primary)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="12" y="18.4" width="48.8" height="31.1" rx="3.4" fill="var(--logo-back)"/>
+    <rect x="9.4" y="20.8" width="48.8" height="31.3" rx="3.6" fill="var(--logo-front)"/>
+    <path d="M12.43 13.59 Q14.05 12.41 15.67 13.59 L22.53 18.57 Q24.15 19.75 23.53 21.65 L20.91 29.71 Q20.29 31.61 18.29 31.61 L9.81 31.61 Q7.81 31.61 7.20 29.71 L4.58 21.65 Q3.96 19.75 5.58 18.57 Z" fill="var(--logo-badge)"/>
   </svg>`;
+
+  const ACCENT_PRESETS = [
+    { id: 'indigo',   label: 'Индиго',  hue: 272, hex: '#7C8CF8', neutral: false },
+    { id: 'blue',     label: 'Синий',   hue: 242, hex: '#5CA4FA', neutral: false },
+    { id: 'teal',     label: 'Бирюза',  hue: 190, hex: '#2CC5B8', neutral: false },
+    { id: 'green',    label: 'Изумруд', hue: 148, hex: '#4DC47E', neutral: false },
+    { id: 'amber',    label: 'Янтарь',  hue: 72,  hex: '#E6A832', neutral: false },
+    { id: 'coral',    label: 'Коралл',  hue: 38,  hex: '#EC7B52', neutral: false },
+    { id: 'rose',     label: 'Малина',  hue: 350, hex: '#EC6492', neutral: false },
+    { id: 'purple',   label: 'Сирень',  hue: 304, hex: '#B874F4', neutral: false },
+    { id: 'graphite', label: 'Графит',  hue: 260, hex: '#8C8E96', neutral: true  }
+  ];
 
   const ICONS = {
     folder: `<svg class="ico-fill" viewBox="0 0 24 24"><path d="M4 20q-.825 0-1.412-.587T2 18V6q0-.825.588-1.412T4 4h5.175q.4 0 .763.15t.637.425L12 6h8q.825 0 1.413.588T22 8v10q0 .825-.587 1.413T20 20z"/></svg>`,
     folderOpen: `<svg class="ico" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v1H3z"/><path d="M3 10h18l-1.5 8.5a2 2 0 0 1-2 1.5H6.5a2 2 0 0 1-2-1.5z"/></svg>`,
-    folderTab: `<svg class="ico" viewBox="0 0 24 24"><path d="M4 19a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5l2 2h9a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2z"/><path d="M12 11v4m-2-2h4"/></svg>`,
     fileCode: `<svg class="ico" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="m10 13-2 2 2 2m4-4 2 2-2 2"/></svg>`,
     fileText: `<svg class="ico" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 17h4"/></svg>`,
-    fileJson: `<svg class="ico" viewBox="0 0 24 24"><path d="M8 4c-1.5 0-2 1-2 2.5V9c0 1.2-.8 2-2 2 1.2 0 2 .8 2 2v2.5C6 17 6.5 18 8 18m8-14c1.5 0 2 1 2 2.5V9c0 1.2.8 2 2 2-1.2 0-2 .8-2 2v2.5c0 1.5-.5 2.5-2 2.5"/></svg>`,
+    fileJson: `<svg class="ico" viewBox="0 0 24 24"><path d="M8 5c-1.5 0-2 1-2 2.5V10c0 1.2-.8 2-2 2 1.2 0 2 .8 2 2v2.5C6 18 6.5 19 8 19m8-14c1.5 0 2 1 2 2.5V10c0 1.2.8 2 2 2-1.2 0-2 .8-2 2v2.5c0 1.5-.5 2.5-2 2.5"/></svg>`,
     fileArchive: `<svg class="ico" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M12 4v16M10 8h2m0 3h2m-4 3h2"/></svg>`,
     fileImage: `<svg class="ico" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="1.5"/><path d="m21 16-5-5-6 6-2-2-5 5"/></svg>`,
     fileMusic: `<svg class="ico" viewBox="0 0 24 24"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></svg>`,
     fileVideo: `<svg class="ico" viewBox="0 0 24 24"><rect x="3" y="5" width="14" height="14" rx="2.5"/><path d="m17 10 4-2.5v9L17 14z"/></svg>`,
     desktop: `<svg class="ico" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2.5"/><path d="M8 20h8M12 16v4"/></svg>`,
-    download: `<svg class="ico" viewBox="0 0 24 24"><path d="M12 4v11m0 0-4-4m4 4 4-4M4 19h16"/></svg>`,
-    docs: `<svg class="ico" viewBox="0 0 24 24"><path d="M6 3h9l5 5v13a1 1 0 0 1-1 1H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M14 3v5h5M8 13h8M8 17h5"/></svg>`,
-    pin: `<svg class="ico" viewBox="0 0 24 24"><path d="M12 17v5M9 4h6l1 6 2 2v2H6v-2l2-2z"/></svg>`,
+    download: `<svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v8m0 0-3-3m3 3 3-3"/></svg>`,
+    docs: `<svg class="ico" viewBox="0 0 24 24"><path d="M6 3h9l5 5v11a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M14 3v5h5M8 13h8M8 17h5"/></svg>`,
+    home: `<svg class="ico" viewBox="0 0 24 24"><path d="m3 11 9-7.5 9 7.5"/><path d="M5 9.5V19a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 19V9.5"/></svg>`,
+    user: `<svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5"/></svg>`,
+    drive: `<svg class="ico" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="3"/><path d="M7 15h.01M11 15h6"/></svg>`,
+    pc: `<svg class="ico" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2.5"/><path d="M8 20h8M12 17v3"/></svg>`,
+    globe: `<svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>`,
+    cloud: `<svg class="ico" viewBox="0 0 24 24"><path d="M7.5 18.5h10a4 4 0 0 0 .8-7.9A5.5 5.5 0 0 0 7.6 8.8 4.2 4.2 0 0 0 7.5 18.5z"/></svg>`,
+    gdrive: `<svg style="width:16px;height:16px;display:block;flex-shrink:0" viewBox="0 0 24 24"><path fill="#4285F4" d="M7.7 19.5h11.6l3.2-5.5H10.9z"/><path fill="#FBBC05" d="M15.6 3.5H8.9l6.7 11.5h6.7z"/><path fill="#34A853" d="M8.9 3.5 2.2 15l3.3 5.5L12.2 9z"/></svg>`,
+    onedrive: `<svg style="width:16px;height:16px;display:block;flex-shrink:0" viewBox="0 0 24 24"><path fill="#38BDF8" d="M9.8 18h8.7a3.6 3.6 0 0 0 .5-7.1A5.2 5.2 0 0 0 9.1 9.1a3.9 3.9 0 0 0 .7 8.9z"/></svg>`,
+    sidebar: `<svg class="ico" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M9 4v16"/></svg>`,
+    refresh: `<svg class="ico" viewBox="0 0 24 24"><path d="M20.5 12a8.5 8.5 0 1 1-2.49-6.01"/><path d="M20.5 4v5.5H15"/></svg>`,
+    upload: `<svg class="ico" viewBox="0 0 24 24"><path d="M12 16V4m0 0-4.5 4.5M12 4l4.5 4.5M4 20h16"/></svg>`,
+    settings: `<svg class="ico" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>`,
+    contrast: `<svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 3v18a9 9 0 0 0 0-18z" fill="currentColor"/></svg>`,
+    droplet: `<svg class="ico" viewBox="0 0 24 24"><path d="M12 3.5 6.5 11a6.5 6.5 0 1 0 11 0z"/></svg>`,
+    font: `<svg class="ico" viewBox="0 0 24 24"><path d="M5 18 10 6l5 12M6.8 14h6.4M16 12h4m-2-2v8"/></svg>`,
+    power: `<svg class="ico" viewBox="0 0 24 24"><path d="M12 3v8M7 6.3A8 8 0 1 0 17 6.3"/></svg>`,
+    bolt: `<svg class="ico" viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7z"/></svg>`,
+    menuBox: `<svg class="ico" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 9h8M8 13h8M8 17h5"/></svg>`,
+    columns: `<svg class="ico" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M9 4v16M15 4v16"/></svg>`,
+    clock: `<svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>`,
+    pin: `<svg class="ico" viewBox="0 0 24 24"><path d="M12 16v5M9 3h6l1 6 2 2v2H6v-2l2-2z"/></svg>`,
     pinFill: `<svg class="ico-fill" viewBox="0 0 24 24"><path d="M16 4v5.5l2 2V13h-5v7l-1 1-1-1v-7H6v-1.5l2-2V4H7V2h10v2z"/></svg>`,
     back: `<svg class="ico" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg>`,
     forward: `<svg class="ico" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>`,
@@ -68,13 +162,13 @@
     eye: `<svg class="ico" viewBox="0 0 24 24"><path d="M2 12s3.8-6 10-6 10 6 10 6-3.8 6-10 6-10-6-10-6z"/><circle cx="12" cy="12" r="2.8"/></svg>`,
     split: `<svg class="ico" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M12 4v16"/></svg>`,
     cut: `<svg class="ico" viewBox="0 0 24 24"><circle cx="6.5" cy="6.5" r="2.5"/><circle cx="6.5" cy="17.5" r="2.5"/><path d="M20 5 8.5 15.5M14.5 14.5 20 19M8.5 8.5 12 12"/></svg>`,
-    copy: `<svg class="ico" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2.5"/><path d="M6 15H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v1"/></svg>`,
+    copy: `<svg class="ico" viewBox="0 0 24 24"><rect x="9.5" y="9.5" width="11" height="11" rx="2.5"/><path d="M6.5 15.5H5.5a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v1"/></svg>`,
     paste: `<svg class="ico" viewBox="0 0 24 24"><path d="M9 4h6a1 1 0 0 1 1 1v2H8V5a1 1 0 0 1 1-1z"/><path d="M8 6H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-2"/></svg>`,
-    trash: `<svg class="ico" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>`,
-    rename: `<svg class="ico" viewBox="0 0 24 24"><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4z"/></svg>`,
+    trash: `<svg class="ico" viewBox="0 0 24 24"><path d="M4 6.5h16M10 10.5v6M14 10.5v6M6 6.5l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 6.5V4.5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>`,
+    rename: `<svg class="ico" viewBox="0 0 24 24"><path d="M16.5 4a2.1 2.1 0 0 1 3 3L8.5 18l-4 1 1-4z"/></svg>`,
     newWindow: `<svg class="ico" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4 10 14"/><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/></svg>`,
     apps: `<svg class="ico" viewBox="0 0 24 24"><rect x="4" y="4" width="6" height="6" rx="1.5"/><rect x="14" y="4" width="6" height="6" rx="1.5"/><rect x="4" y="14" width="6" height="6" rx="1.5"/><rect x="14" y="14" width="6" height="6" rx="1.5"/></svg>`,
-    shelf: `<svg class="ico" viewBox="0 0 24 24"><path d="M4 13v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/><path d="M3 13h5l2 2.5h4l2-2.5h5"/><path d="M12 4v7m0 0-3-3m3 3 3-3"/></svg>`,
+    shelf: `<svg class="ico" viewBox="0 0 24 24"><path d="M4 12.5v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/><path d="M3 12.5h5l2 2.5h4l2-2.5h5"/><path d="M12 4.5v7m0 0-3-3m3 3 3-3"/></svg>`,
     link: `<svg class="ico" viewBox="0 0 24 24"><path d="M10 13a4.5 4.5 0 0 0 6.4 0l2.2-2.2a4.5 4.5 0 0 0-6.4-6.4L11 5.6"/><path d="M14 11a4.5 4.5 0 0 0-6.4 0l-2.2 2.2a4.5 4.5 0 0 0 6.4 6.4l1.2-1.2"/></svg>`,
     explorer: `<svg class="ico" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M3 10h18M9 10v9"/></svg>`,
     terminal: `<svg class="ico" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m5 0h5"/></svg>`,
@@ -83,59 +177,145 @@
     chart: `<svg class="ico" viewBox="0 0 24 24"><path d="M21 12A9 9 0 1 1 12 3v9z"/><path d="M15.5 3.7A9 9 0 0 1 20.3 8.5L15.5 11z"/></svg>`,
     sort: `<svg class="ico" viewBox="0 0 24 24"><path d="M4 7h16M7 12h10M10 17h4"/></svg>`,
     palette: `<svg class="ico" viewBox="0 0 24 24"><path d="M12 3a9 9 0 0 0 0 18h1.5a2.5 2.5 0 0 0 0-5H13a1.5 1.5 0 0 1 0-3h3.5A4.5 4.5 0 0 0 21 8.5C21 5.46 16.97 3 12 3z"/><circle cx="7.5" cy="10.5" r="1"/><circle cx="10.5" cy="7.5" r="1"/><circle cx="15.5" cy="8.5" r="1"/></svg>`,
+    update: `<svg class="ico" viewBox="0 0 24 24"><path d="M12 3v11m0 0-4-4m4 4 4-4"/><path d="M4 17v1a3 3 0 0 0 3 3h10a3 3 0 0 0 3-3v-1"/></svg>`,
+    check: `<svg class="ico" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>`,
+    external: `<svg class="ico" viewBox="0 0 24 24"><path d="M14 5h5v5M19 5l-9 9"/><path d="M17 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h5"/></svg>`,
+    penguin: `<svg class="ico" viewBox="0 0 24 24"><path d="M7 14c0-5 2-10 5-10s5 5 5 10c0 3.5-2 6-5 6s-5-2.5-5-6z"/><path d="M9.5 14.5c0-2.5 1-4.5 2.5-4.5s2.5 2 2.5 4.5c0 2-1 3.5-2.5 3.5s-2.5-1.5-2.5-3.5z"/><path d="M11 8.5h2l-1 1.5z"/><path d="M7 12l-2.5 2.5M17 12l2.5 2.5M9 20l-1.5 1M15 20l1.5 1"/></svg>`,
+    kaboom: `<svg class="ico" viewBox="0 0 24 24"><path d="m12 2 2.2 5.4L20 6l-3.2 4.8L22 13l-5.6 1.6L18 20l-5.2-2.8L9 22l-.6-5.8L3 15l4.4-3.8L5 6l5.4 2.2z"/></svg>`,
     close: `<svg class="ico" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg>`,
     min: `<svg class="ico" viewBox="0 0 24 24"><path d="M6 12h12"/></svg>`,
     max: `<svg class="ico" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>`
   };
 
   /* =====================================================================
-     APPLICATION STATE
+     APPLICATION STATE (CLEAN SCHEMA SYNCED WITH src/config.rs)
      ===================================================================== */
   const state = {
     config: {
       theme: 'dark',
+      surface_tone: 'tonal',
+      accent_mode: 'preset',
+      accent_preset: 'indigo',
       hue: 272,
+      custom_hex: '#7C8CF8',
+      sidebar_tone: 'match',
+      sidebar_style: 'modern',
+      sidebar_width: 256,
+      sidebar_collapsed: false,
+      bg_photo_path: null,
+      bg_scope: 'window',
+      bg_blur: 16,
+      bg_dim: 32,
+      surface_opacity: 82,
+      font_family: 'rika',
+      ui_scale: 100,
+      list_density: 'normal',
+      auto_check_updates: true,
+      auto_download_updates: false,
+      one_tab_per_folder: false,
+      ctrl_t_mode: 'pc',
+      last_tab_action: 'close',
+      show_recycle_bin: true,
+      startup_mode: 'last',
       view_mode: 'list',
       sort_by: 'name',
       sort_asc: true,
+      folders_placement: 'before',
       smart_folder_split: false,
       group_by_date: false,
+      remember_folder_views: true,
+      visible_columns: ['modified', 'type', 'size'],
+      date_format: 'full',
+      size_units: 'binary',
       right_mode: 'preview',
-      pinned_paths: [],
-      bg_photo_path: null,
-      bg_blur: 14,
-      bg_dim: 42,
-      surface_opacity: 84,
       show_hidden: false,
+      show_extensions: true,
+      show_thumbnails: true,
+      single_click_open: false,
+      confirm_delete: false,
+      search_live: true,
+      search_subfolders: false,
+      search_case_sensitive: false,
+      ctx_show_terminal: true,
+      ctx_show_7z: true,
+      ctx_show_rar: true,
+      ctx_show_sha: true,
+      ctx_show_explorer: true,
+      pinned_paths: [],
+      network_shortcuts: [],
+      cloud_drives: [],
+      hidden_clouds: [],
+      folder_views: {},
       last_path: null
     },
+
+    // Active per-directory view/sort (isolated from global state.config defaults!)
+    activeViewMode: 'list',
+    activeSortBy: 'name',
+    activeSortAsc: true,
+
+    // Sanitized Google Drive public status (tokens live DPAPI-encrypted in Rust!)
+    gdriveStatus: { connected: false, email: '', used_bytes: 0, limit_bytes: 0, has_client_id: false },
+    defaultFmStatus: { is_default: false, registered_command: null, current_exe: '', needs_path_update: false },
+
+    // GitHub Releases Auto-Updater live state
+    appVersion: '1.0.0',
+    updater: {
+      status: 'idle',
+      current_version: '1.0.0',
+      latest_version: null,
+      release_notes: '',
+      release_url: 'https://github.com/GXUser7/Rika/releases',
+      asset_name: null,
+      downloaded_bytes: 0,
+      total_bytes: 0,
+      percent: 0,
+      error: null,
+      can_self_update: false,
+      checked_at: null
+    },
+
+    configPath: '',
     drives: [],
     systemFolders: [],
+    userHome: null,
     installedApps: [],
     hasWinrar: false,
+    has7zipCli: false,
+    networkDrives: [],
+    availableLetters: [],
+    cloudEnv: { detected_clouds: [], has_gdrive_desktop: false, gdrive_exe: null, has_rclone: false, rclone_remotes: [] },
+    winLightTheme: false,
+    winAccentHue: 242,
 
     tabs: [],
     activeTabId: null,
-    listing: null,             // current DirListing
+    listing: null,
     loadingDir: false,
     dirError: null,
 
     dualPath: '__PC__',
     dualListing: null,
 
-    selected: new Set(),       // set of full paths
+    selected: new Set(),
     lastSelectedPath: null,
-    cutPaths: new Set(),       // locally dimmed after Ctrl+X
+    cutPaths: new Set(),
     clipboardCount: 0,
     clipboardIsCut: false,
-    shelf: [],                 // [{ path, name, is_dir }]
+    shelf: [],
 
     previewPath: null,
     previewData: null,
     previewLoading: false,
-    folderMiniStats: null,     // quick analytics for selected/current folder
+    folderMiniStats: null,
 
     search: '',
+    subSearchResults: null,
+    subSearchLoading: false,
+    settingsSearch: '',
+    settingsSection: 'appearance',
+
+    sidebarNetworkOpen: true,
     editingPath: false,
     renamingPath: null,
     sortMenuOpen: false,
@@ -144,38 +324,242 @@
   };
 
   /* =====================================================================
-     UTILITIES
+     UTILITIES & REAL sRGB <-> OKLab <-> OKLCH CONVERSION
      ===================================================================== */
-  const escapeHtml = (s) => String(s || '')
-    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const escapeHtml = (s) => String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
+  function sanitizeHex(hex, fallback = '#7C8CF8') {
+    const clean = String(hex || '').trim().replace(/^#/, '');
+    if (/^[0-9a-fA-F]{6}$/.test(clean)) return '#' + clean.toUpperCase();
+    return fallback;
+  }
+
+  function srgbToLinear(c) {
+    return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  }
+  function linearToSrgb(c) {
+    const v = Math.max(0, Math.min(1, c));
+    return v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - 0.055;
+  }
+
+  function hexToOklch(hex) {
+    const clean = String(hex || '').trim().replace(/^#/, '');
+    if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
+    const r = srgbToLinear(parseInt(clean.slice(0, 2), 16) / 255);
+    const g = srgbToLinear(parseInt(clean.slice(2, 4), 16) / 255);
+    const b = srgbToLinear(parseInt(clean.slice(4, 6), 16) / 255);
+
+    const l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b;
+    const m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b;
+    const s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b;
+
+    const l_ = Math.cbrt(l);
+    const m_ = Math.cbrt(m);
+    const s_ = Math.cbrt(s);
+
+    const L = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_;
+    const a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_;
+    const bv = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_;
+
+    const C = Math.hypot(a, bv);
+    let H = Math.atan2(bv, a) * (180 / Math.PI);
+    if (H < 0) H += 360;
+    return { L, C, H: Math.round(H) % 360, neutral: C < 0.015 };
+  }
+
+  function oklchToLinearRgb(L, C, H) {
+    const hr = (H * Math.PI) / 180;
+    const a = C * Math.cos(hr);
+    const bv = C * Math.sin(hr);
+    const l_ = L + 0.3963377774 * a + 0.2158037573 * bv;
+    const m_ = L - 0.1055613458 * a - 0.0638541728 * bv;
+    const s_ = L - 0.0894841775 * a - 1.2914855480 * bv;
+    const l = l_ * l_ * l_;
+    const m = m_ * m_ * m_;
+    const s = s_ * s_ * s_;
+    return [
+      +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+      -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+      -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+    ];
+  }
+
+  function oklchToHex(H, L = 0.70, C = 0.15) {
+    const h = ((Number(H) % 360) + 360) % 360;
+    const inGamut = (rgb) => rgb[0] >= -1e-4 && rgb[0] <= 1.0001 && rgb[1] >= -1e-4 && rgb[1] <= 1.0001 && rgb[2] >= -1e-4 && rgb[2] <= 1.0001;
+    let rgb = oklchToLinearRgb(L, C, h);
+    if (!inGamut(rgb)) {
+      let lo = 0, hi = C;
+      for (let i = 0; i < 12; i++) {
+        const mid = (lo + hi) * 0.5;
+        if (inGamut(oklchToLinearRgb(L, mid, h))) lo = mid;
+        else hi = mid;
+      }
+      rgb = oklchToLinearRgb(L, lo, h);
+    }
+    const toHex = (v) => Math.round(linearToSrgb(v) * 255).toString(16).padStart(2, '0').toUpperCase();
+    return `#${toHex(rgb[0])}${toHex(rgb[1])}${toHex(rgb[2])}`;
+  }
+
+  function getUiZoom() {
+    return Math.max(0.85, Math.min(1.25, (Number(state.config.ui_scale) || 100) / 100));
+  }
+
+  function getRectScaleFactor() {
+    const app = document.getElementById('rikaApp');
+    if (!app) return 1;
+    const r = app.getBoundingClientRect();
+    if (!r.width || !window.innerWidth) return 1;
+    const ratio = window.innerWidth / r.width;
+    return Math.abs(ratio - 1) > 0.03 ? ratio : 1;
+  }
 
   const normPath = (p) => String(p || '').replace(/\//g, '\\').replace(/\\+$/, (m, off) => (off <= 2 ? '\\' : ''));
   const pathEq = (a, b) => normPath(a).toLowerCase() === normPath(b).toLowerCase();
 
-  function baseNameOf(p) {
+  function isGDrivePath(p) {
+    return typeof p === 'string' && p.startsWith('__GDRIVE__');
+  }
+  function gdriveFolderIdOf(p) {
+    if (!isGDrivePath(p)) return 'root';
+    return p.slice('__GDRIVE__/'.length) || 'root';
+  }
+  function isInGDrive() {
+    return isGDrivePath(currentPath());
+  }
+
+  function makeTab(id, path) {
+    return {
+      id,
+      path,
+      history: [path],
+      historyIdx: 0,
+      gdriveCrumbs: [{ id: 'root', name: 'Google Диск' }]
+    };
+  }
+  function activeTab() {
+    return state.tabs.find(t => t.id === state.activeTabId) || state.tabs[0];
+  }
+  function activeGDriveCrumbs(tab = activeTab()) {
+    if (!tab) return [{ id: 'root', name: 'Google Диск' }];
+    if (!Array.isArray(tab.gdriveCrumbs) || !tab.gdriveCrumbs.length) {
+      tab.gdriveCrumbs = [{ id: 'root', name: 'Google Диск' }];
+    }
+    return tab.gdriveCrumbs;
+  }
+  function currentPath() {
+    return activeTab()?.path || '__PC__';
+  }
+  function isInSettings() {
+    return currentPath() === '__SETTINGS__';
+  }
+
+  function baseNameOf(p, tabForCloud = activeTab()) {
     if (!p || p === '__PC__') return 'Этот компьютер';
-    const trimmed = p.replace(/\\+$/, '');
+    if (p === '__SETTINGS__') return 'Настройки';
+    if (p === '__RICO_BG__') return 'Пингвин Рико';
+    if (isGDrivePath(p)) {
+      const fid = gdriveFolderIdOf(p);
+      const crumbs = activeGDriveCrumbs(tabForCloud);
+      const hit = crumbs.find(c => c.id === fid);
+      if (hit) return hit.name;
+      for (const t of state.tabs) {
+        const th = (t.gdriveCrumbs || []).find(c => c.id === fid);
+        if (th) return th.name;
+      }
+      return 'Google Диск';
+    }
+    const trimmed = String(p).replace(/\\+$/, '');
     const idx = trimmed.lastIndexOf('\\');
     return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
   }
 
   function formatSize(bytes) {
     if (bytes == null) return '—';
-    if (bytes < 1024) return bytes + ' Б';
-    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' КБ';
-    if (bytes < 1024 * 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(2) + ' МБ';
-    return (bytes / (1024 * 1024 * 1024)).toFixed(2) + ' ГБ';
+    const k = state.config.size_units === 'si' ? 1000 : 1024;
+    if (bytes < k) return bytes + ' Б';
+    if (bytes < k * k) return (bytes / k).toFixed(1) + ' КБ';
+    if (bytes < k * k * k) return (bytes / (k * k)).toFixed(2) + ' МБ';
+    return (bytes / (k * k * k)).toFixed(2) + ' ГБ';
+  }
+
+  function formatSizeCompactGb(bytes) {
+    if (bytes == null) return '';
+    const k = state.config.size_units === 'si' ? 1000 : 1024;
+    const mb = bytes / (k * k);
+    const gb = mb / k;
+    if (gb >= 1000) return (gb / 1000).toFixed(1) + ' ТБ';
+    if (gb >= 10) return Math.round(gb) + ' ГБ';
+    if (gb >= 0.1) return gb.toFixed(1) + ' ГБ';
+    if (mb >= 1) return Math.round(mb) + ' МБ';
+    if (bytes >= k) return Math.round(bytes / k) + ' КБ';
+    return bytes + ' Б';
+  }
+
+  function formatDateMs(ms, fallbackStr) {
+    if (!ms) return fallbackStr || '—';
+    const fmt = state.config.date_format || 'full';
+    if (fmt === 'full' && fallbackStr) return fallbackStr;
+    const d = new Date(ms);
+    const pad = (n) => String(n).padStart(2, '0');
+    if (fmt === 'iso') {
+      return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
+    if (fmt === 'short') {
+      return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${String(d.getFullYear()).slice(-2)}`;
+    }
+    return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
   function localFileUrl(path) {
+    if (path === '__RICO_BG__') return '/assets/rico.jpg';
     return `/local-file?path=${encodeURIComponent(path)}&v=${state.bgCacheBust}`;
   }
 
-  function activeTab() {
-    return state.tabs.find(t => t.id === state.activeTabId) || state.tabs[0];
+  function isCloudHidden(cloud) {
+    const hidden = (state.config.hidden_clouds || []).map(x => String(x || '').toLowerCase());
+    const cid = String(cloud.id || '').toLowerCase();
+    return hidden.includes(cid) || (cloud.provider === 'onedrive' && hidden.includes('onedrive'));
   }
-  function currentPath() {
-    return activeTab()?.path || '__PC__';
+
+  function allCloudDrives(includeHidden = false) {
+    const list = [];
+    const seen = new Set();
+
+    for (const c of (state.cloudEnv?.detected_clouds || [])) {
+      const k = normPath(c.path).toLowerCase();
+      if (seen.has(k)) continue;
+      seen.add(k);
+      const isHidden = isCloudHidden(c);
+      if (includeHidden || !isHidden) list.push({ ...c, auto_detected: true, hidden: isHidden });
+    }
+    for (const c of (state.config.cloud_drives || [])) {
+      const k = normPath(c.path).toLowerCase();
+      if (seen.has(k)) continue;
+      seen.add(k);
+      const isHidden = isCloudHidden(c);
+      if (includeHidden || !isHidden) list.push({ ...c, auto_detected: false, hidden: isHidden });
+    }
+    return list;
+  }
+
+  function toggleHiddenCloudId(cid, prov) {
+    const normId = String(cid || '').toLowerCase();
+    const set = new Set((state.config.hidden_clouds || []).map(x => String(x || '').toLowerCase()).filter(Boolean));
+    const currentlyHidden = set.has(normId) || (prov === 'onedrive' && set.has('onedrive'));
+    if (currentlyHidden) {
+      set.delete(normId);
+      if (prov === 'onedrive') set.delete('onedrive');
+    } else if (normId) {
+      set.add(normId);
+    }
+    state.config.hidden_clouds = [...set];
+    persistConfig();
   }
 
   function iconForEntry(e) {
@@ -185,7 +569,7 @@
       case 'code':    return { svg: ICONS.fileCode, cls: 'code', label: ext || 'CODE' };
       case 'config':  return { svg: ICONS.fileJson, cls: 'config', label: ext || 'CFG' };
       case 'script':  return { svg: ICONS.fileCode, cls: 'script', label: ext || 'SH' };
-      case 'archive': return { svg: ICONS.fileArchive, cls: 'archive', label: ext || 'ZIP' };
+      case 'archive': return { svg: ICONS.fileArchive, cls: 'archive', label: ext || 'ARC' };
       case 'image':   return { svg: ICONS.fileImage, cls: 'image', label: ext || 'IMG' };
       case 'media':   return { svg: (e.ext === 'mp3' || e.ext === 'flac' || e.ext === 'wav' || e.ext === 'ogg') ? ICONS.fileMusic : ICONS.fileVideo, cls: 'media', label: ext || 'MEDIA' };
       case 'bin':     return { svg: ICONS.apps, cls: 'bin', label: ext || 'BIN' };
@@ -195,14 +579,38 @@
 
   function iconForSysKey(key) {
     switch (key) {
-      case 'desktop':   return ICONS.desktop;
-      case 'downloads': return ICONS.download;
-      case 'documents': return ICONS.docs;
-      case 'pictures':  return ICONS.fileImage;
-      case 'music':     return ICONS.fileMusic;
-      case 'videos':    return ICONS.fileVideo;
-      default:          return ICONS.folder;
+      case 'desktop':   return { svg: ICONS.desktop, cls: 'c-desktop' };
+      case 'downloads': return { svg: ICONS.download, cls: 'c-downloads' };
+      case 'documents': return { svg: ICONS.docs, cls: 'c-documents' };
+      case 'pictures':  return { svg: ICONS.fileImage, cls: 'c-pictures' };
+      case 'music':     return { svg: ICONS.fileMusic, cls: 'c-music' };
+      case 'videos':    return { svg: ICONS.fileVideo, cls: 'c-videos' };
+      default:          return { svg: ICONS.folder, cls: 'c-folder' };
     }
+  }
+
+  function favTileMeta(path) {
+    const sf = state.systemFolders.find(s => pathEq(s.path, path));
+    if (sf) return { ...iconForSysKey(sf.key), label: sf.label };
+    if (/^[a-zA-Z]:\\?$/.test(path.trim())) {
+      return { svg: ICONS.drive, cls: 'c-drive', label: path.trim().slice(0, 2).toUpperCase() + '\\' };
+    }
+    return { svg: ICONS.folder, cls: 'c-folder', label: baseNameOf(path) };
+  }
+
+  function cloudIcon(provider) {
+    if (provider === 'gdrive') return ICONS.gdrive;
+    if (provider === 'onedrive') return ICONS.onedrive;
+    return ICONS.cloud;
+  }
+
+  function displayNameOf(entry) {
+    if (entry.is_dir || state.config.show_extensions || !entry.ext) return entry.name;
+    const suffix = '.' + entry.ext;
+    if (entry.name.toLowerCase().endsWith(suffix) && entry.name.length > suffix.length) {
+      return entry.name.slice(0, -suffix.length);
+    }
+    return entry.name;
   }
 
   function highlightCode(text, ext) {
@@ -286,7 +694,7 @@
   }
 
   /* =====================================================================
-     THEME, APPEARANCE & CONFIG PERSISTENCE
+     UNIFIED OKLCH THEME, WALLPAPER & CONFIG PERSISTENCE
      ===================================================================== */
   let saveCfgTimer = null;
   function persistConfig() {
@@ -296,29 +704,121 @@
     }, 180);
   }
 
+  function normalizeConfigClient(rawCfg) {
+    const cfg = { ...state.config, ...(rawCfg || {}) };
+    if (cfg.theme === 'dark_gray') { cfg.theme = 'dark'; cfg.surface_tone = 'neutral'; }
+    if (!['system', 'dark', 'light'].includes(cfg.theme)) cfg.theme = 'dark';
+    if (!['tonal', 'neutral'].includes(cfg.surface_tone)) cfg.surface_tone = 'tonal';
+    if (!['preset', 'custom', 'windows'].includes(cfg.accent_mode)) cfg.accent_mode = 'preset';
+    if (!ACCENT_PRESETS.some(p => p.id === cfg.accent_preset)) cfg.accent_preset = 'indigo';
+    cfg.hue = Math.max(0, Math.min(360, Number.isFinite(Number(cfg.hue)) ? Number(cfg.hue) : 272));
+    cfg.custom_hex = sanitizeHex(cfg.custom_hex, '#7C8CF8');
+    if (!['match', 'tinted', 'contrast'].includes(cfg.sidebar_tone)) cfg.sidebar_tone = 'match';
+    if (!['modern', 'classic'].includes(cfg.sidebar_style)) cfg.sidebar_style = 'modern';
+    cfg.sidebar_width = Math.max(200, Math.min(420, Number(cfg.sidebar_width) || 256));
+    if (!['window', 'canvas', 'sidebar'].includes(cfg.bg_scope)) cfg.bg_scope = 'window';
+    cfg.bg_blur = Math.max(0, Math.min(48, Number.isFinite(Number(cfg.bg_blur)) ? Number(cfg.bg_blur) : 16));
+    cfg.bg_dim = Math.max(0, Math.min(85, Number.isFinite(Number(cfg.bg_dim)) ? Number(cfg.bg_dim) : 32));
+    cfg.surface_opacity = Math.max(35, Math.min(100, Number.isFinite(Number(cfg.surface_opacity)) ? Number(cfg.surface_opacity) : 82));
+    if (cfg.font_family === 'default' || cfg.font_family === 'unbounded') cfg.font_family = 'rika';
+    if (cfg.font_family === 'segoe') cfg.font_family = 'system';
+    if (!['rika', 'system', 'mono'].includes(cfg.font_family)) cfg.font_family = 'rika';
+    cfg.ui_scale = Math.max(85, Math.min(125, Number(cfg.ui_scale) || 100));
+    if (cfg.list_density === 'standard') cfg.list_density = 'normal';
+    if (!['compact', 'normal', 'comfortable'].includes(cfg.list_density)) cfg.list_density = 'normal';
+    cfg.auto_check_updates = cfg.auto_check_updates !== false;
+    cfg.auto_download_updates = Boolean(cfg.auto_download_updates);
+    if (!Array.isArray(cfg.hidden_clouds)) cfg.hidden_clouds = [];
+    cfg.hidden_clouds = [...new Set(cfg.hidden_clouds.map(x => String(x || '').toLowerCase()).filter(Boolean))];
+    if (!Array.isArray(cfg.pinned_paths)) cfg.pinned_paths = [];
+    if (!Array.isArray(cfg.network_shortcuts)) cfg.network_shortcuts = [];
+    if (!Array.isArray(cfg.cloud_drives)) cfg.cloud_drives = [];
+    if (!Array.isArray(cfg.visible_columns)) cfg.visible_columns = ['modified', 'type', 'size'];
+    if (!cfg.folder_views || typeof cfg.folder_views !== 'object') cfg.folder_views = {};
+    // Strip any legacy fields if an older payload reached JS
+    delete cfg.show_onedrive;
+    delete cfg.gdrive_auth;
+    delete cfg.sidebar_theme;
+    delete cfg.sidebar_hue;
+    delete cfg.sidebar_bg_photo_path;
+    delete cfg.sidebar_bg_blur;
+    delete cfg.sidebar_bg_dim;
+    delete cfg.sidebar_opacity;
+    delete cfg.language;
+    delete cfg.expand_this_pc_current;
+    return cfg;
+  }
+
+  function resolveEffectiveTheme(t) {
+    if (t === 'system') return state.winLightTheme ? 'light' : 'dark';
+    return t === 'light' ? 'light' : 'dark';
+  }
+
+  function resolveEffectiveAccent() {
+    const cfg = state.config;
+    if (cfg.accent_mode === 'windows') {
+      const h = Math.round(((Number(state.winAccentHue ?? 242) % 360) + 360) % 360);
+      return { hue: h, neutral: false, label: 'Windows', hex: oklchToHex(h) };
+    }
+    if (cfg.accent_mode === 'custom') {
+      const safeHex = sanitizeHex(cfg.custom_hex, oklchToHex(cfg.hue));
+      const parsed = hexToOklch(safeHex);
+      if (parsed && parsed.neutral) {
+        return { hue: Math.round(cfg.hue || 260), neutral: true, label: 'Свой цвет', hex: safeHex };
+      }
+      const h = Math.round(((Number(cfg.hue) % 360) + 360) % 360);
+      return { hue: h, neutral: false, label: 'Свой цвет', hex: safeHex };
+    }
+    const preset = ACCENT_PRESETS.find(p => p.id === cfg.accent_preset) || ACCENT_PRESETS[0];
+    return { hue: preset.hue, neutral: preset.neutral, label: preset.label, hex: preset.hex };
+  }
+
   function applyThemeAndBackdrop() {
     const cfg = state.config;
     const root = document.documentElement;
-    root.dataset.theme = cfg.theme === 'light' ? 'light' : 'dark';
-    root.style.setProperty('--h', String(cfg.hue));
-    root.dataset.warm = (cfg.hue >= 35 && cfg.hue <= 85) ? '1' : '0';
+    const effTheme = resolveEffectiveTheme(cfg.theme);
+    const acc = resolveEffectiveAccent();
+
+    root.dataset.theme = effTheme;
+    root.dataset.surfaceTone = cfg.surface_tone === 'neutral' ? 'neutral' : 'tonal';
+    root.dataset.sidebarTone = ['match', 'tinted', 'contrast'].includes(cfg.sidebar_tone) ? cfg.sidebar_tone : 'match';
+    root.dataset.accentNeutral = acc.neutral ? '1' : '0';
+    root.dataset.warm = (!acc.neutral && acc.hue >= 35 && acc.hue <= 85) ? '1' : '0';
+    root.dataset.density = ['compact', 'normal', 'comfortable'].includes(cfg.list_density) ? cfg.list_density : 'normal';
+    root.dataset.font = ['rika', 'system', 'mono'].includes(cfg.font_family) ? cfg.font_family : 'rika';
+
+    root.style.setProperty('--h', String(acc.hue));
+    root.style.setProperty('--win-h', String(Math.round(state.winAccentHue ?? 242)));
     root.style.setProperty('--bg-blur', `${cfg.bg_blur}px`);
     root.style.setProperty('--bg-dim', (cfg.bg_dim / 100).toFixed(2));
     root.style.setProperty('--surf-alpha', `${cfg.surface_opacity}%`);
+    root.style.setProperty('--sidebar-w', `${Math.max(200, Math.min(420, cfg.sidebar_width || 256))}px`);
+    root.style.setProperty('--ui-zoom', String(getUiZoom()));
+
+    const hasPhoto = Boolean(cfg.bg_photo_path);
+    const scope = ['window', 'canvas', 'sidebar'].includes(cfg.bg_scope) ? cfg.bg_scope : 'window';
+    root.dataset.hasBg = hasPhoto ? '1' : '0';
+    root.dataset.bgScope = scope;
 
     const img = document.getElementById('bgPhotoImg');
-    if (cfg.bg_photo_path) {
-      root.dataset.hasBg = '1';
-      const targetSrc = localFileUrl(cfg.bg_photo_path);
-      if (img.dataset.rawPath !== cfg.bg_photo_path) {
-        img.dataset.rawPath = cfg.bg_photo_path;
-        img.src = targetSrc;
+    if (img) {
+      if (hasPhoto && scope === 'window') {
+        const targetSrc = localFileUrl(cfg.bg_photo_path);
+        if (img.dataset.rawPath !== targetSrc) {
+          img.dataset.rawPath = targetSrc;
+          img.src = targetSrc;
+        }
+      } else {
+        img.removeAttribute('src');
+        delete img.dataset.rawPath;
       }
-    } else {
-      root.dataset.hasBg = '0';
-      img.removeAttribute('src');
-      delete img.dataset.rawPath;
     }
+  }
+
+  function renderScopedBgHostHtml(targetScope) {
+    const cfg = state.config;
+    if (!cfg.bg_photo_path || cfg.bg_scope !== targetScope) return '';
+    return `<div class="scoped-bg-host" aria-hidden="true"><img class="scoped-bg-img" src="${localFileUrl(cfg.bg_photo_path)}" alt=""><div class="scoped-bg-veil"></div></div>`;
   }
 
   /* =====================================================================
@@ -327,10 +827,12 @@
   let toastTimer = null;
   function showToast(msg) {
     const el = document.getElementById('rikaSnackbar');
-    document.getElementById('snackbarMsg').textContent = msg;
+    const txt = document.getElementById('snackbarMsg');
+    if (!el || !txt) return;
+    txt.textContent = msg;
     el.classList.add('show');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2800);
   }
 
   function openModal(html) {
@@ -343,15 +845,122 @@
   }
 
   /* =====================================================================
-     NAVIGATION & DIRECTORY LOADING
+     NAVIGATION, TABS, PER-FOLDER VIEWS & DIRECTORY LOADING
      ===================================================================== */
-  async function navigateTo(targetPath, recordHistory = true) {
-    const tab = activeTab();
+  function openSettingsTab(section = null) {
+    if (section) state.settingsSection = section;
+    const existing = state.tabs.find(t => t.path === '__SETTINGS__');
+    if (existing) {
+      state.activeTabId = existing.id;
+      render();
+      return;
+    }
+    const nt = makeTab('t-set-' + Date.now(), '__SETTINGS__');
+    state.tabs.push(nt);
+    state.activeTabId = nt.id;
+    state.selected.clear();
+    state.editingPath = false;
+    render();
+  }
+
+  function exitSettingsToFiles() {
+    const other = state.tabs.find(t => t.path !== '__SETTINGS__');
+    if (other) {
+      state.activeTabId = other.id;
+      refreshCurrentDir(false);
+      return;
+    }
+    const curTab = activeTab();
+    if (curTab && curTab.path === '__SETTINGS__') {
+      curTab.path = '__PC__';
+      curTab.history = ['__PC__'];
+      curTab.historyIdx = 0;
+      refreshCurrentDir(false);
+    } else {
+      navigateTo('__PC__');
+    }
+  }
+
+  function applyFolderViewPref(path) {
+    // Always restore global defaults first so folder overrides NEVER leak!
+    state.activeViewMode = state.config.view_mode || 'list';
+    state.activeSortBy = state.config.sort_by || 'name';
+    state.activeSortAsc = state.config.sort_asc !== false;
+
+    if (!state.config.remember_folder_views || !path || path === '__PC__' || path === '__SETTINGS__') return;
+    const pref = state.config.folder_views?.[normPath(path).toLowerCase()];
+    if (!pref) return;
+    if (pref.view_mode) state.activeViewMode = pref.view_mode;
+    if (pref.sort_by) state.activeSortBy = pref.sort_by;
+    if (typeof pref.sort_asc === 'boolean') state.activeSortAsc = pref.sort_asc;
+  }
+
+  function saveFolderViewPref() {
+    const cur = currentPath();
+    if (!state.config.remember_folder_views || !cur || cur === '__PC__' || cur === '__SETTINGS__') {
+      state.config.view_mode = state.activeViewMode;
+      state.config.sort_by = state.activeSortBy;
+      state.config.sort_asc = state.activeSortAsc;
+      return;
+    }
+    if (!state.config.folder_views) state.config.folder_views = {};
+    state.config.folder_views[normPath(cur).toLowerCase()] = {
+      view_mode: state.activeViewMode,
+      sort_by: state.activeSortBy,
+      sort_asc: state.activeSortAsc
+    };
+  }
+
+  async function navigateTo(targetPath, recordHistory = true, gdriveFolderName = null) {
+    if (targetPath === '__SETTINGS__') {
+      openSettingsTab();
+      return;
+    }
+
+    const next = (targetPath === '__PC__' || isGDrivePath(targetPath)) ? targetPath : normPath(targetPath);
+
+    if (state.config.one_tab_per_folder) {
+      const dup = state.tabs.find(t => t.id !== state.activeTabId && pathEq(t.path, next));
+      if (dup) {
+        state.activeTabId = dup.id;
+        applyFolderViewPref(dup.path);
+        await refreshCurrentDir(false);
+        return;
+      }
+    }
+
+    let tab = activeTab();
     if (!tab) return;
-    const next = targetPath === '__PC__' ? '__PC__' : normPath(targetPath);
+    let exitedFromSettingsOnlyTab = false;
+    if (tab.path === '__SETTINGS__') {
+      const nonSet = state.tabs.find(t => t.path !== '__SETTINGS__');
+      if (nonSet) {
+        state.activeTabId = nonSet.id;
+        tab = nonSet;
+      } else {
+        exitedFromSettingsOnlyTab = true;
+      }
+    }
+
+    if (isGDrivePath(next)) {
+      const fid = gdriveFolderIdOf(next);
+      const crumbs = activeGDriveCrumbs(tab);
+      if (fid === 'root') {
+        tab.gdriveCrumbs = [{ id: 'root', name: 'Google Диск' }];
+      } else {
+        const idx = crumbs.findIndex(c => c.id === fid);
+        if (idx >= 0) {
+          tab.gdriveCrumbs = crumbs.slice(0, idx + 1);
+        } else {
+          crumbs.push({ id: fid, name: gdriveFolderName || 'Папка' });
+        }
+      }
+    }
 
     tab.path = next;
     state.search = '';
+    state.subSearchResults = null;
+    state.subSearchLoading = false;
     state.editingPath = false;
     state.renamingPath = null;
     state.selected.clear();
@@ -362,7 +971,12 @@
     state.dirError = null;
     hideContextMenu();
 
-    if (recordHistory) {
+    applyFolderViewPref(next);
+
+    if (exitedFromSettingsOnlyTab) {
+      tab.history = [next];
+      tab.historyIdx = 0;
+    } else if (recordHistory) {
       tab.history = tab.history.slice(0, tab.historyIdx + 1);
       if (tab.history[tab.history.length - 1] !== next) {
         tab.history.push(next);
@@ -370,21 +984,76 @@
       }
     }
 
-    state.config.last_path = next;
-    persistConfig();
+    if (!isGDrivePath(next)) {
+      state.config.last_path = next;
+      persistConfig();
+    }
+
+    const vp = document.getElementById('fileViewport');
+    if (vp) vp.scrollTop = 0;
 
     await refreshCurrentDir(false);
   }
 
+  async function refreshNetworkAndCloud() {
+    try {
+      const data = await rika('list_network_and_cloud');
+      if (Array.isArray(data.drives)) state.drives = data.drives;
+      if (Array.isArray(data.network_drives)) state.networkDrives = data.network_drives;
+      if (Array.isArray(data.available_letters)) state.availableLetters = data.available_letters;
+      if (data.cloud_env) state.cloudEnv = data.cloud_env;
+      if (data.gdrive_status) state.gdriveStatus = data.gdrive_status;
+    } catch (_) {}
+  }
+
   async function refreshCurrentDir(silent = false) {
     const p = currentPath();
+    applyFolderViewPref(p);
+
+    if (p === '__SETTINGS__') {
+      await refreshNetworkAndCloud();
+      render();
+      if (!silent) showToast('Обновлено');
+      return;
+    }
     if (p === '__PC__') {
-      try {
-        state.drives = await rika('list_drives');
-      } catch (_) {}
+      await refreshNetworkAndCloud();
       state.listing = null;
       state.loadingDir = false;
       render();
+      return;
+    }
+    if (isGDrivePath(p)) {
+      if (!silent) {
+        state.loadingDir = true;
+        render();
+      }
+      try {
+        const fid = gdriveFolderIdOf(p);
+        const q = state.search.trim();
+        const data = await rika('gdrive_list', q ? { folder_id: fid, query: q } : { folder_id: fid });
+        if (currentPath() !== p) return;
+        if (data.used_bytes != null) state.gdriveStatus.used_bytes = data.used_bytes;
+        if (data.limit_bytes != null) state.gdriveStatus.limit_bytes = data.limit_bytes;
+        if (data.email) state.gdriveStatus.email = data.email;
+        state.gdriveStatus.connected = true;
+        const crumbs = activeGDriveCrumbs();
+        state.listing = {
+          path: p,
+          name: baseNameOf(p),
+          parent: crumbs.length > 1 ? `__GDRIVE__/${crumbs[crumbs.length - 2].id}` : '__PC__',
+          entries: data.entries || [],
+          drive_free_bytes: (data.limit_bytes || 0) > (data.used_bytes || 0) ? (data.limit_bytes - data.used_bytes) : 0,
+          drive_letter: 'Google Диск'
+        };
+        state.dirError = null;
+        state.loadingDir = false;
+        render();
+      } catch (err) {
+        state.dirError = err.message;
+        state.loadingDir = false;
+        render();
+      }
       return;
     }
 
@@ -399,12 +1068,11 @@
         show_hidden: state.config.show_hidden,
         watch: true
       });
-      if (currentPath() !== p) return; // stale response guard
+      if (currentPath() !== p) return;
       state.listing = data;
       state.dirError = null;
       state.loadingDir = false;
 
-      // Clean selection of removed paths
       const validSet = new Set(data.entries.map(e => e.path));
       for (const sp of [...state.selected]) {
         if (!validSet.has(sp)) state.selected.delete(sp);
@@ -417,8 +1085,74 @@
     }
   }
 
+  let subSearchTimer = null;
+  function triggerRecursiveOrCloudSearch() {
+    clearTimeout(subSearchTimer);
+    const cur = currentPath();
+    const q = state.search.trim();
+
+    if (isGDrivePath(cur)) {
+      if (!q) {
+        state.subSearchResults = null;
+        state.subSearchLoading = false;
+        updateFileListOnly();
+        return;
+      }
+      state.subSearchLoading = true;
+      updateFileListOnly();
+      subSearchTimer = setTimeout(async () => {
+        try {
+          const data = await rika('gdrive_list', { folder_id: gdriveFolderIdOf(cur), query: q });
+          if (currentPath() === cur && state.search.trim() === q) {
+            state.subSearchResults = data.entries || [];
+            state.subSearchLoading = false;
+            updateFileListOnly();
+          }
+        } catch (_) {
+          state.subSearchLoading = false;
+          updateFileListOnly();
+        }
+      }, 280);
+      return;
+    }
+
+    if ((!state.config.search_subfolders && cur !== '__PC__') || !q || cur === '__SETTINGS__') {
+      state.subSearchResults = null;
+      state.subSearchLoading = false;
+      updateFileListOnly();
+      return;
+    }
+    state.subSearchLoading = true;
+    updateFileListOnly();
+    subSearchTimer = setTimeout(async () => {
+      try {
+        const res = await rika('search_dir', {
+          path: cur,
+          query: q,
+          show_hidden: state.config.show_hidden,
+          case_sensitive: state.config.search_case_sensitive
+        });
+        if (currentPath() === cur && state.search.trim() === q) {
+          state.subSearchResults = Array.isArray(res) ? res : [];
+          state.subSearchLoading = false;
+          updateFileListOnly();
+        }
+      } catch (_) {
+        if (currentPath() === cur && state.search.trim() === q) {
+          state.subSearchResults = [];
+          state.subSearchLoading = false;
+          updateFileListOnly();
+        }
+      }
+    }, 220);
+  }
+
   async function loadDualDir(path) {
-    state.dualPath = path === '__PC__' ? '__PC__' : normPath(path);
+    // Guard virtual paths that local read_dir cannot read
+    const safeTarget = (!path || path === '__PC__' || path === '__SETTINGS__' || isGDrivePath(path))
+      ? '__PC__'
+      : normPath(path);
+    state.dualPath = safeTarget;
     if (state.dualPath === '__PC__') {
       state.dualListing = null;
       render();
@@ -438,7 +1172,7 @@
 
   function goBack() {
     const tab = activeTab();
-    if (!tab) return;
+    if (!tab || tab.path === '__SETTINGS__') return;
     if (tab.historyIdx > 0) {
       tab.historyIdx--;
       navigateTo(tab.history[tab.historyIdx], false);
@@ -449,7 +1183,7 @@
 
   function goForward() {
     const tab = activeTab();
-    if (!tab) return;
+    if (!tab || tab.path === '__SETTINGS__') return;
     if (tab.historyIdx < tab.history.length - 1) {
       tab.historyIdx++;
       navigateTo(tab.history[tab.historyIdx], false);
@@ -458,7 +1192,7 @@
 
   function goUp() {
     const p = currentPath();
-    if (p === '__PC__') return;
+    if (p === '__PC__' || p === '__SETTINGS__') return;
     if (state.listing && state.listing.parent) {
       navigateTo(state.listing.parent);
     } else {
@@ -466,16 +1200,59 @@
     }
   }
 
-  function openInNewTab(path) {
-    if (state.tabs.length >= 8) { showToast('Открыто максимум вкладок (8)'); return; }
-    const nt = { id: 't' + Date.now() + Math.random(), path, history: [path], historyIdx: 0 };
+  function openInNewTab(pathOverride) {
+    if (state.tabs.length >= 10) { showToast('Открыто максимум вкладок (10)'); return; }
+    let target = pathOverride;
+    if (!target) {
+      const m = state.config.ctrl_t_mode;
+      if (m === 'home' && state.userHome?.path) target = state.userHome.path;
+      else if (m === 'current' && currentPath() !== '__SETTINGS__') target = currentPath();
+      else target = '__PC__';
+    }
+    const nt = makeTab('t' + Date.now() + Math.random().toString(36).slice(2, 6), target);
+    if (isGDrivePath(target)) {
+      nt.gdriveCrumbs = activeGDriveCrumbs().map(c => ({ ...c }));
+    }
     state.tabs.push(nt);
     state.activeTabId = nt.id;
-    navigateTo(path, false);
+    navigateTo(target, false);
+  }
+
+  function closeTab(tabId) {
+    if (state.tabs.length <= 1) {
+      if (state.config.last_tab_action === 'close') {
+        rika('win_close');
+      } else {
+        const only = state.tabs[0];
+        if (only) {
+          only.path = '__PC__';
+          only.history = ['__PC__'];
+          only.historyIdx = 0;
+        }
+        refreshCurrentDir(false);
+      }
+      return;
+    }
+    state.tabs = state.tabs.filter(t => t.id !== tabId);
+    if (state.activeTabId === tabId) {
+      state.activeTabId = state.tabs[state.tabs.length - 1].id;
+      refreshCurrentDir(false);
+    } else {
+      renderTopRibbon();
+      bindEvents();
+    }
   }
 
   async function openEntry(entry) {
     if (!entry) return;
+    if (isGDrivePath(entry.path)) {
+      if (entry.is_dir) {
+        navigateTo(entry.path, true, entry.name);
+      } else {
+        await downloadGDriveEntry(entry, null);
+      }
+      return;
+    }
     if (entry.is_dir) {
       navigateTo(entry.path);
     } else {
@@ -487,18 +1264,56 @@
     }
   }
 
+  async function downloadGDriveEntry(entry, destDir = null) {
+    showToast(`Скачиваем «${entry.name}» с Google Диска…`);
+    try {
+      const res = await rika('gdrive_download', {
+        file_id: entry.id || gdriveFolderIdOf(entry.path),
+        name: entry.name,
+        mime_type: entry.mime_type || '',
+        dest_dir: destDir || ''
+      });
+      if (res.path) showToast(`Скачано: ${baseNameOf(res.path)}`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
   /* =====================================================================
-     LIVE PREVIEW LOADER
+     LIVE PREVIEW LOADER (GUARDS VIRTUAL __GDRIVE__ PATHS!)
      ===================================================================== */
   let previewReqSeq = 0;
   async function loadPreviewForSelection() {
-    if (state.config.right_mode !== 'preview') return;
+    if (state.config.right_mode !== 'preview' || isInSettings()) return;
     const sel = [...state.selected];
-    const entries = state.listing?.entries || [];
+    const entries = getVisibleEntries();
 
     if (sel.length === 1) {
       const item = entries.find(e => e.path === sel[0]);
       if (!item) return;
+
+      // Cloud items: show clean cloud metadata panel without calling local Windows Rust ops
+      if (isGDrivePath(item.path)) {
+        state.previewPath = item.path;
+        state.previewLoading = false;
+        state.folderMiniStats = null;
+        state.previewData = {
+          path: item.path,
+          id: item.id || gdriveFolderIdOf(item.path),
+          name: item.name,
+          ext: item.ext || '',
+          is_dir: item.is_dir,
+          mode: 'cloud',
+          size: item.size || 0,
+          modified_str: formatDateMs(item.modified_ms, item.modified_str),
+          mime_type: item.mime_type || '',
+          web_view_link: item.web_view_link || '',
+          encoding: 'Google Диск'
+        };
+        renderRightPaneOnly();
+        return;
+      }
+
       if (item.is_dir) {
         state.previewPath = item.path;
         state.previewData = null;
@@ -526,7 +1341,7 @@
         state.previewData = prev;
         state.previewLoading = false;
         renderRightPaneOnly();
-      } catch (err) {
+      } catch (_) {
         if (mySeq !== previewReqSeq) return;
         state.previewLoading = false;
         state.previewData = { path: item.path, name: item.name, ext: item.ext, mode: 'binary', size: item.size, encoding: 'ERR', lines: 0, content: '' };
@@ -536,20 +1351,20 @@
   }
 
   /* =====================================================================
-     FILE OPERATIONS (REAL WINDOWS FS + CLIPBOARD + ARCHIVES)
+     FILE OPERATIONS + ARCHIVES (ZIP / 7Z / RAR) + GDRIVE GUARDS
      ===================================================================== */
   function isPinned(path) {
     return state.config.pinned_paths.some(p => pathEq(p, path));
   }
 
   function togglePin(path) {
-    if (!path || path === '__PC__') return;
+    if (!path || path === '__PC__' || path === '__SETTINGS__' || isGDrivePath(path)) return;
     const idx = state.config.pinned_paths.findIndex(p => pathEq(p, path));
     if (idx >= 0) {
       state.config.pinned_paths.splice(idx, 1);
       showToast(`Убрано из избранного: ${baseNameOf(path)}`);
     } else {
-      state.config.pinned_paths.unshift(normPath(path));
+      state.config.pinned_paths.push(normPath(path));
       showToast(`Закреплено: ${baseNameOf(path)}`);
     }
     persistConfig();
@@ -559,6 +1374,10 @@
   async function doClipboardCopy(isCut, pathsOverride) {
     const paths = pathsOverride || [...state.selected];
     if (!paths.length) return;
+    if (isInGDrive() || paths.some(isGDrivePath)) {
+      showToast('Буфер Windows недоступен для облака — перетащите элемент или нажмите «Скачать»');
+      return;
+    }
     try {
       await rika('clipboard_set_files', { paths, is_cut: isCut });
       state.cutPaths = isCut ? new Set(paths) : new Set();
@@ -573,18 +1392,22 @@
 
   async function doClipboardPaste() {
     const target = currentPath();
-    if (target === '__PC__') { showToast('Откройте папку или диск для вставки'); return; }
+    if (target === '__PC__' || target === '__SETTINGS__') { showToast('Откройте папку или диск для вставки'); return; }
     try {
       const clip = await rika('clipboard_get_files');
       if (!clip.paths || !clip.paths.length) {
         showToast('В буфере обмена нет файлов');
         return;
       }
-      const res = await rika('copy_or_move', {
-        sources: clip.paths,
-        target_dir: target,
-        is_move: clip.is_cut
-      });
+      if (isGDrivePath(target)) {
+        const fid = gdriveFolderIdOf(target);
+        showToast(`Загружаем на Google Диск (${clip.paths.length})…`);
+        const res = await rika('gdrive_upload', { paths: clip.paths, folder_id: fid });
+        showToast(`Загружено на Google Диск: ${res.count}`);
+        await refreshCurrentDir(true);
+        return;
+      }
+      const res = await rika('copy_or_move', { sources: clip.paths, target_dir: target, is_move: clip.is_cut });
       if (clip.is_cut) {
         state.cutPaths.clear();
         state.clipboardCount = 0;
@@ -601,27 +1424,56 @@
   async function doDelete(pathsOverride) {
     const paths = pathsOverride || [...state.selected];
     if (!paths.length) return;
-    try {
-      const res = await rika('delete_items', { paths });
-      state.selected.clear();
-      showToast(`Отправлено в Корзину: ${res.count}`);
-      await refreshCurrentDir(true);
-    } catch (err) {
-      showToast(err.message);
+    const isCloud = isInGDrive() || paths.every(isGDrivePath);
+    const exec = async () => {
+      try {
+        if (isCloud) {
+          const ids = paths.map(p => gdriveFolderIdOf(p));
+          const res = await rika('gdrive_delete', { ids });
+          state.selected.clear();
+          showToast(`Удалено в корзину Google Диска: ${res.count}`);
+          await refreshCurrentDir(true);
+          return;
+        }
+        const res = await rika('delete_items', { paths });
+        state.selected.clear();
+        showToast(`Отправлено в Корзину: ${res.count}`);
+        await refreshCurrentDir(true);
+      } catch (err) {
+        showToast(err.message);
+      }
+    };
+    if (state.config.confirm_delete) {
+      openModal(`
+        <div class="simple-modal">
+          <h3>${isCloud ? 'Удалить в корзину Google Диска?' : 'Удалить в Корзину?'}</h3>
+          <div style="font-size:13px;color:var(--on-surface-variant)">Выбрано элементов: <strong>${paths.length}</strong></div>
+          <div class="modal-footer">
+            <button class="pill-btn sm sl" id="delCancel">Отмена</button>
+            <button class="pill-btn sm danger sl" id="delOk">Удалить</button>
+          </div>
+        </div>`);
+      document.getElementById('delCancel').onclick = closeModal;
+      document.getElementById('delOk').onclick = () => { closeModal(); exec(); };
+    } else {
+      await exec();
     }
   }
 
   async function doCompress(fmt, pathsOverride) {
     const target = currentPath();
-    if (target === '__PC__') return;
+    if (target === '__PC__' || target === '__SETTINGS__') return;
     const sources = pathsOverride || [...state.selected];
     if (!sources.length) return;
-    showToast(fmt === 'rar' ? 'Сжимаем через WinRAR…' : 'Сжимаем в ZIP…');
+    if (isGDrivePath(target) || sources.some(isGDrivePath)) {
+      showToast('Архивация доступна только для локальных файлов');
+      return;
+    }
+    const label = fmt === 'rar' ? 'WinRAR' : fmt === '7z' ? '7-Zip (.7z)' : 'ZIP';
+    showToast(`Сжимаем в ${label}…`);
+    const method = fmt === 'rar' ? 'compress_rar' : fmt === '7z' ? 'compress_7z' : 'compress_zip';
     try {
-      const res = await rika(fmt === 'rar' ? 'compress_rar' : 'compress_zip', {
-        sources,
-        target_dir: target
-      });
+      const res = await rika(method, { sources, target_dir: target });
       state.selected = new Set([res.path]);
       showToast(`Создан архив: ${baseNameOf(res.path)}`);
       await refreshCurrentDir(true);
@@ -631,12 +1483,10 @@
   }
 
   async function doExtract(archivePath, intoSubfolder) {
+    if (isGDrivePath(archivePath)) { showToast('Сначала скачайте архив на компьютер'); return; }
     showToast('Распаковка архива…');
     try {
-      const res = await rika('extract_archive', {
-        path: archivePath,
-        into_subfolder: intoSubfolder
-      });
+      const res = await rika('extract_archive', { path: archivePath, into_subfolder: intoSubfolder });
       showToast(`Распаковано: ${baseNameOf(res.path)}`);
       await refreshCurrentDir(true);
     } catch (err) {
@@ -646,9 +1496,9 @@
 
   async function doMoveToNewFolder(pathsOverride) {
     const parent = currentPath();
-    if (parent === '__PC__') return;
+    if (parent === '__PC__' || parent === '__SETTINGS__' || isGDrivePath(parent)) return;
     const paths = pathsOverride || [...state.selected];
-    if (!paths.length) return;
+    if (!paths.length || paths.some(isGDrivePath)) return;
     try {
       const res = await rika('move_to_new_folder', { paths, parent });
       state.selected = new Set([res.folder]);
@@ -660,8 +1510,10 @@
   }
 
   function addToShelf(entries) {
+    if (isInGDrive()) { showToast('Полка работает для локальных файлов'); return; }
     let added = 0;
     for (const e of entries) {
+      if (isGDrivePath(e.path)) continue;
       if (!state.shelf.some(s => pathEq(s.path, e.path))) {
         state.shelf.push({ path: e.path, name: e.name, is_dir: e.is_dir });
         added++;
@@ -672,7 +1524,7 @@
   }
 
   function openNewFolderModal(parentDir = currentPath()) {
-    if (!parentDir || parentDir === '__PC__') { showToast('Откройте диск или папку'); return; }
+    if (!parentDir || parentDir === '__PC__' || parentDir === '__SETTINGS__') { showToast('Откройте диск или папку'); return; }
     openModal(`
       <div class="simple-modal">
         <h3>Новая папка</h3>
@@ -686,11 +1538,20 @@
     `);
     const inp = document.getElementById('nfInput');
     inp.focus(); inp.select();
+    let submitted = false;
     const go = async () => {
+      if (submitted) return;
       const name = inp.value.trim();
       if (!name) return;
+      submitted = true;
       closeModal();
       try {
+        if (isGDrivePath(parentDir)) {
+          await rika('gdrive_create_folder', { parent_id: gdriveFolderIdOf(parentDir), name });
+          await refreshCurrentDir(true);
+          showToast(`Создана папка в Google Диске: «${name}»`);
+          return;
+        }
         const res = await rika('create_folder', { parent: parentDir, name });
         if (pathEq(parentDir, currentPath())) {
           state.selected = new Set([res.path]);
@@ -721,12 +1582,21 @@
 
   async function commitRename(oldPath, newName) {
     state.renamingPath = null;
-    if (!newName.trim() || newName.trim() === baseNameOf(oldPath)) {
+    const trimmed = String(newName || '').trim();
+    const existingEntry = getVisibleEntries().find(e => e.path === oldPath);
+    const oldName = existingEntry ? existingEntry.name : baseNameOf(oldPath);
+    if (!trimmed || trimmed === oldName) {
       render();
       return;
     }
     try {
-      const res = await rika('rename_item', { path: oldPath, new_name: newName.trim() });
+      if (isGDrivePath(oldPath)) {
+        await rika('gdrive_rename', { file_id: gdriveFolderIdOf(oldPath), new_name: trimmed });
+        showToast(`Переименовано в Google Диске: ${trimmed}`);
+        await refreshCurrentDir(true);
+        return;
+      }
+      const res = await rika('rename_item', { path: oldPath, new_name: trimmed });
       state.selected = new Set([res.path]);
       showToast(`Переименовано: ${baseNameOf(res.path)}`);
       await refreshCurrentDir(true);
@@ -737,12 +1607,516 @@
   }
 
   /* =====================================================================
-     CUSTOM PROPERTIES DIALOG (REAL MULTI-THREADED RUST ANALYTICS!)
+     NETWORK DRIVE & GOOGLE DRIVE CONNECTION MODAL (DPAPI-SAFE STATUS)
+     ===================================================================== */
+  async function openConnectModal(initialTab = 'network') {
+    await refreshNetworkAndCloud();
+    let activeTabMode = initialTab;
+
+    const renderModal = () => {
+      const letters = state.availableLetters.length ? state.availableLetters : ['Z:', 'Y:', 'X:', 'W:', 'V:', 'G:'];
+      const clouds = allCloudDrives(false);
+      const env = state.cloudEnv;
+      const gd = state.gdriveStatus;
+
+      openModal(`
+        <div class="net-dialog">
+          <div class="props-header">
+            <div class="props-hero-ico">${activeTabMode === 'gdrive' ? ICONS.gdrive : ICONS.globe}</div>
+            <div class="props-title-box">
+              <h2>Подключение дисков и облака</h2>
+              <div class="props-path">Сетевые папки SMB / WebDAV и Google Диск</div>
+            </div>
+            <button class="pill-btn icon sl" id="ncClose">${ICONS.close}</button>
+          </div>
+
+          <div class="net-tabs">
+            <button class="net-tab-btn sl ${activeTabMode === 'network' ? 'active' : ''}" data-nc-tab="network">${ICONS.globe} Сетевой диск</button>
+            <button class="net-tab-btn sl ${activeTabMode === 'gdrive' ? 'active' : ''}" data-nc-tab="gdrive">${ICONS.gdrive} Google Диск и облако</button>
+          </div>
+
+          ${activeTabMode === 'network' ? `
+            <div style="display:flex;flex-direction:column;gap:10px">
+              <div class="form-grid">
+                <div class="field-box">
+                  <label class="field-label">Буква диска</label>
+                  <select class="st-select" id="ncLetter" style="min-width:0;width:100%">
+                    <option value="AUTO">Авто</option>
+                    ${letters.map(l => `<option value="${escapeHtml(l)}">${escapeHtml(l)}</option>`).join('')}
+                  </select>
+                </div>
+                <div class="field-box">
+                  <label class="field-label">Сетевой путь (SMB / UNC / WebDAV)</label>
+                  <input class="field-input" id="ncRemote" placeholder="\\\\192.168.1.10\\Shared или https://..." />
+                </div>
+              </div>
+
+              <div class="form-grid-2">
+                <div class="field-box">
+                  <label class="field-label">Логин (необязательно)</label>
+                  <input class="field-input" id="ncUser" placeholder="DOMAIN\\user или user" />
+                </div>
+                <div class="field-box">
+                  <label class="field-label">Пароль (необязательно)</label>
+                  <input class="field-input" id="ncPass" type="password" placeholder="••••••••" />
+                </div>
+              </div>
+
+              <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--on-surface-variant);cursor:pointer">
+                <input type="checkbox" id="ncPersist" checked style="accent-color:var(--primary);width:15px;height:15px" />
+                Восстанавливать подключение при входе в Windows
+              </label>
+
+              <div style="display:flex;gap:8px;justify-content:flex-end">
+                <button class="pill-btn sm outline sl" id="ncAddShortcut" title="Добавить ярлык без назначения буквы диска">Как ярлык UNC</button>
+                <button class="pill-btn sm primary sl" id="ncConnectBtn">${ICONS.plus} Подключить диск</button>
+              </div>
+
+              ${(state.networkDrives.length || state.config.network_shortcuts.length) ? `
+                <div class="sp-sep"></div>
+                <div class="field-label">Подключённые сетевые диски и ярлыки</div>
+                <div style="display:flex;flex-direction:column;gap:6px;max-height:160px;overflow-y:auto">
+                  ${state.networkDrives.map(nd => `
+                    <div class="cloud-card">
+                      <div class="cloud-card-left">
+                        ${ICONS.globe}
+                        <div style="min-width:0">
+                          <div class="cloud-card-title">${escapeHtml(nd.letter)} · ${escapeHtml(nd.status)}</div>
+                          <div class="cloud-card-sub" title="${escapeHtml(nd.remote)}">${escapeHtml(nd.remote)}</div>
+                        </div>
+                      </div>
+                      <div style="display:flex;gap:6px">
+                        <button class="pill-btn sm tonal sl" data-nc-open="${escapeHtml(nd.path)}">Открыть</button>
+                        <button class="pill-btn sm danger sl" data-nc-disconn="${escapeHtml(nd.letter)}">Откл.</button>
+                      </div>
+                    </div>`).join('')}
+                  ${state.config.network_shortcuts.map((ns, idx) => `
+                    <div class="cloud-card">
+                      <div class="cloud-card-left">
+                        ${ICONS.link}
+                        <div style="min-width:0">
+                          <div class="cloud-card-title">${escapeHtml(ns.name)}</div>
+                          <div class="cloud-card-sub">${escapeHtml(ns.path)}</div>
+                        </div>
+                      </div>
+                      <div style="display:flex;gap:6px">
+                        <button class="pill-btn sm tonal sl" data-nc-open="${escapeHtml(ns.path)}">Открыть</button>
+                        <button class="pill-btn sm danger sl" data-nc-del-sc="${idx}">Удалить</button>
+                      </div>
+                    </div>`).join('')}
+                </div>` : ''}
+            </div>
+          ` : `
+            <div style="display:flex;flex-direction:column;gap:10px;max-height:66vh;overflow-y:auto;padding-right:2px">
+              <div class="cloud-card featured" style="flex-direction:column;align-items:stretch;gap:10px">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+                  <div class="cloud-card-left">
+                    ${ICONS.gdrive}
+                    <div style="min-width:0">
+                      <div class="cloud-card-title">Облачный Google Диск (без сохранения на ПК)</div>
+                      <div class="cloud-card-sub">Загружайте файлы напрямую в облако — токены защищены шифрованием Windows DPAPI</div>
+                    </div>
+                  </div>
+                  ${gd?.connected ? `<span class="meta-pill tonal">Подключён</span>` : ''}
+                </div>
+
+                ${gd?.connected ? `
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:12px;background:var(--surface-container)">
+                    <div style="min-width:0">
+                      <div style="font-size:12.5px;font-weight:600">${escapeHtml(gd.email || 'Google Диск')}</div>
+                      <div style="font-size:11px;color:var(--on-surface-variant)" class="num">Занято ${formatSize(gd.used_bytes)} из ${formatSize(gd.limit_bytes || 15 * 1024 * 1024 * 1024)}</div>
+                    </div>
+                    <div style="display:flex;gap:6px">
+                      <button class="pill-btn sm primary sl" id="ncOpenCloudGdrive">Открыть Диск</button>
+                      <button class="pill-btn sm danger sl" id="ncDisconnCloudGdrive">Выйти</button>
+                    </div>
+                  </div>
+                ` : `
+                  <div class="form-grid-2">
+                    <div class="field-box">
+                      <label class="field-label">Google OAuth Client ID</label>
+                      <input class="field-input" id="gdClientId" placeholder="12345...apps.googleusercontent.com" />
+                    </div>
+                    <div class="field-box">
+                      <label class="field-label">Client Secret (необязательно с PKCE)</label>
+                      <input class="field-input" id="gdClientSecret" type="password" placeholder="GOCSPX-..." />
+                    </div>
+                  </div>
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+                    <button class="link-btn" id="gdCloudConsoleBtn">Где взять Client ID? (Google Cloud)</button>
+                    <button class="pill-btn sm primary sl" id="gdOAuthLoginBtn">${ICONS.gdrive} Войти через Google</button>
+                  </div>
+
+                  <div class="sp-sep"></div>
+                  <div style="display:flex;flex-direction:column;gap:6px">
+                    <div style="display:flex;align-items:center;justify-content:space-between">
+                      <label class="field-label">Или быстрый вход по Access Token (OAuth Playground)</label>
+                      <button class="link-btn" id="gdPlaygroundBtn">Получить токен</button>
+                    </div>
+                    <div style="display:flex;gap:6px">
+                      <input class="field-input" id="gdAccessToken" placeholder="ya29.a0..." style="flex:1" />
+                      <button class="pill-btn sm tonal sl" id="gdTokenConnectBtn">Подключить</button>
+                    </div>
+                  </div>
+                `}
+              </div>
+
+              <div class="cloud-card">
+                <div class="cloud-card-left">
+                  ${ICONS.folderOpen}
+                  <div style="min-width:0">
+                    <div class="cloud-card-title">Локальная папка / Google Drive для ПК</div>
+                    <div class="cloud-card-sub">${env.has_gdrive_desktop ? 'Google Drive для ПК установлен' : 'Выбрать смонтированный диск (G:\\) или открыть в браузере'}</div>
+                  </div>
+                </div>
+                <div style="display:flex;gap:6px">
+                  <button class="pill-btn sm outline sl" id="ncPickGdrive">${ICONS.plus} Папка…</button>
+                  ${env.has_gdrive_desktop
+                    ? `<button class="pill-btn sm tonal sl" id="ncLaunchGdrive">Запустить</button>`
+                    : `<button class="pill-btn sm outline sl" id="ncWebGdrive">Веб</button>`}
+                </div>
+              </div>
+
+              ${env.has_rclone ? `
+                <div class="cloud-card" style="flex-direction:column;align-items:stretch;gap:8px">
+                  <div style="display:flex;align-items:center;justify-content:space-between">
+                    <div class="cloud-card-title">Монтирование через rclone</div>
+                    <span class="meta-pill">rclone найден</span>
+                  </div>
+                  ${env.rclone_remotes.length ? `
+                    <div class="form-grid">
+                      <select class="st-select" id="ncRcloneLetter" style="min-width:0;width:100%">
+                        ${letters.map(l => `<option value="${escapeHtml(l)}">${escapeHtml(l)}</option>`).join('')}
+                      </select>
+                      <div style="display:flex;gap:6px">
+                        <select class="st-select" id="ncRcloneRemote" style="flex:1;min-width:0">
+                          ${env.rclone_remotes.map(r => `<option value="${escapeHtml(r)}">${escapeHtml(r)}:</option>`).join('')}
+                        </select>
+                        <button class="pill-btn sm primary sl" id="ncRcloneMount">Смонтировать</button>
+                      </div>
+                    </div>
+                  ` : `<div style="font-size:12px;color:var(--on-surface-variant)">В rclone пока нет remotes (выполните <code>rclone config</code>).</div>`}
+                </div>` : ''}
+
+              ${clouds.length ? `
+                <div class="field-label" style="margin-top:2px">Подключённые и найденные локальные облака</div>
+                <div style="display:flex;flex-direction:column;gap:6px">
+                  ${clouds.map(c => `
+                    <div class="cloud-card">
+                      <div class="cloud-card-left">
+                        ${cloudIcon(c.provider)}
+                        <div style="min-width:0">
+                          <div class="cloud-card-title">${escapeHtml(c.name)} ${c.auto_detected ? '<span class="meta-pill" style="margin-left:4px">Авто</span>' : ''}</div>
+                          <div class="cloud-card-sub" title="${escapeHtml(c.path)}">${escapeHtml(c.path)}</div>
+                        </div>
+                      </div>
+                      <div style="display:flex;gap:6px">
+                        <button class="pill-btn sm tonal sl" data-nc-open="${escapeHtml(c.path)}">Открыть</button>
+                        ${!c.auto_detected ? `<button class="pill-btn sm danger sl" data-nc-rm-cloud="${escapeHtml(c.id)}">Убрать</button>` : ''}
+                      </div>
+                    </div>`).join('')}
+                </div>` : ''}
+            </div>
+          `}
+        </div>
+      `);
+
+      document.getElementById('ncClose').onclick = closeModal;
+      document.querySelectorAll('[data-nc-tab]').forEach(b => {
+        b.onclick = () => { activeTabMode = b.dataset.ncTab; renderModal(); };
+      });
+      document.querySelectorAll('[data-nc-open]').forEach(b => {
+        b.onclick = () => { closeModal(); navigateTo(b.dataset.ncOpen); };
+      });
+      document.querySelectorAll('[data-nc-disconn]').forEach(b => {
+        b.onclick = async () => {
+          try {
+            await rika('disconnect_network_drive', { letter: b.dataset.ncDisconn });
+            showToast(`Диск ${b.dataset.ncDisconn} отключён`);
+            await refreshNetworkAndCloud();
+            render();
+            renderModal();
+          } catch (e) { showToast(e.message); }
+        };
+      });
+      document.querySelectorAll('[data-nc-del-sc]').forEach(b => {
+        b.onclick = () => {
+          state.config.network_shortcuts.splice(Number(b.dataset.ncDelSc), 1);
+          persistConfig();
+          render();
+          renderModal();
+        };
+      });
+      document.querySelectorAll('[data-nc-rm-cloud]').forEach(b => {
+        b.onclick = () => {
+          state.config.cloud_drives = state.config.cloud_drives.filter(c => c.id !== b.dataset.ncRmCloud);
+          persistConfig();
+          render();
+          renderModal();
+        };
+      });
+
+      const connBtn = document.getElementById('ncConnectBtn');
+      if (connBtn) connBtn.onclick = async () => {
+        const letter = document.getElementById('ncLetter').value;
+        const remote = document.getElementById('ncRemote').value.trim();
+        const username = document.getElementById('ncUser').value.trim();
+        const password = document.getElementById('ncPass').value;
+        const persistent = document.getElementById('ncPersist').checked;
+        if (!remote) { showToast('Введите сетевой путь'); return; }
+        connBtn.disabled = true;
+        connBtn.textContent = 'Подключаем…';
+        try {
+          const res = await rika('map_network_drive', { letter, remote, username, password, persistent });
+          await refreshNetworkAndCloud();
+          closeModal();
+          showToast(`Сетевой диск подключён: ${res.path}`);
+          navigateTo(res.path);
+        } catch (err) {
+          showToast(err.message);
+          renderModal();
+        }
+      };
+
+      const addScBtn = document.getElementById('ncAddShortcut');
+      if (addScBtn) addScBtn.onclick = () => {
+        const remote = document.getElementById('ncRemote').value.trim();
+        if (!remote) { showToast('Введите сетевой путь \\\\server\\share'); return; }
+        const name = remote.replace(/^\\+/, '').split('\\').filter(Boolean).slice(-1)[0] || remote;
+        state.config.network_shortcuts.push({ name, path: remote });
+        persistConfig();
+        render();
+        renderModal();
+        showToast(`Добавлен сетевой ярлык: ${name}`);
+      };
+
+      const pickG = document.getElementById('ncPickGdrive');
+      if (pickG) pickG.onclick = async () => {
+        try {
+          const res = await rika('pick_folder', { title: 'Выберите папку или диск Google Диска' });
+          if (res.path) {
+            const label = 'Google Диск · ' + baseNameOf(res.path);
+            state.config.cloud_drives.push({
+              id: 'gd-' + Date.now(),
+              provider: 'gdrive',
+              name: label,
+              path: res.path
+            });
+            persistConfig();
+            showToast(`Подключён: ${label}`);
+            render();
+            renderModal();
+          }
+        } catch (e) { showToast(e.message); }
+      };
+
+      const launchG = document.getElementById('ncLaunchGdrive');
+      if (launchG) launchG.onclick = async () => {
+        try {
+          await rika('launch_gdrive_desktop');
+          showToast('Запускаем Google Диск для компьютера…');
+          setTimeout(async () => { await refreshNetworkAndCloud(); render(); }, 3000);
+        } catch (e) { showToast(e.message); }
+      };
+      const webG = document.getElementById('ncWebGdrive');
+      if (webG) webG.onclick = () => rika('open_url', { url: 'https://drive.google.com/' });
+
+      const openCloudGd = document.getElementById('ncOpenCloudGdrive');
+      if (openCloudGd) openCloudGd.onclick = () => { closeModal(); navigateTo('__GDRIVE__/root'); };
+
+      const disconnCloudGd = document.getElementById('ncDisconnCloudGdrive');
+      if (disconnCloudGd) disconnCloudGd.onclick = async () => {
+        await rika('gdrive_disconnect');
+        state.gdriveStatus = { connected: false, email: '', used_bytes: 0, limit_bytes: 0, has_client_id: false };
+        showToast('Облачный Google Диск отключён');
+        render();
+        renderModal();
+      };
+
+      const gdConsole = document.getElementById('gdCloudConsoleBtn');
+      if (gdConsole) gdConsole.onclick = () => rika('open_url', { url: 'https://console.cloud.google.com/apis/credentials' });
+
+      const gdPlay = document.getElementById('gdPlaygroundBtn');
+      if (gdPlay) gdPlay.onclick = () => rika('open_url', { url: 'https://developers.google.com/oauthplayground/?scope=https://www.googleapis.com/auth/drive' });
+
+      const gdOAuthBtn = document.getElementById('gdOAuthLoginBtn');
+      if (gdOAuthBtn) gdOAuthBtn.onclick = async () => {
+        const cid = document.getElementById('gdClientId').value.trim();
+        const csec = document.getElementById('gdClientSecret').value.trim();
+        if (!cid) { showToast('Введите Google OAuth Client ID'); return; }
+        gdOAuthBtn.disabled = true;
+        gdOAuthBtn.textContent = 'Ждём вход в браузере…';
+        try {
+          const st = await rika('gdrive_connect_oauth', { client_id: cid, client_secret: csec });
+          state.gdriveStatus = { ...state.gdriveStatus, ...st, connected: true };
+          closeModal();
+          showToast(`Google Диск подключён (${state.gdriveStatus.email || 'OK'})`);
+          navigateTo('__GDRIVE__/root');
+        } catch (err) {
+          showToast(err.message);
+          renderModal();
+        }
+      };
+
+      const gdTokBtn = document.getElementById('gdTokenConnectBtn');
+      if (gdTokBtn) gdTokBtn.onclick = async () => {
+        const tok = document.getElementById('gdAccessToken').value.trim();
+        if (!tok) { showToast('Вставьте Access Token'); return; }
+        gdTokBtn.disabled = true;
+        gdTokBtn.textContent = 'Проверка…';
+        try {
+          const st = await rika('gdrive_connect_token', { token: tok });
+          state.gdriveStatus = { ...state.gdriveStatus, ...st, connected: true };
+          closeModal();
+          showToast(`Google Диск подключён (${state.gdriveStatus.email || 'OK'})`);
+          navigateTo('__GDRIVE__/root');
+        } catch (err) {
+          showToast(err.message);
+          renderModal();
+        }
+      };
+
+      const rMount = document.getElementById('ncRcloneMount');
+      if (rMount) rMount.onclick = async () => {
+        const remote = document.getElementById('ncRcloneRemote').value;
+        const letter = document.getElementById('ncRcloneLetter').value;
+        try {
+          const res = await rika('rclone_mount_drive', { remote, letter });
+          showToast(`rclone монтирует ${remote}: на ${res.path}`);
+          setTimeout(async () => { await refreshNetworkAndCloud(); render(); renderModal(); }, 1800);
+        } catch (e) { showToast(e.message); }
+      };
+    };
+
+    renderModal();
+  }
+
+  /* =====================================================================
+     RICO PENGUIN EASTER EGG (ZERO EMOJIS, UNIFIED WALLPAPER SYSTEM!)
+     ===================================================================== */
+  const RICO_QUOTES = [
+    '«Кабум?» — «Да, Рико, кабум!»',
+    '«Рико, доставай динамит! ...или хотя бы 7-Zip.»',
+    '«Улыбаемся и машем, парни! Файлы сами себя не разберут.»',
+    '«Ковальски, анализ!» — «Сэр, здесь 100% чистый Rust и ноль лагов!»',
+    '«Не трогайте ледяной блок — там кэш Windows!»'
+  ];
+  let ricoClickCount = 0;
+  let ricoClickTimer = null;
+  let ricoQuoteIdx = 0;
+
+  function registerRicoLogoTap() {
+    ricoClickCount++;
+    clearTimeout(ricoClickTimer);
+    ricoClickTimer = setTimeout(() => { ricoClickCount = 0; }, 1400);
+    if (ricoClickCount >= 5) {
+      ricoClickCount = 0;
+      openRicoEasterEgg();
+    }
+  }
+
+  function openRicoEasterEgg() {
+    const app = document.getElementById('rikaApp');
+    if (app) {
+      app.classList.remove('rico-kaboom-shake');
+      void app.offsetWidth;
+      app.classList.add('rico-kaboom-shake');
+      setTimeout(() => app.classList.remove('rico-kaboom-shake'), 480);
+    }
+
+    const quote = RICO_QUOTES[ricoQuoteIdx % RICO_QUOTES.length];
+    ricoQuoteIdx++;
+
+    openModal(`
+      <div class="rico-modal" id="ricoModalBox">
+        <div class="rico-img-wrap">
+          <img src="/assets/rico.jpg" alt="Пингвин Рико">
+          <span class="rico-badge">КАБУМ!</span>
+        </div>
+        <div class="rico-quote" id="ricoQuoteText">${escapeHtml(quote)}</div>
+        <div class="rico-sub">${ICONS.penguin}<span>Секретная пасхалка Rika · вы нашли легендарного Рико</span></div>
+        <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;margin-top:2px">
+          <button class="pill-btn sm tonal sl" id="ricoKaboomBtn">${ICONS.kaboom} Ещё раз КАБУМ!</button>
+          <button class="pill-btn sm outline sl" id="ricoSetBgBtn">${ICONS.fileImage} Поставить Рико на фон</button>
+          <button class="pill-btn sm primary sl" id="ricoCloseBtn">Улыбаемся и машем</button>
+        </div>
+      </div>
+    `);
+
+    document.getElementById('ricoCloseBtn').onclick = closeModal;
+    document.getElementById('ricoKaboomBtn').onclick = () => {
+      const box = document.getElementById('ricoModalBox');
+      const qt = document.getElementById('ricoQuoteText');
+      if (qt) qt.textContent = RICO_QUOTES[ricoQuoteIdx++ % RICO_QUOTES.length];
+      if (box) {
+        box.classList.remove('rico-kaboom-shake');
+        void box.offsetWidth;
+        box.classList.add('rico-kaboom-shake');
+      }
+      if (app) {
+        app.classList.remove('rico-kaboom-shake');
+        void app.offsetWidth;
+        app.classList.add('rico-kaboom-shake');
+        setTimeout(() => app.classList.remove('rico-kaboom-shake'), 480);
+      }
+    };
+    document.getElementById('ricoSetBgBtn').onclick = () => {
+      state.config.bg_photo_path = '__RICO_BG__';
+      state.config.bg_scope = 'sidebar';
+      state.config.bg_blur = 4;
+      state.config.bg_dim = 40;
+      state.config.surface_opacity = 62;
+      applyThemeAndBackdrop();
+      persistConfig();
+      closeModal();
+      render();
+      showToast('Рико теперь охраняет вашу боковую панель!');
+    };
+  }
+
+  /* =====================================================================
+     CUSTOM PROPERTIES DIALOG (LOCAL RUST ANALYTICS + CLOUD GUARD!)
      ===================================================================== */
   async function openPropertiesDialog(targetPath) {
-    if (!targetPath || targetPath === '__PC__') return;
+    if (!targetPath || targetPath === '__PC__' || targetPath === '__SETTINGS__') return;
+
+    if (isGDrivePath(targetPath)) {
+      const item = getVisibleEntries().find(e => e.path === targetPath);
+      const name = item ? item.name : baseNameOf(targetPath);
+      const sizeStr = item ? (item.is_dir ? 'Папка' : formatSize(item.size)) : '—';
+      const modStr = item ? formatDateMs(item.modified_ms, item.modified_str) : '—';
+      openModal(`
+        <div class="props-dialog" style="width:480px">
+          <div class="props-header">
+            <div class="props-hero-ico">${ICONS.gdrive}</div>
+            <div class="props-title-box">
+              <h2 title="${escapeHtml(name)}">${escapeHtml(name)}</h2>
+              <div class="props-path">Google Диск · облачный объект</div>
+            </div>
+            <button class="pill-btn icon sl" id="pClose">${ICONS.close}</button>
+          </div>
+          <div class="kpi-strip num">
+            <div class="kpi-tile"><strong>${escapeHtml(sizeStr)}</strong><span>Размер</span></div>
+            <div class="kpi-tile"><strong>${escapeHtml(item?.ext ? '.' + item.ext.toUpperCase() : (item?.is_dir ? 'DIR' : 'CLOUD'))}</strong><span>Тип</span></div>
+            <div class="kpi-tile"><strong>${escapeHtml(modStr)}</strong><span>Изменён</span></div>
+          </div>
+          <div class="modal-footer">
+            ${item && !item.is_dir ? `<button class="pill-btn sm tonal sl" id="pGdDl">${ICONS.download} Скачать</button>` : ''}
+            ${item?.web_view_link ? `<button class="pill-btn sm outline sl" id="pGdWeb">${ICONS.globe} В браузере</button>` : ''}
+            <button class="pill-btn sm primary sl" id="pDone">Готово</button>
+          </div>
+        </div>`);
+      document.getElementById('pClose').onclick = closeModal;
+      document.getElementById('pDone').onclick = closeModal;
+      const dl = document.getElementById('pGdDl');
+      if (dl && item) dl.onclick = () => { closeModal(); downloadGDriveEntry(item, null); };
+      const wb = document.getElementById('pGdWeb');
+      if (wb && item?.web_view_link) wb.onclick = () => rika('open_url', { url: item.web_view_link });
+      return;
+    }
+
     openModal(`
-      <div class="props-dialog" style="width:480px;align-items:center;padding:34px 24px">
+      <div class="props-dialog" style="width:460px;align-items:center;padding:34px 24px">
         <div class="props-hero-ico">${ICONS.chart}</div>
         <div style="font-family:var(--font-display);font-size:15px;font-weight:700">Сканируем ${escapeHtml(baseNameOf(targetPath))}…</div>
         <div style="font-size:12.5px;color:var(--on-surface-variant)">Параллельный анализ состава файлов на Rust</div>
@@ -782,7 +2156,7 @@
                 <div class="segmented-bar">
                   ${p.categories.map(c => {
                     const pct = p.total_bytes > 0 ? Math.max(2, (c.bytes / p.total_bytes) * 100) : 0;
-                    return `<div class="seg-part" style="width:${pct.toFixed(1)}%;background:${CAT_COLORS[c.key] || 'var(--primary)'}" title="${c.label}: ${formatSize(c.bytes)}"></div>`;
+                    return `<div class="seg-part" style="width:${pct.toFixed(1)}%;background:${CAT_COLORS[c.key] || 'var(--primary)'}" title="${escapeHtml(c.label)}: ${formatSize(c.bytes)}"></div>`;
                   }).join('')}
                 </div>
                 <div class="analytics-grid">
@@ -801,7 +2175,7 @@
                         <div class="cat-row">
                           <div class="cat-row-head">
                             <span class="cat-dot" style="background:${col}"></span>
-                            <span class="cat-name">${c.label}</span>
+                            <span class="cat-name">${escapeHtml(c.label)}</span>
                             <span class="cat-count">${c.count} шт. · ${pct}%</span>
                             <span class="cat-size">${formatSize(c.bytes)}</span>
                           </div>
@@ -816,7 +2190,7 @@
             ${p.top_heavy.length ? `
               <div>
                 <div class="nav-sec-head" style="padding:0 4px 6px">
-                  <span class="nav-sec-title">Самые тяжёлые файлы внутри (клик — перейти)</span>
+                  <span class="nav-sec-title">Самые тяжёлые файлы внутри</span>
                 </div>
                 <div class="heavy-list num">
                   ${p.top_heavy.map(h => {
@@ -841,8 +2215,9 @@
             </div>
 
             <div class="modal-footer">
-              <button class="pill-btn sm sl" id="pZip">${ICONS.archive} Сжать в ZIP</button>
-              ${state.hasWinrar ? `<button class="pill-btn sm sl" id="pRar">${ICONS.fileArchive} Сжать в RAR</button>` : ''}
+              <button class="pill-btn sm sl" id="pZip">${ICONS.archive} ZIP</button>
+              <button class="pill-btn sm sl" id="p7z">${ICONS.fileArchive} 7Z</button>
+              ${state.hasWinrar ? `<button class="pill-btn sm sl" id="pRar">${ICONS.fileArchive} RAR</button>` : ''}
               <button class="pill-btn sm sl" id="pWinProps">${ICONS.explorer} Windows</button>
               <button class="pill-btn sm primary sl" id="pDone">Готово</button>
             </div>
@@ -850,6 +2225,7 @@
         `);
 
         document.getElementById('pZip').onclick = () => { closeModal(); doCompress('zip', [p.path]); };
+        document.getElementById('p7z').onclick = () => { closeModal(); doCompress('7z', [p.path]); };
         const pr = document.getElementById('pRar');
         if (pr) pr.onclick = () => { closeModal(); doCompress('rar', [p.path]); };
         document.querySelectorAll('[data-jump-file]').forEach(row => {
@@ -888,7 +2264,7 @@
                   <span style="font-size:11.5px;color:var(--on-surface-variant)">SHA-256</span>
                   <button class="pill-btn sm sl" id="pCopySha">${ICONS.copy} Копировать</button>
                 </div>
-                <div style="font-family:var(--font-mono);font-size:11px;word-break:break-all;background:var(--surface-cont-solid);padding:8px 10px;border-radius:10px;user-select:text">${p.sha256}</div>
+                <div style="font-family:var(--font-mono);font-size:11px;word-break:break-all;background:var(--surface-cont-solid);padding:8px 10px;border-radius:10px;user-select:text">${escapeHtml(p.sha256)}</div>
               </div>` : ''}
             <div style="font-size:12px;color:var(--on-surface-variant)" class="num">
               Создан: <strong style="color:var(--on-surface)">${escapeHtml(p.created_str)}</strong> · Изменён: <strong style="color:var(--on-surface)">${escapeHtml(p.modified_str)}</strong>
@@ -916,185 +2292,149 @@
   }
 
   /* =====================================================================
-     APPEARANCE & CUSTOM BACKGROUND PHOTO SETTINGS MODAL
+     SPLIT-ISLAND CONTEXT MENU + ROCK-SOLID JS SUBMENU HOVER CONTROLLER
      ===================================================================== */
-  function openAppearanceModal() {
-    const cfg = state.config;
-    const hasPhoto = Boolean(cfg.bg_photo_path);
+  const ctxSubCloseTimers = new Map();
 
-    openModal(`
-      <div class="settings-dialog">
-        <div class="props-header">
-          <div class="props-hero-ico">${ICONS.palette}</div>
-          <div class="props-title-box">
-            <h2>Оформление и фон</h2>
-            <div class="props-path">Material 3 Expressive · Своё фото и блюр</div>
-          </div>
-          <button class="pill-btn icon sl" id="stClose">${ICONS.close}</button>
-        </div>
+  function clearAllCtxSubTimers() {
+    for (const t of ctxSubCloseTimers.values()) clearTimeout(t);
+    ctxSubCloseTimers.clear();
+  }
 
-        <div class="settings-sec">
-          <div style="display:flex;align-items:center;justify-content:space-between">
-            <span class="settings-sec-title">Тема и акцент</span>
-            <div class="cbg">
-              <button class="cbg-btn sl ${cfg.theme === 'dark' ? 'active' : ''}" data-set-theme="dark">Тёмная</button>
-              <button class="cbg-btn sl ${cfg.theme === 'light' ? 'active' : ''}" data-set-theme="light">Светлая</button>
-            </div>
-          </div>
-          <div class="swatches-row">
-            ${[272, 152, 48, 238, 340, 195].map(h => `
-              <button class="swatch ${cfg.hue === h ? 'active' : ''}" data-set-hue="${h}" style="background:oklch(0.72 0.14 ${h})"></button>
-            `).join('')}
-            <span class="num" id="hueLabel" style="margin-left:auto;font-size:12px;font-weight:700;color:var(--primary)">${cfg.hue}°</span>
-          </div>
-          <input type="range" min="0" max="360" value="${cfg.hue}" class="m3-range hue-bar" id="hueSlider">
-        </div>
+  function bindContextSubmenus(menu) {
+    clearAllCtxSubTimers();
+    const wraps = [...menu.querySelectorAll('.ctx-sub-wrap')];
+    const z = getUiZoom();
 
-        <div class="settings-sec">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-            <span class="settings-sec-title">Фото на фон</span>
-            <div style="display:flex;gap:6px">
-              <button class="pill-btn sm tonal sl" id="pickBgBtn">${ICONS.fileImage} Выбрать фото…</button>
-              ${hasPhoto ? `<button class="pill-btn sm danger sl" id="clearBgBtn">Убрать</button>` : ''}
-            </div>
-          </div>
-
-          <div class="bg-preview-box">
-            ${hasPhoto ? `<img src="${localFileUrl(cfg.bg_photo_path)}" alt=""><div class="bpb-veil"></div>` : ''}
-            <span class="bpb-label">${hasPhoto ? escapeHtml(baseNameOf(cfg.bg_photo_path)) : 'Сплошные поверхности M3E (без фото)'}</span>
-          </div>
-
-          <div class="slider-row">
-            <div class="slider-head"><span>Размытие фото (Blur)</span><strong class="num" id="blurVal">${cfg.bg_blur} px</strong></div>
-            <input type="range" min="0" max="32" value="${cfg.bg_blur}" class="m3-range" id="blurSlider" ${hasPhoto ? '' : 'disabled style="opacity:.45"'}>
-          </div>
-
-          <div class="slider-row">
-            <div class="slider-head"><span>Затемнение фона</span><strong class="num" id="dimVal">${cfg.bg_dim}%</strong></div>
-            <input type="range" min="0" max="85" value="${cfg.bg_dim}" class="m3-range" id="dimSlider" ${hasPhoto ? '' : 'disabled style="opacity:.45"'}>
-          </div>
-
-          <div class="slider-row">
-            <div class="slider-head"><span>Плотность панелей поверх фото</span><strong class="num" id="alphaVal">${cfg.surface_opacity}%</strong></div>
-            <input type="range" min="55" max="100" value="${cfg.surface_opacity}" class="m3-range" id="alphaSlider" ${hasPhoto ? '' : 'disabled style="opacity:.45"'}>
-          </div>
-        </div>
-
-        <div class="settings-sec" style="padding:10px 14px">
-          <button class="sp-switch-row" id="toggleHiddenBtn">
-            <div class="sp-sw-text">
-              <strong>Показывать скрытые и системные файлы</strong>
-              <span>Файлы с атрибутом Hidden / System в Windows</span>
-            </div>
-            <span class="m3-switch ${cfg.show_hidden ? 'on' : ''}"></span>
-          </button>
-        </div>
-
-        <div class="modal-footer">
-          <button class="pill-btn sm primary sl" id="stDone">Готово</button>
-        </div>
-      </div>
-    `);
-
-    document.getElementById('stClose').onclick = closeModal;
-    document.getElementById('stDone').onclick = closeModal;
-
-    document.querySelectorAll('[data-set-theme]').forEach(b => {
-      b.onclick = () => {
-        state.config.theme = b.dataset.setTheme;
-        applyThemeAndBackdrop();
-        persistConfig();
-        openAppearanceModal();
-      };
-    });
-
-    document.querySelectorAll('[data-set-hue]').forEach(b => {
-      b.onclick = () => {
-        state.config.hue = Number(b.dataset.setHue);
-        applyThemeAndBackdrop();
-        persistConfig();
-        openAppearanceModal();
-      };
-    });
-
-    const hueSlider = document.getElementById('hueSlider');
-    hueSlider.oninput = e => {
-      state.config.hue = Number(e.target.value);
-      document.getElementById('hueLabel').textContent = `${state.config.hue}°`;
-      applyThemeAndBackdrop();
-      persistConfig();
+    const cancelClose = (wrap) => {
+      const tid = ctxSubCloseTimers.get(wrap);
+      if (tid) { clearTimeout(tid); ctxSubCloseTimers.delete(wrap); }
     };
 
-    document.getElementById('pickBgBtn').onclick = async () => {
-      try {
-        const res = await rika('pick_bg_photo');
-        if (res.path) {
-          state.config.bg_photo_path = res.path;
-          state.bgCacheBust++;
-          applyThemeAndBackdrop();
-          persistConfig();
-          renderTitlebar();
-          openAppearanceModal();
-          showToast('Фото на фон установлено');
-        }
-      } catch (err) {
-        showToast(err.message);
+    const closeWrap = (wrap) => {
+      cancelClose(wrap);
+      wrap.classList.remove('sub-open');
+    };
+
+    const openWrap = (wrap) => {
+      cancelClose(wrap);
+      for (const other of wraps) {
+        if (other !== wrap) closeWrap(other);
+      }
+      const sub = wrap.querySelector(':scope > .ctx-submenu');
+      if (!sub) return;
+      sub.classList.remove('flip-left');
+      sub.style.top = '-6px';
+      wrap.classList.add('sub-open');
+
+      const menuRect = menu.getBoundingClientRect();
+      const subRect = sub.getBoundingClientRect();
+      if (menuRect.right + subRect.width + 8 > window.innerWidth && menuRect.left - subRect.width - 8 >= 0) {
+        sub.classList.add('flip-left');
+      }
+
+      const sr2 = sub.getBoundingClientRect();
+      if (sr2.bottom > window.innerHeight - 10) {
+        const over = (sr2.bottom - (window.innerHeight - 10)) / z;
+        const maxUp = (sr2.top - 8) / z;
+        sub.style.top = `${-6 - Math.ceil(Math.min(over, Math.max(0, maxUp)))}px`;
       }
     };
 
-    const clearBtn = document.getElementById('clearBgBtn');
-    if (clearBtn) clearBtn.onclick = () => {
-      state.config.bg_photo_path = null;
-      applyThemeAndBackdrop();
-      persistConfig();
-      renderTitlebar();
-      openAppearanceModal();
-      showToast('Возвращён чистый сплошной фон');
+    const scheduleClose = (wrap) => {
+      cancelClose(wrap);
+      const tid = setTimeout(() => {
+        ctxSubCloseTimers.delete(wrap);
+        wrap.classList.remove('sub-open');
+      }, 260);
+      ctxSubCloseTimers.set(wrap, tid);
     };
 
-    const blurSlider = document.getElementById('blurSlider');
-    blurSlider.oninput = e => {
-      state.config.bg_blur = Number(e.target.value);
-      document.getElementById('blurVal').textContent = `${state.config.bg_blur} px`;
-      applyThemeAndBackdrop();
-      persistConfig();
-    };
+    for (const wrap of wraps) {
+      const sub = wrap.querySelector(':scope > .ctx-submenu');
+      const trigger = wrap.querySelector(':scope > .ctx-item.has-sub');
 
-    const dimSlider = document.getElementById('dimSlider');
-    dimSlider.oninput = e => {
-      state.config.bg_dim = Number(e.target.value);
-      document.getElementById('dimVal').textContent = `${state.config.bg_dim}%`;
-      applyThemeAndBackdrop();
-      persistConfig();
-    };
+      wrap.addEventListener('mouseenter', () => openWrap(wrap));
+      wrap.addEventListener('mouseleave', () => scheduleClose(wrap));
 
-    const alphaSlider = document.getElementById('alphaSlider');
-    alphaSlider.oninput = e => {
-      state.config.surface_opacity = Number(e.target.value);
-      document.getElementById('alphaVal').textContent = `${state.config.surface_opacity}%`;
-      applyThemeAndBackdrop();
-      persistConfig();
-    };
-
-    document.getElementById('toggleHiddenBtn').onclick = () => {
-      state.config.show_hidden = !state.config.show_hidden;
-      persistConfig();
-      refreshCurrentDir(true);
-      openAppearanceModal();
-    };
+      if (sub) {
+        sub.addEventListener('mouseenter', () => cancelClose(wrap));
+      }
+      if (trigger) {
+        trigger.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (wrap.classList.contains('sub-open')) closeWrap(wrap);
+          else openWrap(wrap);
+        });
+      }
+    }
   }
 
-  /* =====================================================================
-     CUSTOM SPLIT-ISLAND CONTEXT MENU (Approved Style A · Острова)
-     ===================================================================== */
+  function positionContextMenu(menu, clientX, clientY) {
+    const z = getUiZoom();
+    const vw = window.innerWidth / z;
+    const vh = window.innerHeight / z;
+    const zx = clientX / z;
+    const zy = clientY / z;
+    const mw = menu.offsetWidth || 292;
+    const mh = menu.offsetHeight || 340;
+    menu.style.left = Math.max(8, Math.min(zx, vw - mw - 10)) + 'px';
+    menu.style.top  = Math.max(8, Math.min(zy, vh - mh - 10)) + 'px';
+  }
+
   function showContextMenu(x, y, entry) {
     const menu = document.getElementById('ctxMenu');
+    clearAllCtxSubTimers();
     const curDir = currentPath();
-    const flipLeft = x + 520 > window.innerWidth;
+    const cfg = state.config;
+
+    // Cloud Google Drive Context Menu
+    if (isGDrivePath(curDir)) {
+      if (entry) {
+        menu.innerHTML = `
+          <div class="ctx-island">
+            <div class="ctx-target-head">${iconForEntry(entry).svg} <span>${escapeHtml(entry.name)}</span></div>
+            ${entry.is_dir
+              ? `<button class="ctx-item accent sl" data-ctx="open">${ICONS.folderOpen} <span>Открыть папку</span></button>`
+              : `<button class="ctx-item accent sl" data-ctx="gd-download">${ICONS.download} <span>Скачать на ПК…</span></button>`}
+            ${entry.web_view_link ? `<button class="ctx-item sl" data-ctx="gd-web">${ICONS.globe} <span>Открыть в браузере</span></button>` : ''}
+            <button class="ctx-item sl" data-ctx="rename">${ICONS.rename} <span>Переименовать (F2)</span></button>
+            <button class="ctx-item sl" data-ctx="props">${ICONS.info} <span>Сведения</span></button>
+            <button class="ctx-item sl" style="color:var(--danger)" data-ctx="delete">${ICONS.trash} <span>Удалить в корзину Диска</span></button>
+          </div>`;
+      } else {
+        menu.innerHTML = `
+          <div class="ctx-island">
+            <button class="ctx-item accent sl" data-ctx="gd-upload">${ICONS.upload} <span>Загрузить файлы на Диск…</span></button>
+            <button class="ctx-item sl" data-ctx="new-folder">${ICONS.newFolder} <span>Создать папку</span></button>
+            <button class="ctx-item sl" data-ctx="paste">${ICONS.paste} <span>Вставить (загрузить с ПК)</span></button>
+            <button class="ctx-item sl" data-ctx="refresh">${ICONS.refresh} <span>Обновить (F5)</span></button>
+          </div>`;
+      }
+      menu.classList.add('open');
+      positionContextMenu(menu, x, y);
+      menu.querySelectorAll('[data-ctx]').forEach(btn => {
+        btn.onclick = async () => {
+          const a = btn.dataset.ctx;
+          hideContextMenu();
+          if (a === 'open') openEntry(entry);
+          else if (a === 'gd-download') downloadGDriveEntry(entry, null);
+          else if (a === 'gd-web' && entry.web_view_link) rika('open_url', { url: entry.web_view_link });
+          else if (a === 'gd-upload') doGDrivePickAndUpload();
+          else if (a === 'new-folder') openNewFolderModal(curDir);
+          else if (a === 'paste') doClipboardPaste();
+          else if (a === 'rename') startRename();
+          else if (a === 'props') openPropertiesDialog(entry.path);
+          else if (a === 'delete') doDelete(entry ? [entry.path] : undefined);
+          else if (a === 'refresh') refreshCurrentDir(false);
+        };
+      });
+      return;
+    }
 
     if (entry) {
       const isFolder = entry.is_dir;
-      const isArchive = !isFolder && (entry.ext === 'zip' || entry.ext === 'rar' || entry.ext === '7z');
+      const isArchive = !isFolder && ['zip', '7z', 'rar', 'tar', 'gz', 'tgz', 'xz', 'bz2', 'iso', 'cab'].includes(entry.ext);
       const fav = isFolder && isPinned(entry.path);
 
       const openWithItems = state.installedApps.map(app => `
@@ -1106,7 +2446,7 @@
       const openWithSub = `
         <div class="ctx-sub-wrap">
           <button class="ctx-item has-sub sl">${ICONS.apps} <span>Открыть с помощью</span></button>
-          <div class="ctx-submenu ${flipLeft ? 'flip-left' : ''}">
+          <div class="ctx-submenu">
             ${openWithItems}
             ${openWithItems ? '<div class="ctx-sep"></div>' : ''}
             <button class="ctx-item sl" data-ctx="open-with-win">${ICONS.newWindow} <span>Выбрать программу…</span></button>
@@ -1116,7 +2456,7 @@
       const createSub = isFolder ? `
         <div class="ctx-sub-wrap">
           <button class="ctx-item has-sub sl">${ICONS.plus} <span>Создать внутри</span></button>
-          <div class="ctx-submenu ${flipLeft ? 'flip-left' : ''}">
+          <div class="ctx-submenu">
             <button class="ctx-item sl" data-ctx="new-folder-in">${ICONS.newFolder} <span>Папку</span></button>
             <button class="ctx-item sl" data-ctx="new-txt-in">${ICONS.fileText} <span>Текстовый файл (.txt)</span></button>
             <button class="ctx-item sl" data-ctx="new-md-in">${ICONS.fileCode} <span>Markdown (.md)</span></button>
@@ -1137,7 +2477,8 @@
           <span class="ctx-inline-label">Сжать в архив</span>
           <div class="ctx-mini-pills">
             <button class="ctx-mpill sl" data-ctx="arc-zip">ZIP</button>
-            ${state.hasWinrar ? `<button class="ctx-mpill sl" data-ctx="arc-rar">RAR</button>` : ''}
+            ${cfg.ctx_show_7z ? `<button class="ctx-mpill sl" data-ctx="arc-7z">7Z</button>` : ''}
+            ${state.hasWinrar && cfg.ctx_show_rar ? `<button class="ctx-mpill sl" data-ctx="arc-rar">RAR</button>` : ''}
           </div>
         </div>`;
 
@@ -1164,7 +2505,7 @@
               </div>
             </div>
             <button class="ctx-item sl" data-ctx="pin">${fav ? ICONS.pinFill : ICONS.pin} <span>${fav ? 'Убрать из избранного' : 'В избранное'}</span></button>
-            <button class="ctx-item sl" data-ctx="terminal">${ICONS.terminal} <span>Открыть в Терминале</span></button>
+            ${cfg.ctx_show_terminal ? `<button class="ctx-item sl" data-ctx="terminal">${ICONS.terminal} <span>Открыть в Терминале</span></button>` : ''}
             ${createSub}
           ` : `
             <button class="ctx-item accent sl" data-ctx="open">${ICONS.folderOpen} <span>Открыть</span></button>
@@ -1186,18 +2527,18 @@
           <button class="ctx-item props-highlight sl" data-ctx="props">${ICONS.chart} <span>${isFolder ? 'Свойства и график' : 'Свойства файла'}</span></button>
           <div class="ctx-sub-wrap">
             <button class="ctx-item has-sub sl">${ICONS.info} <span>Больше опций</span></button>
-            <div class="ctx-submenu ${flipLeft ? 'flip-left' : ''}">
-              <button class="ctx-item sl" data-ctx="show-win">${ICONS.explorer} <span>Показать в Проводнике</span></button>
+            <div class="ctx-submenu">
+              ${cfg.ctx_show_explorer ? `<button class="ctx-item sl" data-ctx="show-win">${ICONS.explorer} <span>Показать в Проводнике</span></button>` : ''}
               ${isFolder ? `<button class="ctx-item sl" data-ctx="search-in">${ICONS.search} <span>Поиск в этой папке</span></button>` : ''}
               <button class="ctx-item sl" data-ctx="dup">${ICONS.copy} <span>Дублировать здесь</span></button>
-              ${!isFolder ? `<button class="ctx-item sl" data-ctx="sha">${ICONS.fileCode} <span>Копировать SHA-256</span></button>` : ''}
+              ${!isFolder && cfg.ctx_show_sha ? `<button class="ctx-item sl" data-ctx="sha">${ICONS.fileCode} <span>Копировать SHA-256</span></button>` : ''}
               <button class="ctx-item sl" data-ctx="win-props">${ICONS.explorer} <span>Свойства Windows</span></button>
             </div>
           </div>
         </div>
       `;
     } else {
-      const canEdit = curDir !== '__PC__';
+      const canEdit = curDir !== '__PC__' && curDir !== '__SETTINGS__';
       menu.innerHTML = `
         <div class="ctx-island">
           ${canEdit ? `
@@ -1205,23 +2546,21 @@
             <button class="ctx-item sl" data-ctx="new-txt">${ICONS.fileText} <span>Создать текстовый файл</span></button>
             <button class="ctx-item sl" data-ctx="paste">${ICONS.paste} <span>Вставить (Ctrl+V)</span></button>
             <button class="ctx-item sl" data-ctx="pin-cur">${isPinned(curDir) ? ICONS.pinFill : ICONS.pin} <span>${isPinned(curDir) ? 'Убрать из избранного' : 'Закрепить в избранном'}</span></button>
-            <button class="ctx-item sl" data-ctx="terminal">${ICONS.terminal} <span>Открыть в Терминале</span></button>
+            ${cfg.ctx_show_terminal ? `<button class="ctx-item sl" data-ctx="terminal">${ICONS.terminal} <span>Открыть в Терминале</span></button>` : ''}
           ` : ''}
-          <button class="ctx-item sl" data-ctx="refresh">${ICONS.sort} <span>Обновить (F5)</span></button>
+          <button class="ctx-item sl" data-ctx="refresh">${ICONS.refresh} <span>Обновить (F5)</span></button>
         </div>
         ${canEdit ? `
           <div class="ctx-island">
             <button class="ctx-item props-highlight sl" data-ctx="props-dir">${ICONS.chart} <span>Свойства папки и график</span></button>
-            <button class="ctx-item sl" data-ctx="show-dir">${ICONS.explorer} <span>Показать в Проводнике</span></button>
+            ${cfg.ctx_show_explorer ? `<button class="ctx-item sl" data-ctx="show-dir">${ICONS.explorer} <span>Показать в Проводнике</span></button>` : ''}
           </div>` : ''}
       `;
     }
 
     menu.classList.add('open');
-    const mw = menu.offsetWidth || 284;
-    const mh = menu.offsetHeight || 380;
-    menu.style.left = Math.max(8, Math.min(x, window.innerWidth - mw - 10)) + 'px';
-    menu.style.top  = Math.max(8, Math.min(y, window.innerHeight - mh - 10)) + 'px';
+    positionContextMenu(menu, x, y);
+    bindContextSubmenus(menu);
 
     menu.querySelectorAll('[data-ctx-app]').forEach(btn => {
       btn.onclick = () => {
@@ -1237,7 +2576,7 @@
         hideContextMenu();
         const selPaths = [...state.selected];
         const activePaths = selPaths.length ? selPaths : (entry ? [entry.path] : []);
-        const entries = state.listing?.entries || [];
+        const entries = getVisibleEntries();
 
         if (a === 'open') openEntry(entry);
         else if (a === 'open-tab') openInNewTab(entry.path);
@@ -1258,6 +2597,7 @@
           } catch (e) { showToast(e.message); }
         }
         else if (a === 'arc-zip') doCompress('zip', activePaths);
+        else if (a === 'arc-7z') doCompress('7z', activePaths);
         else if (a === 'arc-rar') doCompress('rar', activePaths);
         else if (a === 'extract-here') doExtract(entry.path, false);
         else if (a === 'extract-sub') doExtract(entry.path, true);
@@ -1298,286 +2638,1546 @@
   }
 
   function hideContextMenu() {
-    document.getElementById('ctxMenu').classList.remove('open');
+    clearAllCtxSubTimers();
+    const menu = document.getElementById('ctxMenu');
+    if (!menu) return;
+    menu.classList.remove('open');
+    menu.querySelectorAll('.sub-open').forEach(el => el.classList.remove('sub-open'));
   }
 
   /* =====================================================================
-     SORTING & VISIBLE LIST
+     SORTING & VISIBLE ENTRIES (USES PER-DIR state.activeSortBy/Asc!)
      ===================================================================== */
   function getVisibleEntries() {
+    const qRaw = state.search.trim();
+    if (qRaw && Array.isArray(state.subSearchResults) && (state.config.search_subfolders || isInGDrive() || currentPath() === '__PC__')) {
+      return sortEntries([...state.subSearchResults]);
+    }
     if (!state.listing) return [];
     let list = [...state.listing.entries];
-    if (state.search.trim()) {
-      const q = state.search.trim().toLowerCase();
-      list = list.filter(e => e.name.toLowerCase().includes(q));
+    if (qRaw) {
+      const cs = state.config.search_case_sensitive;
+      const tokens = (cs ? qRaw : qRaw.toLowerCase()).split(/\s+/).filter(Boolean);
+      list = list.filter(e => {
+        const name = cs ? e.name : e.name.toLowerCase();
+        return tokens.every(t => name.includes(t));
+      });
     }
+    return sortEntries(list);
+  }
+
+  function sortEntries(list) {
     const cfg = state.config;
+    const fp = cfg.smart_folder_split ? 'before' : (cfg.folders_placement || 'before');
+    const by = state.activeSortBy || cfg.sort_by || 'name';
+    const asc = state.activeSortAsc !== false;
     list.sort((a, b) => {
-      if (cfg.smart_folder_split) {
-        if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
-      }
+      if (fp === 'before' && a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
+      if (fp === 'after' && a.is_dir !== b.is_dir) return a.is_dir ? 1 : -1;
       let cmp = 0;
-      if (cfg.sort_by === 'name') cmp = a.name.localeCompare(b.name, 'ru', { numeric: true });
-      else if (cfg.sort_by === 'size') cmp = a.size - b.size;
-      else if (cfg.sort_by === 'type') cmp = (a.is_dir ? '0' : a.ext || 'z').localeCompare(b.is_dir ? '0' : b.ext || 'z', 'ru');
+      if (by === 'name') cmp = a.name.localeCompare(b.name, 'ru', { numeric: true });
+      else if (by === 'size') cmp = a.size - b.size;
+      else if (by === 'type') cmp = (a.is_dir ? '0' : a.ext || 'z').localeCompare(b.is_dir ? '0' : b.ext || 'z', 'ru');
       else cmp = a.modified_ms - b.modified_ms;
-      return cfg.sort_asc ? cmp : -cmp;
+      return asc ? cmp : -cmp;
     });
     return list;
   }
 
   /* =====================================================================
-     RENDERERS
+     SETTINGS SECTIONS, SEARCH REGISTRY & M3E APPEARANCE / UPDATER CARDS
      ===================================================================== */
+  const SETTINGS_SECTIONS = [
+    { id: 'appearance', label: 'Оформление',        icon: ICONS.contrast },
+    { id: 'files',      label: 'Файлы и папки',     icon: ICONS.docs },
+    { id: 'sorting',    label: 'Сортировка и вид',  icon: ICONS.sort },
+    { id: 'startup',    label: 'Запуск и вкладки',  icon: ICONS.power },
+    { id: 'search',     label: 'Поиск',             icon: ICONS.search },
+    { id: 'context',    label: 'Контекстное меню',  icon: ICONS.menuBox },
+    { id: 'shortcuts',  label: 'Горячие клавиши',   icon: ICONS.bolt },
+    { id: 'network',    label: 'Сеть и облако',     icon: ICONS.globe },
+    { id: 'about',      label: 'О программе',       icon: ICONS.info }
+  ];
+
+  function buildSettingsSearchIndex() {
+    const cfg = state.config;
+    const acc = resolveEffectiveAccent();
+
+    const toggleRow = (key, title, sub, icon = ICONS.settings) => `
+      <div class="st-row-item">
+        <div class="st-row-left">
+          <span class="st-row-ico">${icon}</span>
+          <div class="st-row-text"><span class="st-row-title">${title}</span>${sub ? `<span class="st-row-sub">${sub}</span>` : ''}</div>
+        </div>
+        <div class="st-row-right">
+          <button data-st-toggle="${key}"><span class="m3-switch ${cfg[key] ? 'on' : ''}"></span></button>
+        </div>
+      </div>`;
+
+    const selectRow = (key, title, sub, options, icon = ICONS.settings) => `
+      <div class="st-row-item">
+        <div class="st-row-left">
+          <span class="st-row-ico">${icon}</span>
+          <div class="st-row-text"><span class="st-row-title">${title}</span>${sub ? `<span class="st-row-sub">${sub}</span>` : ''}</div>
+        </div>
+        <div class="st-row-right">
+          <select class="st-select" data-st-select="${key}">
+            ${options.map(([v, l]) => `<option value="${v}" ${String(cfg[key]) === String(v) ? 'selected' : ''}>${l}</option>`).join('')}
+          </select>
+        </div>
+      </div>`;
+
+    const curAccSelectVal = cfg.accent_mode === 'windows' ? 'windows' : (cfg.accent_mode === 'custom' ? 'custom' : cfg.accent_preset);
+
+    return [
+      { sec: 'appearance', title: 'Тема (Системная, Тёмная, Светлая)', kw: 'theme тема светлая темная системная dark light system', html: selectRow('theme', 'Тема оформления', 'Системная, тёмная или светлая', [['system','Системная'],['dark','Тёмная'],['light','Светлая']], ICONS.contrast) },
+      { sec: 'appearance', title: 'Тон поверхности (Тональный M3E / Нейтральный)', kw: 'surface tone тон поверхности тональный нейтральный серый graphite neutral tonal', html: selectRow('surface_tone', 'Тон поверхности', 'OKLCH тональное окрашивание или чистый нейтральный графит', [['tonal','Тональный M3E'],['neutral','Нейтральный']], ICONS.palette) },
+      { sec: 'appearance', title: 'Тон боковой панели', kw: 'sidebar tone боковая панель в тон темы акцентная контрастная', html: selectRow('sidebar_tone', 'Боковая панель', 'Согласованный M3E тон навигации', [['match','В тон темы'],['tinted','Тональный акцент'],['contrast','Контрастная']], ICONS.sidebar) },
+      { sec: 'appearance', title: 'Цветовой акцент', kw: 'accent color цвет акцент индиго синий бирюза изумруд янтарь коралл малина сирень графит windows hex custom', html: `
+        <div class="st-row-item">
+          <div class="st-row-left">
+            <span class="st-row-ico">${ICONS.droplet}</span>
+            <div class="st-row-text"><span class="st-row-title">Цветовой акцент</span><span class="st-row-sub">Активный: ${escapeHtml(acc.label)} (${escapeHtml(acc.hex)})</span></div>
+          </div>
+          <div class="st-row-right">
+            <select class="st-select" data-st-accent-select="1">
+              ${ACCENT_PRESETS.map(p => `<option value="${p.id}" ${curAccSelectVal === p.id ? 'selected' : ''}>${p.label}</option>`).join('')}
+              <option value="windows" ${curAccSelectVal === 'windows' ? 'selected' : ''}>Windows</option>
+              <option value="custom" ${curAccSelectVal === 'custom' ? 'selected' : ''}>Свой цвет (${escapeHtml(sanitizeHex(cfg.custom_hex))})</option>
+            </select>
+          </div>
+        </div>` },
+      { sec: 'appearance', title: 'Фоновое фото, область и стекло', kw: 'background image photo blur dim opacity scope стекло фон фото картинка размытие затемнение непрозрачность', html: `
+        <div class="st-row-item">
+          <div class="st-row-left">
+            <span class="st-row-ico">${ICONS.fileImage}</span>
+            <div class="st-row-text"><span class="st-row-title">Фоновое фото и стекло</span><span class="st-row-sub">${cfg.bg_photo_path ? escapeHtml(baseNameOf(cfg.bg_photo_path)) : 'Сплошные OKLCH-поверхности'}</span></div>
+          </div>
+          <div class="st-row-right">
+            <button class="pill-btn sm tonal sl" data-st-act="pick-bg">Выбрать фото…</button>
+            ${cfg.bg_photo_path ? `<button class="pill-btn sm danger sl" data-st-act="clear-bg">Убрать</button>` : ''}
+          </div>
+        </div>` },
+      { sec: 'appearance', title: 'Область фонового фото', kw: 'bg scope область фона всё окно область файлов боковая панель', html: selectRow('bg_scope', 'Область фонового фото', 'Где отображается фото с матовым стеклом', [['window','Всё окно'],['canvas','Область файлов'],['sidebar','Боковая панель']], ICONS.fileImage) },
+      { sec: 'appearance', title: 'Стиль боковой панели', kw: 'sidebar style сетка список боковая панель', html: selectRow('sidebar_style', 'Стиль боковой панели', 'Плитки избранного (Сетка) или классический список', [['modern','Сетка'],['classic','Список']], ICONS.sidebar) },
+      { sec: 'appearance', title: 'Плотность списка', kw: 'density list плотность компактно стандарт свободно', html: selectRow('list_density', 'Плотность списка', 'Высота строк в списке файлов', [['compact','Компактно'],['normal','Стандарт'],['comfortable','Свободно']], ICONS.viewList) },
+      { sec: 'appearance', title: 'Шрифт интерфейса', kw: 'font шрифт rika unbounded onest system mono', html: selectRow('font_family', 'Шрифт', 'Начертание интерфейса и списка файлов', [['rika','Rika (Unbounded + Onest)'],['system','Системный'],['mono','Моноширинный']], ICONS.font) },
+      { sec: 'appearance', title: 'Масштаб интерфейса', kw: 'scale zoom масштаб размер интерфейса 85 90 100 110 120 125', html: selectRow('ui_scale', 'Масштаб интерфейса', 'Пропорциональное масштабирование окна (85% – 125%)', [['85','85%'],['90','90%'],['95','95%'],['100','100%'],['105','105%'],['110','110%'],['115','115%'],['120','120%'],['125','125%']], ICONS.apps) },
+      { sec: 'appearance', title: 'Корзина в боковой панели', kw: 'recycle bin корзина боковая панель', html: toggleRow('show_recycle_bin', 'Показывать Корзину в боковой панели', 'Быстрый доступ к Корзине Windows', ICONS.trash) },
+
+      { sec: 'files', title: 'Скрытые и системные файлы', kw: 'hidden system скрытые системные файлы', html: toggleRow('show_hidden', 'Показывать скрытые и системные файлы', 'Файлы с атрибутами Hidden и System', ICONS.eye) },
+      { sec: 'files', title: 'Показывать расширения файлов', kw: 'extensions расширения файлов .txt .rs', html: toggleRow('show_extensions', 'Показывать расширения файлов', 'Отображать .txt, .png, .7z в именах', ICONS.fileCode) },
+      { sec: 'files', title: 'Миниатюры изображений', kw: 'thumbnails preview миниатюры превью картинки', html: toggleRow('show_thumbnails', 'Миниатюры изображений в плитках', 'Загружать превью фото в режиме плиток', ICONS.fileImage) },
+      { sec: 'files', title: 'Открытие одиночным кликом', kw: 'single click double click клик открытие', html: toggleRow('single_click_open', 'Открывать папки и файлы одним кликом', 'Вместо двойного клика', ICONS.folderOpen) },
+      { sec: 'files', title: 'Подтверждение удаления', kw: 'confirm delete подтверждение удаление корзина', html: toggleRow('confirm_delete', 'Подтверждать удаление в Корзину', 'Спрашивать перед отправкой файлов в Корзину', ICONS.trash) },
+
+      { sec: 'sorting', title: 'Режим просмотра', kw: 'view mode вид таблица список плитки компактный details grid', html: selectRow('view_mode', 'Вид по умолчанию', 'Список, плитки или компактный', [['list','Таблица (Список)'],['grid','Плитки'],['compact','Компактный']], ICONS.viewList) },
+      { sec: 'sorting', title: 'Сортировка по столбцу', kw: 'sort сортировка имя дата размер тип name date size type', html: selectRow('sort_by', 'Сортировать по', 'Для папок без собственной сортировки', [['name','Имя'],['modified','Дата изменения'],['size','Размер'],['type','Тип']], ICONS.sort) },
+      { sec: 'sorting', title: 'Порядок сортировки', kw: 'order ascending descending порядок возрастанию убыванию', html: selectRow('sort_asc', 'Порядок сортировки', 'Направление сортировки', [['true','По возрастанию'],['false','По убыванию']], ICONS.up) },
+      { sec: 'sorting', title: 'Расположение папок', kw: 'folders before files папки перед файлами после', html: selectRow('folders_placement', 'Папки', 'Расположение папок относительно файлов', [['before','Перед файлами'],['mixed','Вместе с файлами'],['after','После файлов']], ICONS.folder) },
+      { sec: 'sorting', title: 'Запоминать вид для каждой папки', kw: 'remember folder views запоминать вид папки', html: toggleRow('remember_folder_views', 'Запоминать вид для каждой папки', 'Индивидуальные вид и сортировка для посещённых папок', ICONS.folderOpen) },
+      { sec: 'sorting', title: 'Видимые столбцы таблицы', kw: 'visible columns столбцы колонки дата создания тип размер расширение атрибуты', html: `<div class="st-row-item"><div class="st-row-left"><span class="st-row-ico">${ICONS.columns}</span><div class="st-row-text"><span class="st-row-title">Видимые столбцы</span><span class="st-row-sub">Имя отображается всегда</span></div></div><div class="col-chips-wrap">${[['modified','Дата изм.'],['created','Дата созд.'],['type','Тип'],['size','Размер'],['ext','Расширение'],['attrs','Атрибуты']].map(([k, l]) => `<button class="col-chip ${(cfg.visible_columns || []).includes(k) ? 'on' : ''}" data-st-col="${k}">${l}</button>`).join('')}</div></div>` },
+      { sec: 'sorting', title: 'Формат даты', kw: 'date format формат даты iso', html: selectRow('date_format', 'Формат даты', 'Как отображать дату в списке', [['full','Полный (01.12.2026 23:45)'],['iso','ISO (2026/12/01 23:45)'],['short','Короткий (01.12.26)']], ICONS.clock) },
+      { sec: 'sorting', title: 'Единицы размера файлов', kw: 'file size units 1024 1000 binary si размер кб мб', html: selectRow('size_units', 'Единицы размера', 'Способ подсчёта КБ/МБ/ГБ', [['binary','1 КБ = 1024 байт (Windows)'],['si','1 КБ = 1000 байт (SI)']], ICONS.drive) },
+      { sec: 'sorting', title: 'Группировать по дате', kw: 'group items date группировка дата сегодня вчера', html: toggleRow('group_by_date', 'Группировать элементы по дате', 'Сегодня, Вчера, На этой неделе…', ICONS.viewList) },
+      { sec: 'sorting', title: 'Папки и файлы отдельными блоками', kw: 'smart folder split разделять папки файлы', html: toggleRow('smart_folder_split', 'Разделять папки и файлы на блоки', 'Отдельные сворачиваемые секции Папки и Файлы', ICONS.folder) },
+
+      { sec: 'startup', title: 'Проводник по умолчанию в Windows', kw: 'default explorer file manager проводник по умолчанию заменить windows системный реестр', html: `
+        <div class="st-row-item">
+          <div class="st-row-left">
+            <span class="st-row-ico">${ICONS.explorer}</span>
+            <div class="st-row-text"><span class="st-row-title">Заменить системный Проводник Windows</span><span class="st-row-sub">${state.defaultFmStatus?.is_default ? 'Активно: папки открываются в Rika' : 'Сейчас используется стандартный Проводник Windows'}</span></div>
+          </div>
+          <div class="st-row-right">
+            <button class="pill-btn sm ${state.defaultFmStatus?.is_default ? 'outline' : 'primary'} sl" data-st-act="toggle-default-fm">${state.defaultFmStatus?.is_default ? 'Вернуть Проводник' : 'Сделать по умолчанию'}</button>
+          </div>
+        </div>` },
+      { sec: 'startup', title: 'Стартовая папка при запуске', kw: 'startup запуск стартовая папка последний путь этот компьютер', html: selectRow('startup_mode', 'При запуске открывать', 'Какой раздел показывать в первой вкладке', [['last','Последнюю открытую папку'],['pc','Этот компьютер'],['home','Домашнюю папку']], ICONS.power) },
+      { sec: 'startup', title: 'Правая панель по умолчанию', kw: 'preview dual pane превью вторая панель правая', html: selectRow('right_mode', 'Правая панель', 'Режим панели справа', [['preview','Предпросмотр'],['dual','Две панели'],['hidden','Скрыта']], ICONS.eye) },
+      { sec: 'startup', title: 'Одна вкладка на папку', kw: 'tabs вкладки одна вкладка one tab per folder', html: toggleRow('one_tab_per_folder', 'Одна вкладка на папку', 'Переключаться на уже открытую вкладку вместо дублирования', ICONS.split) },
+      { sec: 'startup', title: 'Действие Ctrl+T', kw: 'ctrl+t новая вкладка new tab', html: selectRow('ctrl_t_mode', 'Новая вкладка (Ctrl+T)', 'Что открывать в новой вкладке', [['pc','Этот компьютер'],['current','Текущую папку'],['home','Домашнюю папку']], ICONS.plus) },
+      { sec: 'startup', title: 'Закрытие последней вкладки', kw: 'close tab последняя вкладка закрыть окно', html: selectRow('last_tab_action', 'При закрытии последней вкладки', 'Поведение окна', [['close','Закрыть окно'],['pc','Открыть «Этот компьютер»']], ICONS.close) },
+
+      { sec: 'search', title: 'Живой поиск при вводе', kw: 'live search живой поиск фильтрация', html: toggleRow('search_live', 'Живой поиск при вводе', 'Фильтровать файлы мгновенно без нажатия Enter', ICONS.search) },
+      { sec: 'search', title: 'Поиск во вложенных папках', kw: 'subfolders recursive вложенные папки рекурсивный поиск', html: toggleRow('search_subfolders', 'Искать во вложенных папках', 'Рекурсивный поиск по подпапкам через Rust', ICONS.folderOpen) },
+      { sec: 'search', title: 'Учитывать регистр при поиске', kw: 'case sensitive регистр поиск', html: toggleRow('search_case_sensitive', 'Учитывать регистр букв', 'Различать заглавные и строчные символы', ICONS.font) },
+
+      { sec: 'context', title: 'Открыть в Терминале в меню', kw: 'context menu terminal терминал контекстное меню', html: toggleRow('ctx_show_terminal', 'Показывать «Открыть в Терминале»', 'В контекстном меню папок', ICONS.terminal) },
+      { sec: 'context', title: 'Сжатие 7-Zip (.7z) в меню', kw: '7zip 7z архив сжатие контекстное меню', html: toggleRow('ctx_show_7z', 'Показывать сжатие в 7-Zip (.7z)', 'Встроенный движок + 7z.exe', ICONS.fileArchive) },
+      { sec: 'context', title: 'Сжатие WinRAR (.rar) в меню', kw: 'winrar rar архив контекстное меню', html: toggleRow('ctx_show_rar', 'Показывать сжатие в WinRAR (.rar)', 'Если установлен WinRAR', ICONS.archive) },
+      { sec: 'context', title: 'Копировать SHA-256 в меню', kw: 'sha256 hash хэш контекстное меню', html: toggleRow('ctx_show_sha', 'Показывать «Копировать SHA-256»', 'В подменю дополнительных опций файла', ICONS.fileCode) },
+      { sec: 'context', title: 'Показать в Проводнике Windows', kw: 'explorer проводник windows контекстное меню', html: toggleRow('ctx_show_explorer', 'Показывать «Показать в Проводнике»', 'Открытие файла в стандартном Explorer', ICONS.explorer) },
+
+      { sec: 'network', title: 'Подключить сетевой диск (SMB / WebDAV)', kw: 'network drive smb unc webdav сетевой диск подключить', html: `<div class="st-row-item"><div class="st-row-left"><span class="st-row-ico">${ICONS.globe}</span><div class="st-row-text"><span class="st-row-title">Подключить сетевой диск</span><span class="st-row-sub">SMB (\\\\server\\share), WebDAV или сетевой ярлык</span></div></div><div class="st-row-right"><button class="pill-btn sm primary sl" data-st-act="connect-net">Подключить…</button></div></div>` },
+      { sec: 'network', title: 'Подключить Google Диск и облака (OneDrive)', kw: 'google drive gdrive гугл драйв гугл диск облако cloud onedrive уандрайв', html: `<div class="st-row-item"><div class="st-row-left"><span class="st-row-ico">${ICONS.gdrive}</span><div class="st-row-text"><span class="st-row-title">Подключить Google Диск</span><span class="st-row-sub">Прямой облачный доступ, Google Drive для ПК или rclone</span></div></div><div class="st-row-right"><button class="pill-btn sm tonal sl" data-st-act="connect-gdrive">Настроить…</button></div></div>` },
+
+      { sec: 'about', title: 'Автоматическая проверка обновлений', kw: 'update updater обновления проверить скачать github версия автообновление', html: toggleRow('auto_check_updates', 'Проверять обновления автоматически', 'Фоновая проверка новых релизов Rika на GitHub', ICONS.update) },
+      { sec: 'about', title: 'Фоновая загрузка обновлений', kw: 'update auto download фоновая загрузка скачивать обновления', html: toggleRow('auto_download_updates', 'Скачивать обновления в фоне', 'Загружать обновление автоматически для быстрого перезапуска', ICONS.download) },
+      { sec: 'about', title: 'Файл настроек (config.json)', kw: 'settings file config json файл настроек', html: `<div class="st-row-item"><div class="st-row-left"><span class="st-row-ico">${ICONS.docs}</span><div class="st-row-text"><span class="st-row-title">Файл настроек</span><span class="st-row-sub">${escapeHtml(state.configPath)}</span></div></div><div class="st-row-right"><button class="pill-btn sm outline sl" data-st-act="show-config">Показать файл</button></div></div>` },
+      { sec: 'about', title: 'Экспорт и импорт настроек', kw: 'backup export import экспорт импорт резервная копия', html: `<div class="st-row-item"><div class="st-row-left"><span class="st-row-ico">${ICONS.archive}</span><div class="st-row-text"><span class="st-row-title">Резервная копия настроек</span><span class="st-row-sub">Перенос конфигурации на другой компьютер</span></div></div><div class="st-row-right"><button class="pill-btn sm outline sl" data-st-act="export-cfg">Экспорт</button><button class="pill-btn sm outline sl" data-st-act="import-cfg">Импорт</button></div></div>` },
+      { sec: 'about', title: 'Сбросить все настройки', kw: 'reset сброс настроек по умолчанию', html: `<div class="st-row-item"><div class="st-row-left"><span class="st-row-ico">${ICONS.trash}</span><div class="st-row-text"><span class="st-row-title">Сбросить настройки Rika</span><span class="st-row-sub">Вернуть все параметры к значениям по умолчанию</span></div></div><div class="st-row-right"><button class="pill-btn sm danger-outline sl" data-st-act="reset-cfg">Сбросить…</button></div></div>` },
+      { sec: 'about', title: 'Пингвин Рико — Кабум?', kw: 'рико riko rico кабум kaboom пингвин penguin пасхалка easter', html: `<div class="st-row-item"><div class="st-row-left"><span class="st-row-ico">${ICONS.penguin}</span><div class="st-row-text"><span class="st-row-title">Кабум? — Секретный протокол Рико</span><span class="st-row-sub">Пасхалка проводника Rika</span></div></div><div class="st-row-right"><button class="pill-btn sm primary sl" data-st-act="rico-easter">${ICONS.kaboom} Кабум!</button></div></div>` }
+    ];
+  }
+
+  function renderThemeVisualCard(id, label, active) {
+    return `
+      <button class="theme-visual-card sl ${active ? 'active' : ''}" data-st-theme="${id}">
+        <div class="tvc-preview p-${id}">
+          <div class="tvc-sb"><i></i><i></i><i></i></div>
+          <div class="tvc-main">
+            <div class="tvc-bar"></div>
+            <div class="tvc-lines"><i></i><i style="width:72%"></i></div>
+            <div class="tvc-pill"></div>
+          </div>
+        </div>
+        <div class="tvc-foot">
+          <span>${label}</span>
+          <span class="tvc-check">${ICONS.check}</span>
+        </div>
+      </button>`;
+  }
+
+  function renderMaterialYouSwatch(id, label, hueExpr, isNeutral, active) {
+    const discBg = isNeutral
+      ? 'conic-gradient(from 180deg, oklch(0.68 0 0) 0deg 180deg, oklch(0.84 0 0) 180deg 270deg, oklch(0.36 0 0) 270deg 360deg)'
+      : `conic-gradient(from 180deg, oklch(0.70 0.155 ${hueExpr}) 0deg 180deg, oklch(0.85 0.085 ${hueExpr}) 180deg 270deg, oklch(0.36 0.085 ${hueExpr}) 270deg 360deg)`;
+    return `
+      <button class="accent-swatch-pill sl ${active ? 'active' : ''}" data-st-accent="${id}">
+        <span class="my-disc" style="background:${discBg}">
+          <span class="my-disc-check">${ICONS.check}</span>
+        </span>
+        <span>${label}</span>
+      </button>`;
+  }
+
+  function renderUpdaterCardHtml() {
+    const cfg = state.config;
+    const u = state.updater || {};
+    const status = u.status || 'idle';
+    const curVer = u.current_version || state.appVersion || '1.0.0';
+    const latVer = u.latest_version || '';
+    const pct = Math.max(0, Math.min(100, Math.round(Number(u.percent) || 0)));
+
+    let statusTitle = 'Обновления не проверялись';
+    let statusSub = `Текущая версия Rika v${curVer}`;
+    let boxCls = '';
+    if (status === 'checking') {
+      statusTitle = 'Проверяем обновления…';
+      statusSub = 'Подключаемся к GitHub Releases (GXUser7/Rika)';
+    } else if (status === 'current') {
+      statusTitle = 'Установлена последняя версия';
+      statusSub = `Rika v${curVer} актуальна${u.checked_at ? ' · проверено недавно' : ''}`;
+    } else if (status === 'available') {
+      statusTitle = `Доступна версия v${latVer}`;
+      statusSub = u.can_self_update === false
+        ? 'Сборка для разработки — скачайте релиз вручную на GitHub'
+        : `Готово к загрузке (${u.asset_name || 'Windows x64'})`;
+      boxCls = 'is-ready';
+    } else if (status === 'downloading') {
+      statusTitle = `Скачивается v${latVer} · ${pct}%`;
+      statusSub = u.total_bytes > 0
+        ? `${formatSize(u.downloaded_bytes)} из ${formatSize(u.total_bytes)}`
+        : `Загружено ${formatSize(u.downloaded_bytes || 0)}`;
+      boxCls = 'is-ready';
+    } else if (status === 'ready') {
+      statusTitle = `Обновление v${latVer} готово к установке`;
+      statusSub = 'Перезапустите Rika, чтобы применить новую версию';
+      boxCls = 'is-ready';
+    } else if (status === 'failed') {
+      statusTitle = 'Не удалось проверить или скачать обновление';
+      statusSub = u.error || 'Проверьте подключение к интернету';
+      boxCls = 'is-error';
+    }
+
+    return `
+      <div class="st-m3-card" id="updaterCardSlot">
+        <div class="st-m3-card-head">
+          <div class="st-m3-card-title">
+            <span class="st-m3-card-ico">${ICONS.update}</span>
+            <div>
+              <div>Обновления</div>
+              <div class="st-m3-card-sub num">Rika v${escapeHtml(curVer)}${latVer && (status === 'available' || status === 'downloading' || status === 'ready') ? ` → v${escapeHtml(latVer)}` : ''}</div>
+            </div>
+          </div>
+          ${u.release_url ? `<button class="link-btn" data-st-act="open-release-notes">Что нового ${ICONS.external}</button>` : ''}
+        </div>
+
+        <div class="updater-status-box ${boxCls}">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+            <div class="st-row-text">
+              <span class="st-row-title">${escapeHtml(statusTitle)}</span>
+              <span class="st-row-sub">${escapeHtml(statusSub)}</span>
+            </div>
+            <div class="updater-actions">
+              ${status === 'checking' ? `
+                <button class="pill-btn sm tonal sl" disabled>Проверка…</button>
+              ` : status === 'available' ? `
+                ${u.can_self_update !== false
+                  ? `<button class="pill-btn sm primary sl" data-st-act="upd-download">${ICONS.download} Скачать обновление</button>`
+                  : `<button class="pill-btn sm primary sl" data-st-act="open-release-notes">${ICONS.external} Открыть релиз</button>`}
+                <button class="pill-btn sm outline sl" data-st-act="upd-check">Проверить снова</button>
+              ` : status === 'downloading' ? `
+                <button class="pill-btn sm danger-outline sl" data-st-act="upd-cancel">Отмена</button>
+              ` : status === 'ready' ? `
+                <button class="pill-btn sm primary sl" data-st-act="upd-install">${ICONS.refresh} Перезапустить и обновить</button>
+              ` : `
+                <button class="pill-btn sm primary sl" data-st-act="upd-check">${ICONS.refresh} Проверить обновления</button>
+              `}
+            </div>
+          </div>
+
+          ${status === 'downloading' ? `
+            <div class="m3-progress-track">
+              <div class="m3-progress-fill" style="width:${pct}%"></div>
+            </div>` : ''}
+
+          ${u.release_notes && (status === 'available' || status === 'downloading' || status === 'ready') ? `
+            <div class="updater-notes">${escapeHtml(u.release_notes)}</div>` : ''}
+        </div>
+
+        <div class="st-inline-row">
+          <div class="st-row-text">
+            <span class="st-row-title">Проверять обновления автоматически</span>
+            <span class="st-row-sub">Фоновая проверка новых релизов Rika при запуске</span>
+          </div>
+          <button data-st-toggle="auto_check_updates"><span class="m3-switch ${cfg.auto_check_updates ? 'on' : ''}"></span></button>
+        </div>
+
+        <div class="st-inline-row">
+          <div class="st-row-text">
+            <span class="st-row-title">Скачивать обновления в фоне</span>
+            <span class="st-row-sub">Автоматическая загрузка для быстрого обновления в один клик</span>
+          </div>
+          <button data-st-toggle="auto_download_updates"><span class="m3-switch ${cfg.auto_download_updates ? 'on' : ''}"></span></button>
+        </div>
+      </div>`;
+  }
+
+  function updateUpdaterUiLive() {
+    const slot = document.getElementById('updaterCardSlot');
+    if (slot) {
+      slot.outerHTML = renderUpdaterCardHtml();
+      bindSettingsEvents();
+    }
+    const navFooter = document.querySelector('.nav-island .nav-footer');
+    if (navFooter) {
+      navFooter.outerHTML = renderSidebarFooterHtml();
+      bindSidebarFooterEvents();
+    }
+    const aboutNav = document.querySelector('.st-nav-item[data-st-sec="about"]');
+    if (aboutNav) {
+      const hasDot = aboutNav.querySelector('.st-nav-dot');
+      const needDot = state.updater.status === 'available' || state.updater.status === 'ready';
+      if (needDot && !hasDot) aboutNav.insertAdjacentHTML('beforeend', '<span class="st-nav-dot"></span>');
+      else if (!needDot && hasDot) hasDot.remove();
+    }
+  }
+
+  function renderSettingsMainHtml() {
+    const cfg = state.config;
+    const q = state.settingsSearch.trim().toLowerCase();
+
+    if (q) {
+      const index = buildSettingsSearchIndex();
+      const matches = index.filter(item =>
+        item.title.toLowerCase().includes(q) || item.kw.toLowerCase().includes(q)
+      );
+      const secName = (id) => SETTINGS_SECTIONS.find(s => s.id === id)?.label || id;
+
+      return `
+        <div class="st-inner">
+          <div class="st-search-banner">
+            <span>Поиск по настройкам: «${escapeHtml(state.settingsSearch.trim())}» · найдено ${matches.length}</span>
+            <button class="pill-btn sm sl" style="background:color-mix(in oklab, var(--on-primary-container) 14%, transparent);color:inherit" data-st-act="clear-st-search">Сбросить</button>
+          </div>
+          ${matches.length ? `
+            <div class="st-group-stack">
+              ${matches.map(m => `
+                <div class="st-row-item" style="flex-direction:column;align-items:stretch;gap:8px;padding:10px 14px">
+                  <div style="display:flex;align-items:center;justify-content:space-between">
+                    <button class="st-sec-tag" data-st-jump="${m.sec}">${secName(m.sec)} ›</button>
+                  </div>
+                  <div style="margin:-6px -14px -10px">${m.html}</div>
+                </div>`).join('')}
+            </div>
+          ` : `
+            <div style="padding:48px 16px;text-align:center;color:var(--on-surface-variant)">
+              <div style="font-family:var(--font-display);font-size:15px;font-weight:700;color:var(--on-surface);margin-bottom:6px">Ничего не найдено</div>
+              <div style="font-size:12.5px">Попробуйте запросы: «тема», «акцент», «стекло», «обновления», «7z», «гугл», «шрифт», «вкладки».</div>
+            </div>
+          `}
+        </div>`;
+    }
+
+    const sec = state.settingsSection;
+
+    if (sec === 'appearance') {
+      const acc = resolveEffectiveAccent();
+      const hasPhoto = Boolean(cfg.bg_photo_path);
+      const safeHex = sanitizeHex(cfg.custom_hex, acc.hex);
+
+      return `
+        <div class="st-inner">
+          <h1 class="st-page-title">Оформление</h1>
+
+          <!-- CARD 1: ТЕМА И ПОВЕРХНОСТЬ -->
+          <div class="st-m3-card">
+            <div class="st-m3-card-head">
+              <div class="st-m3-card-title">
+                <span class="st-m3-card-ico">${ICONS.contrast}</span>
+                <div>
+                  <div>Тема и поверхность</div>
+                  <div class="st-m3-card-sub">Полярность, тон поверхностей OKLCH и стиль боковой панели</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="theme-cards-grid">
+              ${renderThemeVisualCard('system', 'Системная', cfg.theme === 'system')}
+              ${renderThemeVisualCard('dark', 'Тёмная', cfg.theme === 'dark')}
+              ${renderThemeVisualCard('light', 'Светлая', cfg.theme === 'light')}
+            </div>
+
+            <div class="st-inline-row">
+              <div class="st-row-text">
+                <span class="st-row-title">Тон поверхности</span>
+                <span class="st-row-sub">Лёгкий тональный оттенок Material 3 или чистый нейтральный</span>
+              </div>
+              <div class="cbg sm">
+                <button class="cbg-btn sl ${cfg.surface_tone === 'tonal' ? 'active' : ''}" data-st-set="surface_tone:tonal">Тональный M3E</button>
+                <button class="cbg-btn sl ${cfg.surface_tone === 'neutral' ? 'active' : ''}" data-st-set="surface_tone:neutral">Нейтральный</button>
+              </div>
+            </div>
+
+            <div class="st-inline-row">
+              <div class="st-row-text">
+                <span class="st-row-title">Боковая панель</span>
+                <span class="st-row-sub">Адаптируется к тёмной, светлой теме и фоновому фото</span>
+              </div>
+              <div class="cbg sm">
+                <button class="cbg-btn sl ${cfg.sidebar_tone === 'match' ? 'active' : ''}" data-st-set="sidebar_tone:match">В тон темы</button>
+                <button class="cbg-btn sl ${cfg.sidebar_tone === 'tinted' ? 'active' : ''}" data-st-set="sidebar_tone:tinted">Тональный акцент</button>
+                <button class="cbg-btn sl ${cfg.sidebar_tone === 'contrast' ? 'active' : ''}" data-st-set="sidebar_tone:contrast">Контрастная</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- CARD 2: ЦВЕТОВОЙ АКЦЕНТ (5x2 MATERIAL YOU DUAL-TONE + TRUE OKLCH BAR) -->
+          <div class="st-m3-card">
+            <div class="st-m3-card-head">
+              <div class="st-m3-card-title">
+                <span class="st-m3-card-ico">${ICONS.droplet}</span>
+                <div>
+                  <div>Цветовой акцент</div>
+                  <div class="st-m3-card-sub">Единый OKLCH-источник цвета для выделения, кнопок и контейнеров</div>
+                </div>
+              </div>
+              <span class="meta-pill tonal" id="stAccentBadge" style="display:inline-flex;align-items:center;gap:6px">
+                <i class="st-swatch-dot" id="stHueDot" style="background:var(--primary)"></i>
+                <span id="stAccentBadgeText">${escapeHtml(acc.label)}</span>
+              </span>
+            </div>
+
+            <div class="accent-swatch-grid">
+              ${ACCENT_PRESETS.map(p => renderMaterialYouSwatch(
+                p.id,
+                p.label,
+                String(p.hue),
+                p.neutral,
+                cfg.accent_mode === 'preset' && cfg.accent_preset === p.id
+              )).join('')}
+              ${renderMaterialYouSwatch(
+                'windows',
+                'Windows',
+                'var(--win-h)',
+                false,
+                cfg.accent_mode === 'windows'
+              )}
+            </div>
+
+            <div class="custom-accent-panel">
+              <div class="custom-accent-head">
+                <span>Свой оттенок (OKLCH)</span>
+                <strong class="num" id="stHueDeg" style="color:var(--primary)">${Math.round(acc.hue)}°</strong>
+              </div>
+              <div class="custom-accent-row">
+                <input type="range" min="0" max="360" value="${Math.round(acc.hue)}" class="m3-range hue-bar" id="stHueSlider" style="flex:1">
+                <label class="hex-box" title="Введите цвет в формате #RRGGBB">
+                  <i class="st-swatch-dot" id="stHexSwatch" style="background:${escapeHtml(safeHex)}"></i>
+                  <input type="text" class="hex-input" id="stHexInput" value="${escapeHtml(safeHex)}" maxlength="7" spellcheck="false" />
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <!-- CARD 3: ФОНОВОЕ ФОТО И СТЕКЛО (ONE UNIFIED CARD!) -->
+          <div class="st-m3-card">
+            <div class="st-m3-card-head">
+              <div class="st-m3-card-title">
+                <span class="st-m3-card-ico">${ICONS.fileImage}</span>
+                <div>
+                  <div>Фоновое фото и стекло</div>
+                  <div class="st-m3-card-sub">Без фото — чистые сплошные поверхности без нагрузки на GPU</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="bg-preview-box">
+              ${hasPhoto ? `<img src="${localFileUrl(cfg.bg_photo_path)}" alt=""><div class="bpb-veil"></div>` : ''}
+              <div class="bpb-meta">
+                <span class="bpb-label">${hasPhoto ? escapeHtml(baseNameOf(cfg.bg_photo_path)) : 'Сплошной тон (без фото)'}</span>
+              </div>
+              <div class="bpb-actions">
+                <button class="pill-btn sm primary sl" data-st-act="pick-bg">${ICONS.fileImage} Выбрать фото…</button>
+                ${hasPhoto ? `<button class="pill-btn sm danger sl" data-st-act="clear-bg">Убрать</button>` : ''}
+              </div>
+            </div>
+
+            <div class="st-inline-row">
+              <div class="st-row-text">
+                <span class="st-row-title">Область фона</span>
+                <span class="st-row-sub">Калиброванное матовое стекло включается только поверх фото</span>
+              </div>
+              <div class="cbg sm">
+                <button class="cbg-btn sl ${cfg.bg_scope === 'window' ? 'active' : ''}" data-st-set="bg_scope:window">Всё окно</button>
+                <button class="cbg-btn sl ${cfg.bg_scope === 'canvas' ? 'active' : ''}" data-st-set="bg_scope:canvas">Область файлов</button>
+                <button class="cbg-btn sl ${cfg.bg_scope === 'sidebar' ? 'active' : ''}" data-st-set="bg_scope:sidebar">Боковая панель</button>
+              </div>
+            </div>
+
+            <div class="sliders-stack ${hasPhoto ? '' : 'disabled'}">
+              <div class="slider-row">
+                <div class="slider-head"><span>Размытие (Blur)</span><strong class="num" id="stBlurVal">${cfg.bg_blur} px</strong></div>
+                <input type="range" min="0" max="48" value="${cfg.bg_blur}" class="m3-range" id="stBlurSlider" ${hasPhoto ? '' : 'disabled'}>
+              </div>
+              <div class="slider-row">
+                <div class="slider-head"><span>Затемнение</span><strong class="num" id="stDimVal">${cfg.bg_dim}%</strong></div>
+                <input type="range" min="0" max="85" value="${cfg.bg_dim}" class="m3-range" id="stDimSlider" ${hasPhoto ? '' : 'disabled'}>
+              </div>
+              <div class="slider-row">
+                <div class="slider-head"><span>Непрозрачность панелей</span><strong class="num" id="stAlphaVal">${cfg.surface_opacity}%</strong></div>
+                <input type="range" min="35" max="100" value="${cfg.surface_opacity}" class="m3-range" id="stAlphaSlider" ${hasPhoto ? '' : 'disabled'}>
+              </div>
+            </div>
+          </div>
+
+          <!-- CARD 4: МАКЕТ И ШРИФТ -->
+          <div class="st-m3-card">
+            <div class="st-m3-card-head">
+              <div class="st-m3-card-title">
+                <span class="st-m3-card-ico">${ICONS.font}</span>
+                <div>
+                  <div>Макет и шрифт</div>
+                  <div class="st-m3-card-sub">Компоновка боковой панели, плотность строк, шрифт и масштаб</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="st-inline-row">
+              <div class="st-row-text"><span class="st-row-title">Стиль боковой панели</span></div>
+              <div class="cbg sm">
+                <button class="cbg-btn sl ${cfg.sidebar_style === 'modern' ? 'active' : ''}" data-st-set="sidebar_style:modern">Сетка</button>
+                <button class="cbg-btn sl ${cfg.sidebar_style === 'classic' ? 'active' : ''}" data-st-set="sidebar_style:classic">Список</button>
+              </div>
+            </div>
+
+            <div class="st-inline-row">
+              <div class="st-row-text"><span class="st-row-title">Плотность списка</span></div>
+              <div class="cbg sm">
+                <button class="cbg-btn sl ${cfg.list_density === 'compact' ? 'active' : ''}" data-st-set="list_density:compact">Компактно</button>
+                <button class="cbg-btn sl ${cfg.list_density === 'normal' ? 'active' : ''}" data-st-set="list_density:normal">Стандарт</button>
+                <button class="cbg-btn sl ${cfg.list_density === 'comfortable' ? 'active' : ''}" data-st-set="list_density:comfortable">Свободно</button>
+              </div>
+            </div>
+
+            <div class="st-inline-row">
+              <div class="st-row-text">
+                <span class="st-row-title">Шрифт</span>
+                <span class="st-row-sub">Rika File Explorer · Aa 123</span>
+              </div>
+              <select class="st-select" data-st-select="font_family">
+                <option value="rika" ${cfg.font_family === 'rika' ? 'selected' : ''}>Rika (Unbounded + Onest)</option>
+                <option value="system" ${cfg.font_family === 'system' ? 'selected' : ''}>Системный</option>
+                <option value="mono" ${cfg.font_family === 'mono' ? 'selected' : ''}>Моноширинный</option>
+              </select>
+            </div>
+
+            <div class="slider-row">
+              <div class="slider-head">
+                <span>Масштаб интерфейса (85% – 125%)</span>
+                <span style="display:inline-flex;align-items:center;gap:8px">
+                  <strong class="num" id="stScaleVal">${cfg.ui_scale}%</strong>
+                  ${cfg.ui_scale !== 100 ? `<button class="col-chip on" style="height:22px;font-size:10.5px" data-st-set-num="ui_scale:100">100%</button>` : ''}
+                </span>
+              </div>
+              <input type="range" min="85" max="125" step="5" value="${cfg.ui_scale}" class="m3-range" id="stScaleSlider">
+            </div>
+
+            <div class="st-inline-row">
+              <div class="st-row-text">
+                <span class="st-row-title">Показывать Корзину в боковой панели</span>
+                <span class="st-row-sub">Быстрый переход к Корзине Windows</span>
+              </div>
+              <button data-st-toggle="show_recycle_bin"><span class="m3-switch ${cfg.show_recycle_bin ? 'on' : ''}"></span></button>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    if (sec === 'sorting') {
+      const cols = cfg.visible_columns || ['modified', 'type', 'size'];
+      return `
+        <div class="st-inner">
+          <h1 class="st-page-title">Сортировка и вид</h1>
+          <div class="st-group-label">По умолчанию для папок</div>
+          <div class="st-group-stack">
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.viewList}</span><div class="st-row-text"><span class="st-row-title">Вид</span></div></div>
+              <div class="st-row-right">
+                <select class="st-select" data-st-select="view_mode">
+                  <option value="list" ${cfg.view_mode === 'list' ? 'selected' : ''}>Таблица (Список)</option>
+                  <option value="grid" ${cfg.view_mode === 'grid' ? 'selected' : ''}>Плитки</option>
+                  <option value="compact" ${cfg.view_mode === 'compact' ? 'selected' : ''}>Компактный</option>
+                </select>
+              </div>
+            </div>
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.sort}</span><div class="st-row-text"><span class="st-row-title">Сортировать по</span><span class="st-row-sub">Для папок без индивидуальной сортировки</span></div></div>
+              <div class="st-row-right">
+                <select class="st-select" data-st-select="sort_by">
+                  <option value="name" ${cfg.sort_by === 'name' ? 'selected' : ''}>Имя</option>
+                  <option value="modified" ${cfg.sort_by === 'modified' ? 'selected' : ''}>Дата изменения</option>
+                  <option value="size" ${cfg.sort_by === 'size' ? 'selected' : ''}>Размер</option>
+                  <option value="type" ${cfg.sort_by === 'type' ? 'selected' : ''}>Тип</option>
+                </select>
+              </div>
+            </div>
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.up}</span><div class="st-row-text"><span class="st-row-title">Порядок</span></div></div>
+              <div class="st-row-right">
+                <select class="st-select" data-st-select="sort_asc">
+                  <option value="true" ${cfg.sort_asc ? 'selected' : ''}>По возрастанию</option>
+                  <option value="false" ${!cfg.sort_asc ? 'selected' : ''}>По убыванию</option>
+                </select>
+              </div>
+            </div>
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.folder}</span><div class="st-row-text"><span class="st-row-title">Расположение папок</span></div></div>
+              <div class="st-row-right">
+                <select class="st-select" data-st-select="folders_placement">
+                  <option value="before" ${cfg.folders_placement === 'before' ? 'selected' : ''}>Перед файлами</option>
+                  <option value="mixed" ${cfg.folders_placement === 'mixed' ? 'selected' : ''}>Вместе с файлами</option>
+                  <option value="after" ${cfg.folders_placement === 'after' ? 'selected' : ''}>После файлов</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div class="st-group-label">Вид для папок</div>
+          <div class="st-group-stack">
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.folderOpen}</span><div class="st-row-text"><span class="st-row-title">Запоминать вид для каждой папки</span><span class="st-row-sub">Не перезаписывает глобальные настройки по умолчанию</span></div></div>
+              <div class="st-row-right">
+                <button class="pill-btn sm outline sl" data-st-act="reset-folder-views">Сбросить виды</button>
+                <button data-st-toggle="remember_folder_views"><span class="m3-switch ${cfg.remember_folder_views ? 'on' : ''}"></span></button>
+              </div>
+            </div>
+          </div>
+
+          <div class="st-group-label">Режим таблицы и группировка</div>
+          <div class="st-group-stack">
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.columns}</span><div class="st-row-text"><span class="st-row-title">Видимые столбцы</span><span class="st-row-sub">Имя всегда отображается</span></div></div>
+              <div class="col-chips-wrap">
+                ${[['modified','Дата изм.'],['created','Дата созд.'],['type','Тип'],['size','Размер'],['ext','Расширение'],['attrs','Атрибуты']].map(([k, l]) =>
+                  `<button class="col-chip ${cols.includes(k) ? 'on' : ''}" data-st-col="${k}">${l}</button>`
+                ).join('')}
+              </div>
+            </div>
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.clock}</span><div class="st-row-text"><span class="st-row-title">Формат даты</span></div></div>
+              <div class="st-row-right">
+                <select class="st-select" data-st-select="date_format">
+                  <option value="full" ${cfg.date_format === 'full' ? 'selected' : ''}>Полный (01.12.2026 23:45)</option>
+                  <option value="iso" ${cfg.date_format === 'iso' ? 'selected' : ''}>ISO (2026/12/01 23:45)</option>
+                  <option value="short" ${cfg.date_format === 'short' ? 'selected' : ''}>Короткий (01.12.26)</option>
+                </select>
+              </div>
+            </div>
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.drive}</span><div class="st-row-text"><span class="st-row-title">Единицы размера файлов</span></div></div>
+              <div class="st-row-right">
+                <select class="st-select" data-st-select="size_units">
+                  <option value="binary" ${cfg.size_units === 'binary' ? 'selected' : ''}>1 КБ = 1024 байт (Windows)</option>
+                  <option value="si" ${cfg.size_units === 'si' ? 'selected' : ''}>1 КБ = 1000 байт (SI)</option>
+                </select>
+              </div>
+            </div>
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.viewList}</span><div class="st-row-text"><span class="st-row-title">Группировать элементы по дате</span><span class="st-row-sub">Сегодня, Вчера, На этой неделе…</span></div></div>
+              <div class="st-row-right"><button data-st-toggle="group_by_date"><span class="m3-switch ${cfg.group_by_date ? 'on' : ''}"></span></button></div>
+            </div>
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.folder}</span><div class="st-row-text"><span class="st-row-title">Отдельные блоки для папок и файлов</span><span class="st-row-sub">Сворачиваемые секции «Папки» и «Файлы»</span></div></div>
+              <div class="st-row-right"><button data-st-toggle="smart_folder_split"><span class="m3-switch ${cfg.smart_folder_split ? 'on' : ''}"></span></button></div>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    if (sec === 'files') {
+      return `
+        <div class="st-inner">
+          <h1 class="st-page-title">Файлы и папки</h1>
+          <div class="st-group-label">Отображение и поведение</div>
+          <div class="st-group-stack">
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.eye}</span><div class="st-row-text"><span class="st-row-title">Показывать скрытые и системные файлы</span><span class="st-row-sub">Файлы с атрибутами Hidden и System в Windows</span></div></div>
+              <div class="st-row-right"><button data-st-toggle="show_hidden"><span class="m3-switch ${cfg.show_hidden ? 'on' : ''}"></span></button></div>
+            </div>
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.fileCode}</span><div class="st-row-text"><span class="st-row-title">Показывать расширения файлов</span><span class="st-row-sub">Отображать .txt, .png, .7z в именах файлов</span></div></div>
+              <div class="st-row-right"><button data-st-toggle="show_extensions"><span class="m3-switch ${cfg.show_extensions ? 'on' : ''}"></span></button></div>
+            </div>
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.fileImage}</span><div class="st-row-text"><span class="st-row-title">Миниатюры изображений</span><span class="st-row-sub">Показывать превью картинок в режиме плиток</span></div></div>
+              <div class="st-row-right"><button data-st-toggle="show_thumbnails"><span class="m3-switch ${cfg.show_thumbnails ? 'on' : ''}"></span></button></div>
+            </div>
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.folderOpen}</span><div class="st-row-text"><span class="st-row-title">Открывать одиночным кликом</span><span class="st-row-sub">Открывать папки и файлы одним нажатием вместо двойного</span></div></div>
+              <div class="st-row-right"><button data-st-toggle="single_click_open"><span class="m3-switch ${cfg.single_click_open ? 'on' : ''}"></span></button></div>
+            </div>
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.trash}</span><div class="st-row-text"><span class="st-row-title">Подтверждать удаление в Корзину</span><span class="st-row-sub">Показывать диалог подтверждения перед удалением</span></div></div>
+              <div class="st-row-right"><button data-st-toggle="confirm_delete"><span class="m3-switch ${cfg.confirm_delete ? 'on' : ''}"></span></button></div>
+            </div>
+          </div>
+
+          <div class="st-group-label">Поддержка архивов</div>
+          <div class="st-group-stack">
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.fileArchive}</span><div class="st-row-text"><span class="st-row-title">7-Zip (.7z, .tar, .gz, .xz, .iso)</span><span class="st-row-sub">${state.has7zipCli ? 'Найден системный 7z.exe + встроенный Rust-движок' : 'Работает встроенный Rust-движок (sevenz-rust) — 7z.exe не требуется'}</span></div></div>
+              <div class="st-row-right"><span class="meta-pill tonal">Активно</span></div>
+            </div>
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.archive}</span><div class="st-row-text"><span class="st-row-title">ZIP (.zip)</span><span class="st-row-sub">Встроенное быстрое сжатие и распаковка</span></div></div>
+              <div class="st-row-right"><span class="meta-pill tonal">Активно</span></div>
+            </div>
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.archive}</span><div class="st-row-text"><span class="st-row-title">WinRAR (.rar)</span><span class="st-row-sub">${state.hasWinrar ? 'WinRAR найден в системе' : 'Не установлен (распаковка .rar доступна через 7-Zip)'}</span></div></div>
+              <div class="st-row-right"><span class="meta-pill">${state.hasWinrar ? 'Найден' : 'Не найден'}</span></div>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    if (sec === 'startup') {
+      const dfm = state.defaultFmStatus || {};
+      const isDef = Boolean(dfm.is_default);
+      return `
+        <div class="st-inner">
+          <h1 class="st-page-title">Запуск и вкладки</h1>
+
+          <div class="st-m3-card">
+            <div class="st-m3-card-head">
+              <div class="st-m3-card-title">
+                <span class="st-m3-card-ico">${ICONS.explorer}</span>
+                <div>
+                  <div>Проводник по умолчанию в Windows</div>
+                  <div class="st-m3-card-sub">Открывайте папки и «Показать в папке» сразу в Rika вместо системного Проводника</div>
+                </div>
+              </div>
+              <span class="meta-pill ${isDef ? 'tonal' : ''}">${isDef ? 'Rika активна' : 'Проводник Windows'}</span>
+            </div>
+
+            <div class="updater-status-box ${isDef ? 'is-ready' : ''}">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
+                <div style="display:flex;flex-direction:column;gap:3px;min-width:0;flex:1">
+                  <strong style="font-size:13px">${isDef ? 'Rika установлена как проводник по умолчанию' : 'Используется стандартный Проводник Windows'}</strong>
+                  <span style="font-size:12px;color:var(--on-surface-variant)">Работает безопасно через HKCU без прав администратора, не затрагивает рабочий стол и панель задач, отключается в один клик.</span>
+                </div>
+                <div class="updater-actions">
+                  ${isDef && dfm.needs_path_update ? `<button class="pill-btn sm tonal sl" data-st-act="update-default-fm">Обновить путь</button>` : ''}
+                  <button class="pill-btn sm ${isDef ? 'outline' : 'primary'} sl" data-st-act="toggle-default-fm">
+                    ${isDef ? 'Вернуть Проводник Windows' : `${ICONS.check} Сделать проводником по умолчанию`}
+                  </button>
+                </div>
+              </div>
+              ${dfm.current_exe ? `<div style="font-size:11px;color:var(--on-surface-variant);font-family:var(--font-mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(dfm.current_exe)}">${escapeHtml(dfm.current_exe)}</div>` : ''}
+            </div>
+          </div>
+
+          <div class="st-group-label">Запуск</div>
+          <div class="st-group-stack">
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.power}</span><div class="st-row-text"><span class="st-row-title">При запуске открывать</span><span class="st-row-sub">Стартовое расположение при открытии Rika</span></div></div>
+              <div class="st-row-right">
+                <select class="st-select" data-st-select="startup_mode">
+                  <option value="last" ${cfg.startup_mode === 'last' ? 'selected' : ''}>Последнюю открытую папку</option>
+                  <option value="pc" ${cfg.startup_mode === 'pc' ? 'selected' : ''}>Этот компьютер</option>
+                  <option value="home" ${cfg.startup_mode === 'home' ? 'selected' : ''}>Домашнюю папку</option>
+                </select>
+              </div>
+            </div>
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.eye}</span><div class="st-row-text"><span class="st-row-title">Правая панель</span><span class="st-row-sub">Предпросмотр, двухпанельный режим или скрыта</span></div></div>
+              <div class="st-row-right">
+                <select class="st-select" data-st-select="right_mode">
+                  <option value="preview" ${cfg.right_mode === 'preview' ? 'selected' : ''}>Предпросмотр</option>
+                  <option value="dual" ${cfg.right_mode === 'dual' ? 'selected' : ''}>Две панели</option>
+                  <option value="hidden" ${cfg.right_mode === 'hidden' ? 'selected' : ''}>Скрыта</option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          <div class="st-group-label">Вкладки</div>
+          <div class="st-group-stack">
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.split}</span><div class="st-row-text"><span class="st-row-title">Одна вкладка на папку</span><span class="st-row-sub">Переключаться на уже открытую вкладку вместо создания дубликата</span></div></div>
+              <div class="st-row-right"><button data-st-toggle="one_tab_per_folder"><span class="m3-switch ${cfg.one_tab_per_folder ? 'on' : ''}"></span></button></div>
+            </div>
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.plus}</span><div class="st-row-text"><span class="st-row-title">Новая вкладка (Ctrl+T)</span><span class="st-row-sub">Какой раздел открывать в новой вкладке</span></div></div>
+              <div class="st-row-right">
+                <select class="st-select" data-st-select="ctrl_t_mode">
+                  <option value="pc" ${cfg.ctrl_t_mode === 'pc' ? 'selected' : ''}>Этот компьютер</option>
+                  <option value="current" ${cfg.ctrl_t_mode === 'current' ? 'selected' : ''}>Текущая папка</option>
+                  <option value="home" ${cfg.ctrl_t_mode === 'home' ? 'selected' : ''}>Домашняя папка</option>
+                </select>
+              </div>
+            </div>
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.close}</span><div class="st-row-text"><span class="st-row-title">При закрытии последней вкладки</span><span class="st-row-sub">Действие при нажатии Ctrl+W на единственной вкладке</span></div></div>
+              <div class="st-row-right">
+                <select class="st-select" data-st-select="last_tab_action">
+                  <option value="close" ${cfg.last_tab_action === 'close' ? 'selected' : ''}>Закрыть окно</option>
+                  <option value="pc" ${cfg.last_tab_action === 'pc' ? 'selected' : ''}>Открыть «Этот компьютер»</option>
+                </select>
+              </div>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    if (sec === 'search') {
+      return `
+        <div class="st-inner">
+          <h1 class="st-page-title">Поиск</h1>
+          <div class="st-group-stack">
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.search}</span><div class="st-row-text"><span class="st-row-title">Живой поиск при вводе</span><span class="st-row-sub">Мгновенная фильтрация списка без нажатия Enter</span></div></div>
+              <div class="st-row-right"><button data-st-toggle="search_live"><span class="m3-switch ${cfg.search_live ? 'on' : ''}"></span></button></div>
+            </div>
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.folderOpen}</span><div class="st-row-text"><span class="st-row-title">Искать во вложенных папках</span><span class="st-row-sub">Рекурсивный поиск до 6 уровней в глубину на Rust</span></div></div>
+              <div class="st-row-right"><button data-st-toggle="search_subfolders"><span class="m3-switch ${cfg.search_subfolders ? 'on' : ''}"></span></button></div>
+            </div>
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.font}</span><div class="st-row-text"><span class="st-row-title">Учитывать регистр</span><span class="st-row-sub">Различать прописные и строчные буквы</span></div></div>
+              <div class="st-row-right"><button data-st-toggle="search_case_sensitive"><span class="m3-switch ${cfg.search_case_sensitive ? 'on' : ''}"></span></button></div>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    if (sec === 'context') {
+      return `
+        <div class="st-inner">
+          <h1 class="st-page-title">Контекстное меню</h1>
+          <div class="st-group-stack">
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.terminal}</span><div class="st-row-text"><span class="st-row-title">Открыть в Терминале</span></div></div>
+              <div class="st-row-right"><button data-st-toggle="ctx_show_terminal"><span class="m3-switch ${cfg.ctx_show_terminal ? 'on' : ''}"></span></button></div>
+            </div>
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.fileArchive}</span><div class="st-row-text"><span class="st-row-title">Сжать в 7-Zip (.7z)</span></div></div>
+              <div class="st-row-right"><button data-st-toggle="ctx_show_7z"><span class="m3-switch ${cfg.ctx_show_7z ? 'on' : ''}"></span></button></div>
+            </div>
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.archive}</span><div class="st-row-text"><span class="st-row-title">Сжать в WinRAR (.rar)</span></div></div>
+              <div class="st-row-right"><button data-st-toggle="ctx_show_rar"><span class="m3-switch ${cfg.ctx_show_rar ? 'on' : ''}"></span></button></div>
+            </div>
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.fileCode}</span><div class="st-row-text"><span class="st-row-title">Копировать SHA-256</span></div></div>
+              <div class="st-row-right"><button data-st-toggle="ctx_show_sha"><span class="m3-switch ${cfg.ctx_show_sha ? 'on' : ''}"></span></button></div>
+            </div>
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.explorer}</span><div class="st-row-text"><span class="st-row-title">Показать в Проводнике Windows</span></div></div>
+              <div class="st-row-right"><button data-st-toggle="ctx_show_explorer"><span class="m3-switch ${cfg.ctx_show_explorer ? 'on' : ''}"></span></button></div>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    if (sec === 'shortcuts') {
+      const pairs = [
+        ['Новая вкладка', 'Ctrl + T'],
+        ['Закрыть вкладку', 'Ctrl + W'],
+        ['Поиск (файлы / настройки)', 'Ctrl + F'],
+        ['Ввод пути вручную', 'Ctrl + L'],
+        ['Открыть настройки', 'Ctrl + ,'],
+        ['Новая папка', 'Ctrl + Shift + N'],
+        ['Копировать / Вырезать / Вставить', 'Ctrl + C / X / V'],
+        ['Выделить всё', 'Ctrl + A'],
+        ['Переименовать', 'F2'],
+        ['Обновить папку', 'F5'],
+        ['Назад / Вперёд', 'Alt + ← / →'],
+        ['Назад / Вперёд (мышь)', 'Mouse 4 / 5'],
+        ['На уровень вверх', 'Alt + ↑'],
+        ['Свойства и график', 'Alt + Enter'],
+        ['Предпросмотр файла', 'Пробел'],
+        ['Удалить в Корзину', 'Delete']
+      ];
+      return `
+        <div class="st-inner">
+          <h1 class="st-page-title">Горячие клавиши</h1>
+          <div class="kbd-grid">
+            ${pairs.map(([l, k]) => `<div class="kbd-row"><span>${l}</span><kbd>${k}</kbd></div>`).join('')}
+          </div>
+        </div>`;
+    }
+
+    if (sec === 'network') {
+      const clouds = allCloudDrives(true);
+      const gd = state.gdriveStatus;
+      return `
+        <div class="st-inner">
+          <h1 class="st-page-title">Сеть и облако</h1>
+          <div class="st-group-label">Быстрое подключение</div>
+          <div class="st-group-stack">
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.globe}</span><div class="st-row-text"><span class="st-row-title">Сетевой диск (SMB / WebDAV / UNC)</span><span class="st-row-sub">Подключение сетевых папок через Win32 WNet API или ярлык</span></div></div>
+              <div class="st-row-right"><button class="pill-btn sm primary sl" data-st-act="connect-net">${ICONS.plus} Подключить</button></div>
+            </div>
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.gdrive}</span><div class="st-row-text"><span class="st-row-title">Облачный Google Диск (без сохранения на ПК)</span><span class="st-row-sub">${gd?.connected ? `Подключён: ${escapeHtml(gd.email || 'Google Диск')}` : 'Прямая загрузка и скачивание с защитой DPAPI'}</span></div></div>
+              <div class="st-row-right"><button class="pill-btn sm tonal sl" data-st-act="connect-gdrive">${gd?.connected ? 'Управление' : ICONS.plus + ' Настроить'}</button></div>
+            </div>
+          </div>
+
+          <div class="st-group-label">Активные и найденные подключения</div>
+          <div class="st-group-stack">
+            ${gd?.connected ? `
+              <div class="st-row-item">
+                <div class="st-row-left"><span class="st-row-ico">${ICONS.gdrive}</span><div class="st-row-text"><span class="st-row-title">Google Диск (Облако)</span><span class="st-row-sub">${escapeHtml(gd.email || 'Подключён')}</span></div></div>
+                <div class="st-row-right">
+                  <button class="pill-btn sm outline sl" data-goto="__GDRIVE__/root">Открыть</button>
+                  <button class="pill-btn sm danger-outline sl" data-st-act="disconn-gdrive-api">Выйти</button>
+                </div>
+              </div>` : ''}
+            ${state.networkDrives.map(nd => `
+              <div class="st-row-item">
+                <div class="st-row-left"><span class="st-row-ico">${ICONS.globe}</span><div class="st-row-text"><span class="st-row-title">${escapeHtml(nd.letter)} (${escapeHtml(nd.status)})</span><span class="st-row-sub">${escapeHtml(nd.remote)}</span></div></div>
+                <div class="st-row-right">
+                  <button class="pill-btn sm outline sl" data-goto="${escapeHtml(nd.path)}">Открыть</button>
+                  <button class="pill-btn sm danger-outline sl" data-st-disconn="${escapeHtml(nd.letter)}">Отключить</button>
+                </div>
+              </div>`).join('')}
+            ${clouds.map(c => `
+              <div class="st-row-item">
+                <div class="st-row-left"><span class="st-row-ico">${cloudIcon(c.provider)}</span><div class="st-row-text"><span class="st-row-title">${escapeHtml(c.name)} ${c.hidden ? '<span class="meta-pill">Скрыт</span>' : ''}</span><span class="st-row-sub">${escapeHtml(c.path)}</span></div></div>
+                <div class="st-row-right">
+                  ${!c.hidden ? `<button class="pill-btn sm outline sl" data-goto="${escapeHtml(c.path)}">Открыть</button>` : ''}
+                  ${c.auto_detected
+                    ? `<button class="pill-btn sm ${c.hidden ? 'tonal' : 'outline'} sl" data-st-toggle-cloud="${escapeHtml(c.id)}" data-cloud-prov="${escapeHtml(c.provider)}">${c.hidden ? 'Показать' : 'Скрыть'}</button>`
+                    : `<button class="pill-btn sm danger-outline sl" data-st-rm-cloud="${escapeHtml(c.id)}">Убрать</button>`}
+                </div>
+              </div>`).join('')}
+            ${(!gd?.connected && !state.networkDrives.length && !clouds.length) ? `
+              <div class="st-row-item"><div class="st-row-text"><span class="st-row-sub">Пока нет подключённых сетевых или облачных дисков.</span></div></div>` : ''}
+          </div>
+        </div>`;
+    }
+
+    // ABOUT + AUTO-UPDATER CARD
+    return `
+      <div class="st-inner">
+        <h1 class="st-page-title">О программе</h1>
+        <div class="about-hero">
+          <div class="about-logo" id="aboutRikaLogo" title="Rika">${RIKA_LOGO_SVG}</div>
+          <div class="about-info">
+            <h2>Rika</h2>
+            <p>Быстрый и выразительный проводник для Windows на Rust · Material 3 Expressive</p>
+            <div class="about-meta num">Версия ${escapeHtml(state.appVersion)} · 7-Zip + Сеть + Облако</div>
+            <div class="about-links">
+              <button class="pill-btn sm outline sl" data-st-act="open-github">${ICONS.external} GitHub</button>
+              <button class="link-btn" data-st-act="open-release-notes">История релизов</button>
+            </div>
+          </div>
+        </div>
+
+        ${renderUpdaterCardHtml()}
+
+        <div class="st-group-label">Конфигурация</div>
+        <div class="st-group-stack">
+          <div class="st-row-item">
+            <div class="st-row-left">
+              <span class="st-row-ico">${ICONS.docs}</span>
+              <div class="st-row-text">
+                <span class="st-row-title">Файл настроек</span>
+                <span class="st-row-sub">${escapeHtml(state.configPath || '%APPDATA%\\Rika\\config.json')}</span>
+              </div>
+            </div>
+            <div class="st-row-right">
+              <button class="pill-btn sm outline sl" data-st-act="show-config">Показать файл</button>
+            </div>
+          </div>
+
+          <div class="st-row-item">
+            <div class="st-row-left">
+              <span class="st-row-ico">${ICONS.archive}</span>
+              <div class="st-row-text">
+                <span class="st-row-title">Резервная копия настроек</span>
+                <span class="st-row-sub">Экспорт и импорт JSON без облачных токенов</span>
+              </div>
+            </div>
+            <div class="st-row-right">
+              <button class="pill-btn sm outline sl" data-st-act="export-cfg">Экспорт…</button>
+              <button class="pill-btn sm tonal sl" data-st-act="import-cfg">Импорт…</button>
+            </div>
+          </div>
+
+          <div class="st-row-item">
+            <div class="st-row-left">
+              <span class="st-row-ico">${ICONS.trash}</span>
+              <div class="st-row-text">
+                <span class="st-row-title">Сбросить настройки Rika</span>
+                <span class="st-row-sub">Вернуть оформление, колонки и параметры по умолчанию</span>
+              </div>
+            </div>
+            <div class="st-row-right">
+              <button class="pill-btn sm danger-outline sl" data-st-act="reset-cfg">Сбросить…</button>
+            </div>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  /* =====================================================================
+     ROW 1: TITLEBAR (WITH UP BUTTON RESTORED + ACCURATE ROOT BREADCRUMB!)
+     ===================================================================== */
+  function buildCrumbs(p) {
+    if (p === '__SETTINGS__') {
+      const secObj = SETTINGS_SECTIONS.find(s => s.id === state.settingsSection);
+      return [
+        { label: 'Настройки', path: '__SETTINGS__', isRoot: true },
+        ...(secObj ? [{ label: secObj.label, path: '__SETTINGS__', isRoot: false }] : [])
+      ];
+    }
+    if (isGDrivePath(p)) {
+      return [
+        { label: 'Этот ПК', path: '__PC__', isRoot: true },
+        ...activeGDriveCrumbs().map(c => ({ label: c.name, path: `__GDRIVE__/${c.id}`, isRoot: false }))
+      ];
+    }
+    const out = [{ label: 'Этот ПК', path: '__PC__', isRoot: true }];
+    if (!p || p === '__PC__') return out;
+    const parts = p.split('\\').filter(Boolean);
+    let acc = '';
+    for (let i = 0; i < parts.length; i++) {
+      acc = i === 0 ? parts[0] + '\\' : `${acc.replace(/\\$/, '')}\\${parts[i]}`;
+      out.push({ label: parts[i], path: acc, isRoot: false });
+    }
+    return out;
+  }
+
   function renderTitlebar() {
     const tb = document.getElementById('winTitlebar');
-    const hasBg = Boolean(state.config.bg_photo_path);
+    const cur = currentPath();
+    const inSet = isInSettings();
+    tb.classList.toggle('no-sidebar', Boolean(state.config.sidebar_collapsed && !inSet));
+    const allCrumbs = buildCrumbs(cur);
+    const truncated = allCrumbs.length > 4;
+    const visibleCrumbs = truncated ? allCrumbs.slice(-3) : allCrumbs;
+    const pinned = !inSet && cur !== '__PC__' && !isGDrivePath(cur) && isPinned(cur);
+    const searchVal = inSet ? state.settingsSearch : state.search;
+    const searchPh = inSet
+      ? 'Поиск по настройкам…'
+      : (cur === '__PC__' ? 'Поиск на этом ПК…' : `Поиск в ${baseNameOf(cur)}…`);
+    const scopeLabel = inSet
+      ? 'Настройки'
+      : (cur === '__PC__' ? 'Этот ПК' : baseNameOf(cur));
+    const scopeIcon = inSet ? ICONS.settings : (isGDrivePath(cur) ? ICONS.gdrive : (cur === '__PC__' ? ICONS.pc : ICONS.folder));
+
     tb.innerHTML = `
-      <div class="win-app-id">
-        <div class="win-logo">${RIKA_LOGO_SVG}</div>
-        <span class="win-app-name">Rika</span>
+      <div class="tb-left-col" data-drag-zone="1">
+        <button class="win-app-id sl" id="logoHomeBtn" title="Этот компьютер">
+          <div class="win-logo">${RIKA_LOGO_SVG}</div>
+          <span class="win-app-name">Rika</span>
+        </button>
+        <div class="tb-nav-group">
+          <button class="tb-icon-btn sl" data-act="back" title="Назад (Alt+← / Mouse 4)">${ICONS.back}</button>
+          <button class="tb-icon-btn sl" data-act="forward" title="Вперёд (Alt+→ / Mouse 5)">${ICONS.forward}</button>
+          <button class="tb-icon-btn sl" data-act="up" title="Вверх (Alt+↑)">${ICONS.up}</button>
+          <button class="tb-icon-btn sl" data-act="refresh" title="Обновить (F5)">${ICONS.refresh}</button>
+          <button class="tb-icon-btn sl ${!state.config.sidebar_collapsed ? 'active' : ''}" data-act="toggle-sidebar" title="Показать / скрыть боковую панель">${ICONS.sidebar}</button>
+        </div>
       </div>
-      <div class="win-tabs">
-        ${state.tabs.map(t => `
-          <button class="win-tab sl ${t.id === state.activeTabId ? 'active' : ''}" data-tab-id="${t.id}" title="${escapeHtml(t.path)}">
-            ${ICONS.folder}
-            <span class="tab-label">${escapeHtml(baseNameOf(t.path))}</span>
-            ${state.tabs.length > 1 ? `<span class="tab-close" data-close-tab="${t.id}">${ICONS.close}</span>` : ''}
-          </button>`).join('')}
-        <button class="win-tab-add sl" id="addTabBtn" title="Новая вкладка (Ctrl+T)">${ICONS.plus}</button>
-        <div class="win-drag-spacer" id="winDragSpacer"></div>
+
+      <div class="tb-center-col" data-drag-zone="1">
+        <div class="tb-location-bar">
+          <div class="breadcrumbs-wrap" id="breadcrumbsWrap" title="${inSet ? 'Раздел настроек' : 'Кликните для ввода пути (Ctrl+L)'}">
+            ${state.editingPath && !inSet ? `
+              <input class="path-edit-input" id="pathEditInput" value="${escapeHtml(cur === '__PC__' ? '' : cur)}" placeholder="Введите путь, например C:\\Users или \\\\server\\share" />
+            ` : `
+              <div class="breadcrumbs">
+                ${truncated ? `<button class="crumb-btn sl" data-crumb-path="${escapeHtml(allCrumbs[allCrumbs.length - 4].path)}" title="${escapeHtml(allCrumbs[allCrumbs.length - 4].label)}">…</button><span class="crumb-sep">›</span>` : ''}
+                ${visibleCrumbs.map((c, idx, arr) => `
+                  ${idx > 0 ? '<span class="crumb-sep">›</span>' : ''}
+                  <button class="crumb-btn sl ${idx === arr.length - 1 ? 'current' : ''}" data-crumb-path="${escapeHtml(c.path)}">
+                    ${c.isRoot ? (inSet ? ICONS.settings : ICONS.home) : (c.path === '__GDRIVE__/root' ? ICONS.gdrive : '')}
+                    <span>${escapeHtml(c.label)}</span>
+                  </button>
+                `).join('')}
+              </div>
+            `}
+          </div>
+          ${!inSet && cur !== '__PC__' && !isGDrivePath(cur) ? `
+            <button class="pin-cur-btn sl ${pinned ? 'pinned' : ''}" data-act="pin-cur" title="${pinned ? 'Открепить' : 'В избранное'}">
+              ${pinned ? ICONS.pinFill : ICONS.pin}
+            </button>` : ''}
+        </div>
+
+        <label class="unified-search ${inSet ? 'settings-mode' : ''}">
+          ${ICONS.search}
+          <input type="text" id="rikaSearchInput" placeholder="${escapeHtml(searchPh)}" value="${escapeHtml(searchVal)}" />
+          <button type="button" class="search-clear-btn ${searchVal ? 'visible' : ''}" id="searchClearBtn" title="Очистить">${ICONS.close}</button>
+          ${!inSet && !isGDrivePath(cur) && state.config.search_case_sensitive ? `<button type="button" class="search-case-pill" id="searchCasePill" title="Включён учёт регистра букв — нажмите, чтобы выключить">Aa</button>` : ''}
+          <button type="button" class="search-scope-pill" id="searchScopeBtn" title="${inSet ? 'Режим поиска по настройкам' : (isGDrivePath(cur) ? 'Поиск на Google Диске' : (cur === '__PC__' ? 'Поиск по всему ПК' : (state.config.search_subfolders ? 'Поиск с подпапками (нажмите чтобы переключить)' : 'Поиск в текущей папке (нажмите для поиска в подпапках)')))}">
+            ${scopeIcon}
+            <span>${escapeHtml(scopeLabel)}${!inSet && !isGDrivePath(cur) && (state.config.search_subfolders || cur === '__PC__') ? ' +' : ''}</span>
+          </button>
+        </label>
+
+        <div class="tb-drag-spacer" data-drag-zone="1"></div>
       </div>
+
       <div class="win-caption-btns">
-        <button class="win-cap-btn accent-dot ${hasBg ? 'active-bg' : ''}" id="openAppearanceBtn" title="Оформление, цвета и фото на фон">${ICONS.palette}</button>
         <button class="win-cap-btn" id="winMinBtn" title="Свернуть">${ICONS.min}</button>
         <button class="win-cap-btn" id="winMaxBtn" title="Развернуть">${ICONS.max}</button>
         <button class="win-cap-btn close" id="winCloseBtn" title="Закрыть">${ICONS.close}</button>
       </div>
     `;
 
-    tb.querySelectorAll('.win-tab').forEach(b => {
-      b.onclick = e => {
-        const cid = e.target.closest('[data-close-tab]')?.dataset.closeTab;
-        if (cid) {
-          state.tabs = state.tabs.filter(t => t.id !== cid);
-          if (state.activeTabId === cid) {
-            state.activeTabId = state.tabs[0].id;
-            refreshCurrentDir(false);
-          } else {
-            renderTitlebar();
-          }
-          return;
-        }
-        if (state.activeTabId !== b.dataset.tabId) {
-          state.activeTabId = b.dataset.tabId;
-          state.selected.clear();
-          refreshCurrentDir(false);
-        }
-      };
-    });
-    document.getElementById('addTabBtn').onclick = () => openInNewTab(currentPath());
-    document.getElementById('openAppearanceBtn').onclick = openAppearanceModal;
+    document.getElementById('logoHomeBtn').onclick = () => {
+      registerRicoLogoTap();
+      if (currentPath() !== '__PC__') navigateTo('__PC__');
+    };
     document.getElementById('winMinBtn').onclick = () => rika('win_minimize');
     document.getElementById('winMaxBtn').onclick = () => rika('win_maximize');
     document.getElementById('winCloseBtn').onclick = () => rika('win_close');
 
-    const drag = document.getElementById('winDragSpacer');
-    drag.onmousedown = e => { if (e.button === 0 && e.detail === 1) rika('win_drag'); };
-    drag.ondblclick = () => rika('win_maximize');
+    tb.onmousedown = e => {
+      if (e.button !== 0 || e.detail !== 1) return;
+      if (e.target.closest('button, input, label, select, .breadcrumbs-wrap')) return;
+      rika('win_drag');
+    };
+    tb.ondblclick = e => {
+      if (e.target.closest('button, input, label, select, .breadcrumbs-wrap')) return;
+      rika('win_maximize');
+    };
   }
 
-  function buildCrumbs(p) {
-    const out = [{ label: 'ПК', path: '__PC__' }];
-    if (!p || p === '__PC__') return out;
-    const parts = p.split('\\').filter(Boolean);
-    let acc = '';
-    for (let i = 0; i < parts.length; i++) {
-      acc = i === 0 ? parts[0] + '\\' : `${acc.replace(/\\$/, '')}\\${parts[i]}`;
-      out.push({ label: parts[i], path: acc });
-    }
-    return out;
-  }
-
+  /* =====================================================================
+     ROW 2: TABS BAR + COMPACT M3E VIEW/SORT TOOLBAR
+     ===================================================================== */
   function renderTopRibbon() {
     const cfg = state.config;
-    const cur = currentPath();
-    const crumbs = buildCrumbs(cur);
-    const pinned = cur !== '__PC__' && isPinned(cur);
+    const inSet = isInSettings();
     const groupOn = cfg.smart_folder_split || cfg.group_by_date;
+    const curView = state.activeViewMode || cfg.view_mode || 'list';
+    const curSortBy = state.activeSortBy || cfg.sort_by || 'name';
+    const curSortAsc = state.activeSortAsc !== false;
 
     document.getElementById('topRibbon').innerHTML = `
-      <div class="ribbon-left">
-        <div class="cbg">
-          <button class="cbg-btn sl icon-only" data-act="back" title="Назад (Alt+←)">${ICONS.back}</button>
-          <button class="cbg-btn sl icon-only" data-act="forward" title="Вперёд (Alt+→)">${ICONS.forward}</button>
-          <button class="cbg-btn sl icon-only" data-act="up" title="Вверх (Backspace)">${ICONS.up}</button>
-        </div>
-        <div class="breadcrumbs-wrap" id="breadcrumbsWrap" title="Кликните по пустому месту для ввода пути (Ctrl+L)">
-          ${state.editingPath ? `
-            <input class="path-edit-input" id="pathEditInput" value="${escapeHtml(cur === '__PC__' ? '' : cur)}" placeholder="Введите путь, например E:\\Projects" />
-          ` : `
-            <div class="breadcrumbs">
-              ${crumbs.map((c, idx) => `
-                ${idx > 0 ? '<span class="crumb-sep">›</span>' : ''}
-                <button class="crumb-btn sl ${idx === crumbs.length - 1 ? 'current' : ''}" data-crumb-path="${escapeHtml(c.path)}">${escapeHtml(c.label)}</button>
-              `).join('')}
-            </div>
-          `}
-        </div>
-        ${cur !== '__PC__' ? `
-          <button class="pin-cur-btn sl ${pinned ? 'pinned' : ''}" data-act="pin-cur" title="${pinned ? 'Открепить папку' : 'Закрепить в быстром доступе'}">
-            ${pinned ? ICONS.pinFill : ICONS.pin}
-          </button>` : ''}
+      <div class="win-tabs">
+        ${state.tabs.map(t => {
+          const isSet = t.path === '__SETTINGS__';
+          const isPc = t.path === '__PC__';
+          const isGd = isGDrivePath(t.path);
+          const ico = isSet ? ICONS.settings : (isGd ? ICONS.gdrive : (isPc ? ICONS.home : ICONS.folder));
+          return `
+            <button class="win-tab sl ${t.id === state.activeTabId ? 'active' : ''} ${isSet ? 'settings-tab' : ''}" data-tab-id="${t.id}" title="${escapeHtml(t.path)}">
+              ${ico}
+              <span class="tab-label">${escapeHtml(baseNameOf(t.path, t))}</span>
+              ${state.tabs.length > 1 ? `<span class="tab-close" data-close-tab="${t.id}">${ICONS.close}</span>` : ''}
+            </button>`;
+        }).join('')}
+        <button class="win-tab-add sl" id="addTabBtn" title="Новая вкладка (Ctrl+T)">${ICONS.plus}</button>
       </div>
 
-      <div class="ribbon-right">
-        <label class="search-pill">
-          ${ICONS.search}
-          <input type="text" id="rikaSearchInput" placeholder="Поиск в ${escapeHtml(baseNameOf(cur))}…" value="${escapeHtml(state.search)}" />
-        </label>
-
-        <div class="sort-popover-wrap">
-          <button class="panel-toggle-btn sl ${groupOn ? 'on' : ''}" id="sortMenuBtn" title="Сортировка и группировка">
-            ${ICONS.sort} <span>Сортировка</span> ${groupOn ? '<i class="pt-dot"></i>' : ''}
-          </button>
-          <div class="sort-popover ${state.sortMenuOpen ? 'open' : ''}" id="sortPopover">
-            <div>
-              <div class="sp-title">Сортировать по</div>
-              <div class="sp-sort-grid">
-                <button class="sp-chip sl ${cfg.sort_by === 'name' ? 'active' : ''}" data-sort-pick="name"><span>Имя</span><span>${cfg.sort_by === 'name' ? (cfg.sort_asc ? '↑' : '↓') : ''}</span></button>
-                <button class="sp-chip sl ${cfg.sort_by === 'modified' ? 'active' : ''}" data-sort-pick="modified"><span>Дата</span><span>${cfg.sort_by === 'modified' ? (cfg.sort_asc ? '↑' : '↓') : ''}</span></button>
-                <button class="sp-chip sl ${cfg.sort_by === 'size' ? 'active' : ''}" data-sort-pick="size"><span>Размер</span><span>${cfg.sort_by === 'size' ? (cfg.sort_asc ? '↑' : '↓') : ''}</span></button>
-                <button class="sp-chip sl ${cfg.sort_by === 'type' ? 'active' : ''}" data-sort-pick="type"><span>Тип</span><span>${cfg.sort_by === 'type' ? (cfg.sort_asc ? '↑' : '↓') : ''}</span></button>
+      <div class="ribbon-tools">
+        ${!inSet ? `
+          <div class="sort-popover-wrap">
+            <button class="panel-toggle-btn sl ${groupOn ? 'on' : ''}" id="sortMenuBtn" title="Сортировка и группировка">
+              ${ICONS.sort} <span>Сортировка</span> ${groupOn ? '<i class="pt-dot"></i>' : ''}
+            </button>
+            <div class="sort-popover ${state.sortMenuOpen ? 'open' : ''}" id="sortPopover">
+              <div>
+                <div class="sp-title">Сортировать по</div>
+                <div class="sp-sort-grid">
+                  <button class="sp-chip sl ${curSortBy === 'name' ? 'active' : ''}" data-sort-pick="name"><span>Имя</span><span>${curSortBy === 'name' ? (curSortAsc ? '↑' : '↓') : ''}</span></button>
+                  <button class="sp-chip sl ${curSortBy === 'modified' ? 'active' : ''}" data-sort-pick="modified"><span>Дата</span><span>${curSortBy === 'modified' ? (curSortAsc ? '↑' : '↓') : ''}</span></button>
+                  <button class="sp-chip sl ${curSortBy === 'size' ? 'active' : ''}" data-sort-pick="size"><span>Размер</span><span>${curSortBy === 'size' ? (curSortAsc ? '↑' : '↓') : ''}</span></button>
+                  <button class="sp-chip sl ${curSortBy === 'type' ? 'active' : ''}" data-sort-pick="type"><span>Тип</span><span>${curSortBy === 'type' ? (curSortAsc ? '↑' : '↓') : ''}</span></button>
+                </div>
+              </div>
+              <div class="sp-sep"></div>
+              <div>
+                <div class="sp-title">Группировка</div>
+                <button class="sp-switch-row" data-toggle-cfg="smart_folder_split">
+                  <div class="sp-sw-text"><strong>Папки и файлы отдельно</strong><span>Два сворачиваемых блока</span></div>
+                  <span class="m3-switch ${cfg.smart_folder_split ? 'on' : ''}"></span>
+                </button>
+                <button class="sp-switch-row" data-toggle-cfg="group_by_date">
+                  <div class="sp-sw-text"><strong>Разделение по датам</strong><span>Сегодня, Вчера, На этой неделе…</span></div>
+                  <span class="m3-switch ${cfg.group_by_date ? 'on' : ''}"></span>
+                </button>
               </div>
             </div>
-            <div class="sp-sep"></div>
-            <div>
-              <div class="sp-title">Группировка (по желанию)</div>
-              <button class="sp-switch-row" data-toggle-cfg="smart_folder_split">
-                <div class="sp-sw-text"><strong>Папки и файлы отдельно</strong><span>Умная сортировка двумя блоками</span></div>
-                <span class="m3-switch ${cfg.smart_folder_split ? 'on' : ''}"></span>
-              </button>
-              <button class="sp-switch-row" data-toggle-cfg="group_by_date">
-                <div class="sp-sw-text"><strong>Разделение по датам</strong><span>Сегодня, Вчера, На этой неделе…</span></div>
-                <span class="m3-switch ${cfg.group_by_date ? 'on' : ''}"></span>
-              </button>
-            </div>
           </div>
-        </div>
 
-        <div class="cbg" aria-label="Вид">
-          <button class="cbg-btn sl icon-only ${cfg.view_mode === 'list' ? 'active' : ''}" data-view="list" title="Список">${ICONS.viewList}</button>
-          <button class="cbg-btn sl icon-only ${cfg.view_mode === 'grid' ? 'active' : ''}" data-view="grid" title="Плитки">${ICONS.viewGrid}</button>
-          <button class="cbg-btn sl icon-only ${cfg.view_mode === 'compact' ? 'active' : ''}" data-view="compact" title="Компактный">${ICONS.viewCompact}</button>
-        </div>
-        <span class="ribbon-divider"></span>
-        <button class="panel-toggle-btn sl ${cfg.right_mode === 'preview' ? 'on' : ''}" data-rmode="preview" title="Предпросмотр файла (Пробел)">
-          ${ICONS.eye} <span>Превью</span> <i class="pt-dot"></i>
-        </button>
-        <button class="panel-toggle-btn sl ${cfg.right_mode === 'dual' ? 'on' : ''}" data-rmode="dual" title="Вторая панель для копирования/переноса">
-          ${ICONS.split} <span>2 панели</span> <i class="pt-dot"></i>
-        </button>
+          <div class="cbg" aria-label="Вид">
+            <button class="cbg-btn sl icon-only ${curView === 'list' ? 'active' : ''}" data-view="list" title="Таблица">${ICONS.viewList}</button>
+            <button class="cbg-btn sl icon-only ${curView === 'grid' ? 'active' : ''}" data-view="grid" title="Плитки">${ICONS.viewGrid}</button>
+            <button class="cbg-btn sl icon-only ${curView === 'compact' ? 'active' : ''}" data-view="compact" title="Компактный">${ICONS.viewCompact}</button>
+          </div>
+          <span class="ribbon-divider"></span>
+          <button class="panel-toggle-btn sl ${cfg.right_mode === 'preview' ? 'on' : ''}" data-rmode="preview" title="Предпросмотр (Пробел)">
+            ${ICONS.eye} <span>Превью</span>
+          </button>
+          <button class="panel-toggle-btn sl ${cfg.right_mode === 'dual' ? 'on' : ''}" data-rmode="dual" title="Две панели">
+            ${ICONS.split} <span>2 панели</span>
+          </button>
+        ` : `
+          <button class="panel-toggle-btn sl" id="exitSettingsBtn">${ICONS.back} <span>К файлам</span></button>
+        `}
       </div>
     `;
   }
 
-  function renderSidebarHtml() {
-    const cur = currentPath();
-    const drives = state.drives;
-    const compactDrives = drives.length >= 4;
+  /* =====================================================================
+     SIDEBAR RENDERER (NO #quickSbThemeBtn, WITH UPDATE BADGE!)
+     ===================================================================== */
+  function renderSidebarFooterHtml() {
+    const u = state.updater || {};
+    let updateBadgeHtml = '';
+    if (u.status === 'ready') {
+      updateBadgeHtml = `
+        <button class="nav-update-pill ready sl" data-open-settings="about" title="Перезапустить Rika для установки обновления">
+          ${ICONS.refresh}
+          <span>Перезапустить для обновления</span>
+        </button>`;
+    } else if (u.status === 'available') {
+      updateBadgeHtml = `
+        <button class="nav-update-pill sl" data-open-settings="about" title="Доступна новая версия Rika">
+          ${ICONS.update}
+          <span>Обновление v${escapeHtml(u.latest_version || '')}</span>
+        </button>`;
+    } else if (u.status === 'downloading') {
+      updateBadgeHtml = `
+        <button class="nav-update-pill sl" data-open-settings="about" title="Загрузка обновления">
+          ${ICONS.download}
+          <span class="num">Загрузка ${Math.round(Number(u.percent) || 0)}%…</span>
+        </button>`;
+    }
 
     return `
-      <aside class="nav-island" aria-label="Быстрый доступ">
-        <div>
-          <div class="nav-sec-head">
-            <span class="nav-sec-title">Закреплённые</span>
-            <span class="nav-sec-badge num">${state.config.pinned_paths.length}</span>
-          </div>
-          <div class="nav-list">
-            ${state.config.pinned_paths.length ? state.config.pinned_paths.map((pp, idx) => `
-              <div class="nav-row sl ${pathEq(pp, cur) ? 'active' : ''}" data-goto="${escapeHtml(pp)}" role="button" tabindex="0" title="${escapeHtml(pp)}">
-                ${ICONS.pinFill}
-                <span class="nr-label">${escapeHtml(baseNameOf(pp))}</span>
-                <button class="unpin-btn" data-unpin-idx="${idx}" title="Открепить">${ICONS.close}</button>
-              </div>`).join('')
-              : `<div style="font-size:11.5px;color:var(--on-surface-variant);padding:4px 10px">Нажми булавку или ПКМ → «В избранное»</div>`}
-          </div>
-        </div>
+      <div class="nav-footer">
+        ${updateBadgeHtml}
+        <button class="nav-settings-btn sl" data-open-settings="appearance">
+          ${ICONS.settings}
+          <span>Настройки</span>
+        </button>
+      </div>`;
+  }
 
-        <div>
-          <div class="nav-sec-head"><span class="nav-sec-title">Системные папки</span></div>
-          <div class="nav-list">
-            ${state.systemFolders.map(sf => `
-              <button class="nav-row sl ${pathEq(sf.path, cur) ? 'active' : ''}" data-goto="${escapeHtml(sf.path)}">
-                ${iconForSysKey(sf.key)}
-                <span class="nr-label">${escapeHtml(sf.label)}</span>
-              </button>`).join('')}
-          </div>
-        </div>
+  function bindSidebarFooterEvents() {
+    document.querySelectorAll('.nav-footer [data-open-settings]').forEach(el => {
+      el.onclick = () => openSettingsTab(el.dataset.openSettings || 'appearance');
+    });
+  }
 
-        ${state.shelf.length ? `
-          <div class="shelf-island">
-            <div class="shelf-head">
-              <span style="display:flex;align-items:center;gap:6px">${ICONS.shelf} Полка · ${state.shelf.length}</span>
-              <button class="pill-btn icon sm" data-act="clear-shelf" title="Очистить полку">${ICONS.close}</button>
-            </div>
-            <div class="shelf-items-mini">
-              ${state.shelf.map(s => `<div class="shelf-chip"><span>${escapeHtml(s.name)}</span></div>`).join('')}
-            </div>
-            <div class="shelf-actions">
-              <button class="pill-btn sm primary sl" style="flex:1;justify-content:center" data-act="shelf-copy">Копировать</button>
-              <button class="pill-btn sm sl" data-act="shelf-move">Перенести</button>
-            </div>
+  function renderSidebarHtml() {
+    if (state.config.sidebar_collapsed) return '';
+    const cur = currentPath();
+    const cfg = state.config;
+    const drives = state.drives;
+    const clouds = allCloudDrives(false);
+    const gd = state.gdriveStatus;
+    const netCount = state.networkDrives.length + (cfg.network_shortcuts?.length || 0);
+    const sbBgHtml = renderScopedBgHostHtml('sidebar');
+    const resizerHtml = `<div class="sidebar-resizer" id="sidebarResizer" title="Потяните для изменения ширины (двойной клик — сброс)"></div>`;
+
+    const cloudGdriveRowHtml = gd?.connected ? (() => {
+      const lim = gd.limit_bytes || (15 * 1024 * 1024 * 1024);
+      const used = gd.used_bytes || 0;
+      const free = lim > used ? lim - used : 0;
+      const pct = Math.min(100, Math.round((used / lim) * 100));
+      return `
+        <button class="sb-drive-row sl ${isGDrivePath(cur) ? 'active' : ''}" data-goto="__GDRIVE__/root" title="Google Диск (Облако · ${escapeHtml(gd.email || '')})">
+          <div class="sb-drive-top">
+            ${ICONS.gdrive}
+            <span class="sb-drive-name">Google Диск</span>
+            <span class="sb-drive-free num">${formatSizeCompactGb(free)}</span>
+          </div>
+          <div class="sb-drive-bar"><div class="sb-drive-fill ${pct >= 88 ? 'warn' : ''}" style="width:${pct}%"></div></div>
+        </button>`;
+    })() : '';
+
+    const footerHtml = renderSidebarFooterHtml();
+
+    const shelfHtml = state.shelf.length ? `
+      <div class="shelf-island" id="shelfDrop">
+        <div class="shelf-head">
+          <span style="display:flex;align-items:center;gap:6px">${ICONS.shelf} Полка · ${state.shelf.length}</span>
+          <button class="pill-btn icon sm" data-act="clear-shelf" title="Очистить полку">${ICONS.close}</button>
+        </div>
+        <div class="shelf-items-mini">
+          ${state.shelf.map(s => `<div class="shelf-chip"><span>${escapeHtml(s.name)}</span></div>`).join('')}
+        </div>
+        <div class="shelf-actions">
+          <button class="pill-btn sm primary sl" style="flex:1;justify-content:center" data-act="shelf-copy">Копировать</button>
+          <button class="pill-btn sm sl" data-act="shelf-move">Перенести</button>
+        </div>
+      </div>` : '';
+
+    const networkSectionHtml = `
+      <div>
+        <div class="nav-sec-head">
+          <button class="nav-sec-head-btn sl" id="toggleNetworkBtn">
+            ${ICONS.globe}
+            <span>Сеть</span>
+          </button>
+          <button class="nav-plus-btn sl" id="openConnectModalBtn" title="Подключить сетевой диск или Google Диск">${ICONS.plus}</button>
+        </div>
+        ${state.sidebarNetworkOpen ? `
+          <div class="nav-list">
+            ${state.networkDrives.map(nd => `
+              <div class="nav-row sl ${pathEq(nd.path, cur) ? 'active' : ''}" data-goto="${escapeHtml(nd.path)}" role="button" tabindex="0" title="${escapeHtml(nd.remote)}">
+                ${ICONS.globe}
+                <span class="nr-label">${escapeHtml(nd.letter)} ${escapeHtml(baseNameOf(nd.remote))}</span>
+                <button class="unpin-btn" data-disconn-net="${escapeHtml(nd.letter)}" title="Отключить">${ICONS.close}</button>
+              </div>`).join('')}
+            ${(cfg.network_shortcuts || []).map((ns, idx) => `
+              <div class="nav-row sl ${pathEq(ns.path, cur) ? 'active' : ''}" data-goto="${escapeHtml(ns.path)}" role="button" tabindex="0" title="${escapeHtml(ns.path)}">
+                ${ICONS.link}
+                <span class="nr-label">${escapeHtml(ns.name)}</span>
+                <button class="unpin-btn" data-rm-net-sc="${idx}" title="Удалить ярлык">${ICONS.close}</button>
+              </div>`).join('')}
+            ${netCount === 0 ? `
+              <button class="nav-row sl" id="openConnectEmptyBtn" style="opacity:.82;font-size:12px">
+                ${ICONS.plus} <span class="nr-label">Подключить диск / облако…</span>
+              </button>` : ''}
           </div>` : ''}
+      </div>`;
 
-        <div style="margin-top:auto">
-          <div class="nav-sec-head">
-            <span class="nav-sec-title">Диски · ${drives.length}</span>
-            <button class="nav-sec-badge sl" data-goto="__PC__">Все ›</button>
+    if (cfg.sidebar_style === 'classic') {
+      const compactDrives = drives.length >= 4;
+      return `
+        <aside class="nav-island" aria-label="Навигация">
+          ${sbBgHtml}
+          <div class="nav-scroll">
+            <div id="favGridDrop">
+              <div class="nav-sec-head">
+                <span class="nav-sec-title">Закреплённые</span>
+                <span class="nav-sec-badge num">${cfg.pinned_paths.length}</span>
+              </div>
+              <div class="nav-list">
+                ${cfg.pinned_paths.map((pp, idx) => `
+                  <div class="nav-row sl ${pathEq(pp, cur) ? 'active' : ''}" data-goto="${escapeHtml(pp)}" role="button" tabindex="0" title="${escapeHtml(pp)}">
+                    ${ICONS.pinFill}
+                    <span class="nr-label">${escapeHtml(baseNameOf(pp))}</span>
+                    <button class="unpin-btn" data-unpin-idx="${idx}" title="Открепить">${ICONS.close}</button>
+                  </div>`).join('')}
+              </div>
+            </div>
+
+            <div>
+              <div class="nav-sec-head"><span class="nav-sec-title">Системные папки</span></div>
+              <div class="nav-list">
+                ${state.systemFolders.map(sf => `
+                  <button class="nav-row sl ${pathEq(sf.path, cur) ? 'active' : ''}" data-goto="${escapeHtml(sf.path)}">
+                    ${iconForSysKey(sf.key).svg}
+                    <span class="nr-label">${escapeHtml(sf.label)}</span>
+                  </button>`).join('')}
+                ${cfg.show_recycle_bin ? `<button class="nav-row sl" id="openRecycleBtn">${ICONS.trash}<span class="nr-label">Корзина</span></button>` : ''}
+              </div>
+            </div>
+
+            ${(clouds.length || gd?.connected) ? `
+              <div>
+                <div class="nav-sec-head">
+                  <span class="nav-sec-title">Облако</span>
+                  <button class="nav-plus-btn sl" data-open-connect="gdrive" title="Подключить Google Диск">${ICONS.plus}</button>
+                </div>
+                <div class="nav-list">
+                  ${cloudGdriveRowHtml}
+                  ${clouds.map(c => `
+                    <div class="nav-row sl ${pathEq(c.path, cur) ? 'active' : ''}" data-goto="${escapeHtml(c.path)}" role="button" tabindex="0" title="${escapeHtml(c.path)}">
+                      ${cloudIcon(c.provider)}
+                      <span class="nr-label">${escapeHtml(c.name)}</span>
+                      <button class="unpin-btn" data-hide-cloud="${escapeHtml(c.id)}" data-cloud-prov="${escapeHtml(c.provider)}" title="Убрать с боковой панели">${ICONS.close}</button>
+                    </div>`).join('')}
+                </div>
+              </div>` : ''}
+
+            ${shelfHtml}
+            ${networkSectionHtml}
+
+            <div style="margin-top:auto">
+              <div class="nav-sec-head">
+                <span class="nav-sec-title">Диски · ${drives.length}</span>
+                <button class="nav-sec-badge sl" data-goto="__PC__">Все</button>
+              </div>
+              ${compactDrives ? `
+                <div class="drive-mini-grid">
+                  ${drives.map(d => {
+                    const act = cur !== '__PC__' && !isGDrivePath(cur) && cur.toUpperCase().startsWith(d.letter);
+                    const warn = d.used_pct >= 88;
+                    return `
+                      <button class="drive-mini sl ${act ? 'active' : ''}" data-goto="${escapeHtml(d.path)}">
+                        <div class="drive-mini-top"><span class="drive-mini-letter">${escapeHtml(d.letter)}</span><span class="drive-mini-pct num">${d.used_pct}%</span></div>
+                        <div class="drive-mini-sub">${escapeHtml(d.label)} · ${formatSizeCompactGb(d.free_bytes)}</div>
+                        <div class="drive-bar"><div class="drive-fill ${warn ? 'warn' : ''}" style="width:${d.used_pct}%"></div></div>
+                      </button>`;
+                  }).join('')}
+                </div>
+              ` : `
+                <div class="drive-stack">
+                  ${drives.map(d => {
+                    const act = cur !== '__PC__' && !isGDrivePath(cur) && cur.toUpperCase().startsWith(d.letter);
+                    const warn = d.used_pct >= 88;
+                    return `
+                      <button class="drive-card sl ${act ? 'active' : ''}" data-goto="${escapeHtml(d.path)}">
+                        <div class="drive-top"><span>${escapeHtml(d.letter)} ${escapeHtml(d.label)}</span><span class="num">${d.used_pct}%</span></div>
+                        <div class="drive-bar"><div class="drive-fill ${warn ? 'warn' : ''}" style="width:${d.used_pct}%"></div></div>
+                        <div class="drive-meta num">${formatSize(d.free_bytes)} свободно</div>
+                      </button>`;
+                  }).join('')}
+                </div>`}
+            </div>
           </div>
-          ${compactDrives ? `
-            <div class="drive-mini-grid">
+          ${footerHtml}
+          ${resizerHtml}
+        </aside>`;
+    }
+
+    // MODERN ADAPTIVE GRID SIDEBAR
+    const favPaths = cfg.pinned_paths.length ? cfg.pinned_paths : state.systemFolders.slice(0, 4).map(s => s.path);
+
+    return `
+      <aside class="nav-island" aria-label="Навигация">
+        ${sbBgHtml}
+        <div class="nav-scroll">
+          <div id="favGridDrop">
+            <div class="nav-sec-head">
+              <span style="display:inline-flex;align-items:center;gap:7px;font-size:12.5px;font-weight:600;color:var(--on-surface)">
+                ${ICONS.pin} Избранное
+              </span>
+              ${cur !== '__PC__' && !isGDrivePath(cur) && !isPinned(cur) ? `<button class="nav-plus-btn sl" data-act="pin-cur" title="Закрепить текущую папку">${ICONS.plus}</button>` : ''}
+            </div>
+            <div class="fav-grid">
+              ${favPaths.map((pp, idx) => {
+                const m = favTileMeta(pp);
+                return `
+                  <div class="fav-tile sl ${pathEq(pp, cur) ? 'active' : ''}" data-goto="${escapeHtml(pp)}" role="button" tabindex="0" title="${escapeHtml(pp)}">
+                    <div class="fav-tile-ico ${m.cls}">${m.svg}</div>
+                    <span class="fav-tile-label">${escapeHtml(m.label)}</span>
+                    ${cfg.pinned_paths.length ? `<button class="fav-tile-unpin" data-unpin-idx="${idx}" title="Открепить">${ICONS.close}</button>` : ''}
+                  </div>`;
+              }).join('')}
+            </div>
+          </div>
+
+          ${cfg.show_recycle_bin ? `
+            <button class="nav-row sl" id="openRecycleBtn">
+              ${ICONS.trash}
+              <span class="nr-label">Корзина</span>
+            </button>` : ''}
+
+          <div class="nav-sep"></div>
+
+          <div>
+            <div class="nav-sec-head">
+              <button class="nav-sec-head-btn sl ${cur === '__PC__' ? 'active' : ''}" data-goto="__PC__">
+                ${ICONS.pc}
+                <span>Этот компьютер</span>
+              </button>
+            </div>
+
+            <div class="nav-list">
+              ${state.userHome ? `
+                <button class="nav-row sl ${pathEq(state.userHome.path, cur) ? 'active' : ''}" data-goto="${escapeHtml(state.userHome.path)}" title="${escapeHtml(state.userHome.path)}">
+                  <span class="user-home-ico">${ICONS.user}</span>
+                  <span class="nr-label">${escapeHtml(state.userHome.name)}</span>
+                </button>` : ''}
+
+              ${cloudGdriveRowHtml}
+
+              ${clouds.map(c => `
+                <div class="nav-row sl ${pathEq(c.path, cur) ? 'active' : ''}" data-goto="${escapeHtml(c.path)}" role="button" tabindex="0" title="${escapeHtml(c.path)}">
+                  ${cloudIcon(c.provider)}
+                  <span class="nr-label">${escapeHtml(c.name)}</span>
+                  <button class="unpin-btn" data-hide-cloud="${escapeHtml(c.id)}" data-cloud-prov="${escapeHtml(c.provider)}" title="Убрать с боковой панели">${ICONS.close}</button>
+                </div>`).join('')}
+
               ${drives.map(d => {
-                const act = cur !== '__PC__' && cur.toUpperCase().startsWith(d.letter);
+                const act = cur !== '__PC__' && !isGDrivePath(cur) && cur.toUpperCase().startsWith(d.letter);
                 const warn = d.used_pct >= 88;
                 return `
-                  <button class="drive-mini sl ${act ? 'active' : ''}" data-goto="${escapeHtml(d.path)}" title="${escapeHtml(d.label)} (${d.letter}) · ${formatSize(d.free_bytes)} свободно">
-                    <div class="drive-mini-top">
-                      <span class="drive-mini-letter">${d.letter}</span>
-                      <span class="drive-mini-pct num">${d.used_pct}%</span>
+                  <button class="sb-drive-row sl ${act ? 'active' : ''}" data-goto="${escapeHtml(d.path)}" title="${escapeHtml(d.label)} (${escapeHtml(d.letter)}) · ${formatSize(d.free_bytes)} свободно из ${formatSize(d.total_bytes)}">
+                    <div class="sb-drive-top">
+                      ${d.is_network ? ICONS.globe : ICONS.drive}
+                      <span class="sb-drive-name">${escapeHtml(d.label)} (${escapeHtml(d.letter)})</span>
+                      <span class="sb-drive-free num">${formatSizeCompactGb(d.free_bytes)}</span>
                     </div>
-                    <div class="drive-mini-sub">${escapeHtml(d.label)} · ${formatSize(d.free_bytes)}</div>
-                    <div class="drive-bar"><div class="drive-fill ${warn ? 'warn' : ''}" style="width:${d.used_pct}%"></div></div>
+                    <div class="sb-drive-bar"><div class="sb-drive-fill ${warn ? 'warn' : ''}" style="width:${d.used_pct}%"></div></div>
                   </button>`;
               }).join('')}
             </div>
-          ` : `
-            <div class="drive-stack">
-              ${drives.map(d => {
-                const act = cur !== '__PC__' && cur.toUpperCase().startsWith(d.letter);
-                const warn = d.used_pct >= 88;
-                return `
-                  <button class="drive-card sl ${act ? 'active' : ''}" data-goto="${escapeHtml(d.path)}">
-                    <div class="drive-top"><span>${d.letter} ${escapeHtml(d.label)}</span><span class="num">${d.used_pct}%</span></div>
-                    <div class="drive-bar"><div class="drive-fill ${warn ? 'warn' : ''}" style="width:${d.used_pct}%"></div></div>
-                    <div class="drive-meta num">${formatSize(d.free_bytes)} свободно из ${formatSize(d.total_bytes)}</div>
-                  </button>`;
-              }).join('')}
-            </div>
-          `}
+          </div>
+
+          <div class="nav-sep"></div>
+
+          ${networkSectionHtml}
+          ${shelfHtml}
         </div>
+        ${footerHtml}
+        ${resizerHtml}
       </aside>
     `;
   }
 
+  /* =====================================================================
+     FILE VIEWPORT (ESCAPED ic.label + DYNAMIC COLUMNS + THIS PC)
+     ===================================================================== */
+  function getDetailsColumnsSpec() {
+    const vis = state.config.visible_columns || ['modified', 'type', 'size'];
+    const cols = [];
+    if (vis.includes('modified')) cols.push({ key: 'modified', label: 'Изменён', width: '124px', right: true, sort: 'modified' });
+    if (vis.includes('created'))  cols.push({ key: 'created',  label: 'Создан',  width: '124px', right: true, sort: null });
+    if (vis.includes('type'))     cols.push({ key: 'type',     label: 'Тип',     width: '104px', right: false, sort: 'type' });
+    if (vis.includes('size'))     cols.push({ key: 'size',     label: 'Размер',  width: '90px',  right: true, sort: 'size' });
+    if (vis.includes('ext'))      cols.push({ key: 'ext',      label: 'Расш.',   width: '72px',  right: false, sort: null });
+    if (vis.includes('attrs'))    cols.push({ key: 'attrs',    label: 'Атриб.',  width: '66px',  right: true, sort: null });
+    const template = `28px minmax(180px, 1.8fr) ${cols.map(c => c.width).join(' ')}`;
+    return { cols, template };
+  }
+
   function renderFileViewportHtml() {
     const cur = currentPath();
-    if (cur === '__PC__') {
+    if (cur === '__PC__' && !state.search.trim()) {
+      const clouds = allCloudDrives(false);
+      const gd = state.gdriveStatus;
       return `
         <div class="group-header-btn" style="cursor:default">
           <span>Диски и накопители</span>
           <span class="gh-count num">${state.drives.length}</span>
           <span class="gh-line"></span>
+          <button class="pill-btn sm tonal sl" data-open-connect="network" style="height:28px;font-size:11.5px">${ICONS.plus} Сетевой / Google Диск</button>
         </div>
         <div class="pc-drives-grid">
           ${state.drives.map(d => {
@@ -1585,14 +4185,14 @@
             return `
               <div class="pc-drive-tile sl" data-drive-open="${escapeHtml(d.path)}">
                 <div class="pc-drive-head">
-                  <div class="pc-drive-ico ${warn ? 'warn' : d.is_removable ? 'usb' : ''}">${d.letter}</div>
+                  <div class="pc-drive-ico ${warn ? 'warn' : d.is_network ? 'net' : d.is_removable ? 'usb' : ''}">${escapeHtml(d.letter)}</div>
                   <div style="min-width:0;flex:1">
-                    <div class="pc-drive-title">${escapeHtml(d.label)} (${d.letter})</div>
+                    <div class="pc-drive-title">${escapeHtml(d.label)} (${escapeHtml(d.letter)})</div>
                     <div class="pc-drive-kind">${escapeHtml(d.kind)} · ${escapeHtml(d.fs_name)}</div>
                   </div>
                   <span class="meta-pill num">${d.used_pct}%</span>
                 </div>
-                <div class="drive-bar" style="height:7px"><div class="drive-fill ${warn ? 'warn' : ''}" style="width:${d.used_pct}%"></div></div>
+                <div class="drive-bar" style="height:6px"><div class="drive-fill ${warn ? 'warn' : ''}" style="width:${d.used_pct}%"></div></div>
                 <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--on-surface-variant)" class="num">
                   <span>Свободно: <strong style="color:var(--on-surface)">${formatSize(d.free_bytes)}</strong></span>
                   <span>из ${formatSize(d.total_bytes)}</span>
@@ -1600,12 +4200,41 @@
               </div>`;
           }).join('')}
         </div>
+
+        ${(clouds.length || gd?.connected) ? `
+          <div class="group-header-btn" style="cursor:default;margin-top:16px">
+            <span>Облачные хранилища</span>
+            <span class="gh-count num">${clouds.length + (gd?.connected ? 1 : 0)}</span>
+            <span class="gh-line"></span>
+          </div>
+          <div class="pc-drives-grid">
+            ${gd?.connected ? `
+              <div class="pc-drive-tile sl" data-drive-open="__GDRIVE__/root">
+                <div class="pc-drive-head">
+                  <div class="pc-drive-ico cloud">${ICONS.gdrive}</div>
+                  <div style="min-width:0;flex:1">
+                    <div class="pc-drive-title">Google Диск (Облако)</div>
+                    <div class="pc-drive-kind">${escapeHtml(gd.email || 'Подключён')} · без синхронизации</div>
+                  </div>
+                </div>
+              </div>` : ''}
+            ${clouds.map(c => `
+              <div class="pc-drive-tile sl" data-drive-open="${escapeHtml(c.path)}">
+                <div class="pc-drive-head">
+                  <div class="pc-drive-ico cloud">${cloudIcon(c.provider)}</div>
+                  <div style="min-width:0;flex:1">
+                    <div class="pc-drive-title">${escapeHtml(c.name)}</div>
+                    <div class="pc-drive-kind" title="${escapeHtml(c.path)}">${escapeHtml(c.path)}</div>
+                  </div>
+                </div>
+              </div>`).join('')}
+          </div>` : ''}
       `;
     }
 
     if (state.dirError) {
       return `<div style="padding:64px 20px;text-align:center;color:var(--on-surface-variant)">
-        <div style="font-family:var(--font-display);font-size:15px;font-weight:700;color:var(--error);margin-bottom:6px">Не удалось открыть папку</div>
+        <div style="font-family:var(--font-display);font-size:15px;font-weight:700;color:var(--danger);margin-bottom:6px">Не удалось открыть папку</div>
         <div style="font-size:12.5px">${escapeHtml(state.dirError)}</div>
       </div>`;
     }
@@ -1614,22 +4243,50 @@
       return `<div style="padding:64px 20px;text-align:center;color:var(--on-surface-variant)">Загрузка…</div>`;
     }
 
+    if (state.subSearchLoading) {
+      return `<div style="padding:64px 20px;text-align:center;color:var(--on-surface-variant)">${isInGDrive() ? 'Поиск на Google Диске…' : (cur === '__PC__' ? 'Поиск по компьютеру…' : 'Поиск во вложенных папках…')}</div>`;
+    }
+
     const items = getVisibleEntries();
     if (!items.length) {
+      const qTrim = state.search.trim();
+      if (qTrim) {
+        const csOn = Boolean(state.config.search_case_sensitive && !isInGDrive());
+        const subOff = !state.config.search_subfolders && cur !== '__PC__' && !isInGDrive();
+        const hint = csOn
+          ? 'Включён учёт регистра (Aa) — заглавные и строчные буквы различаются.'
+          : (subOff
+            ? 'Поиск выполняется только в текущей папке. Можно включить поиск во вложенных папках.'
+            : `По запросу «${qTrim}» ничего не найдено.`);
+        return `<div style="padding:64px 20px;text-align:center;color:var(--on-surface-variant)">
+          <div style="font-family:var(--font-display);font-size:15px;font-weight:700;color:var(--on-surface);margin-bottom:6px">Совпадений нет</div>
+          <div style="font-size:12.5px">${escapeHtml(hint)}</div>
+          <div class="search-empty-actions">
+            ${csOn ? `<button class="pill-btn sm tonal sl" id="emptyDisableCaseBtn">Выключить учёт регистра</button>` : ''}
+            ${subOff ? `<button class="pill-btn sm tonal sl" id="emptyEnableSubBtn">Искать во вложенных папках</button>` : ''}
+            <button class="pill-btn sm sl" id="emptyClearSearchBtn">Очистить поиск</button>
+          </div>
+        </div>`;
+      }
       return `<div style="padding:64px 20px;text-align:center;color:var(--on-surface-variant)">
-        <div style="font-family:var(--font-display);font-size:15px;font-weight:700;color:var(--on-surface);margin-bottom:5px">${state.search ? 'Совпадений нет' : 'Папка пуста'}</div>
-        <div style="font-size:12.5px">Нажми «+ Новая папка» снизу или вставь файлы (Ctrl+V).</div>
+        <div style="font-family:var(--font-display);font-size:15px;font-weight:700;color:var(--on-surface);margin-bottom:5px">Папка пуста</div>
+        <div style="font-size:12.5px">Нажмите «+ Новая папка» снизу или вставьте файлы (Ctrl+V).</div>
       </div>`;
     }
 
     const cfg = state.config;
+    const viewMode = state.activeViewMode || cfg.view_mode || 'list';
+    const curSortBy = state.activeSortBy || cfg.sort_by || 'name';
+    const curSortAsc = state.activeSortAsc !== false;
+    const { cols, template } = getDetailsColumnsSpec();
+
     const renderBlock = (list) => {
-      if (cfg.view_mode === 'grid') {
+      if (viewMode === 'grid') {
         return `<div class="file-grid">${list.map(item => {
           const ic = iconForEntry(item);
           const sel = state.selected.has(item.path);
           const isCut = state.cutPaths.has(item.path);
-          const visual = item.kind === 'image' && item.size < 12 * 1024 * 1024
+          const visual = cfg.show_thumbnails && !isGDrivePath(item.path) && item.kind === 'image' && item.size < 12 * 1024 * 1024
             ? `<img src="${localFileUrl(item.path)}" loading="lazy" alt="">`
             : ic.svg;
           return `
@@ -1637,13 +4294,13 @@
               <div class="tile-visual ${ic.cls}">${visual}</div>
               ${state.renamingPath === item.path
                 ? `<input class="rename-input" data-rename-path="${escapeHtml(item.path)}" value="${escapeHtml(item.name)}" />`
-                : `<div class="tile-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</div>`}
-              <div class="tile-sub num"><span>${ic.label}</span><span>${item.is_dir ? 'Папка' : formatSize(item.size)}</span></div>
+                : `<div class="tile-name" title="${escapeHtml(item.name)}">${escapeHtml(displayNameOf(item))}</div>`}
+              <div class="tile-sub num"><span>${escapeHtml(ic.label)}</span><span>${item.is_dir ? 'Папка' : formatSize(item.size)}</span></div>
             </div>`;
         }).join('')}</div>`;
       }
 
-      if (cfg.view_mode === 'compact') {
+      if (viewMode === 'compact') {
         return `<div class="file-compact">${list.map(item => {
           const ic = iconForEntry(item);
           return `
@@ -1651,40 +4308,60 @@
               <div class="f-icon-box ${ic.cls}">${ic.svg}</div>
               ${state.renamingPath === item.path
                 ? `<input class="rename-input" data-rename-path="${escapeHtml(item.path)}" value="${escapeHtml(item.name)}" />`
-                : `<span class="c-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>`}
+                : `<span class="c-name" title="${escapeHtml(item.name)}">${escapeHtml(displayNameOf(item))}</span>`}
               <span class="c-size num">${item.is_dir ? '' : formatSize(item.size)}</span>
             </div>`;
         }).join('')}</div>`;
       }
 
+      const isDeepSearch = Boolean(state.search.trim() && (state.config.search_subfolders || cur === '__PC__') && !isInGDrive());
+      const curLower = cur.toLowerCase();
       return `<div class="file-list">${list.map((item, idx) => {
         const ic = iconForEntry(item);
         const sel = state.selected.has(item.path);
         const pSel = idx > 0 && state.selected.has(list[idx - 1].path);
         const nSel = idx < list.length - 1 && state.selected.has(list[idx + 1].path);
         const selPos = sel ? (pSel && nSel ? 'sel-mid' : (!pSel && nSel ? 'sel-top' : (pSel && !nSel ? 'sel-bot' : ''))) : '';
+        let searchLoc = '';
+        if (isDeepSearch && item.path) {
+          const par = parentOf(item.path);
+          if (par && par.toLowerCase() !== curLower) {
+            if (cur !== '__PC__' && par.toLowerCase().startsWith(curLower)) {
+              searchLoc = par.slice(cur.length).replace(/^\\+/, '');
+            } else {
+              searchLoc = par;
+            }
+          }
+        }
         return `
-          <div class="file-row sl ${sel ? 'selected ' + selPos : ''} ${state.cutPaths.has(item.path) ? 'cut' : ''} ${item.is_hidden ? 'hidden-file' : ''}" data-entry-path="${escapeHtml(item.path)}">
+          <div class="file-row sl ${sel ? 'selected ' + selPos : ''} ${state.cutPaths.has(item.path) ? 'cut' : ''} ${item.is_hidden ? 'hidden-file' : ''}" style="grid-template-columns:${template}" data-entry-path="${escapeHtml(item.path)}">
             <div class="f-icon-box ${ic.cls}">${ic.svg}</div>
             <div class="f-name ${item.is_dir ? 'is-folder' : ''}">
               ${state.renamingPath === item.path
                 ? `<input class="rename-input" data-rename-path="${escapeHtml(item.path)}" value="${escapeHtml(item.name)}" />`
-                : `<span title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>${!item.is_dir && item.ext ? `<span class="f-badge">${escapeHtml(item.ext)}</span>` : ''}`}
+                : `<span title="${escapeHtml(item.path || item.name)}">${escapeHtml(displayNameOf(item))}</span>${!item.is_dir && item.ext ? `<span class="f-badge">${escapeHtml(item.ext)}</span>` : ''}${searchLoc ? `<span class="f-search-loc" title="${escapeHtml(parentOf(item.path))}">${escapeHtml(searchLoc)}</span>` : ''}`}
             </div>
-            <div class="f-col">${item.is_dir ? 'Папка' : ic.label + '-файл'}</div>
-            <div class="f-col right num">${item.is_dir ? '—' : formatSize(item.size)}</div>
-            <div class="f-col right num">${escapeHtml(item.modified_str)}</div>
+            ${cols.map(c => {
+              if (c.key === 'modified') return `<div class="f-col right num">${escapeHtml(formatDateMs(item.modified_ms, item.modified_str))}</div>`;
+              if (c.key === 'created')  return `<div class="f-col right num">${escapeHtml(formatDateMs(item.created_ms, item.created_str))}</div>`;
+              if (c.key === 'type')     return `<div class="f-col">${item.is_dir ? 'Папка' : escapeHtml(ic.label) + '-файл'}</div>`;
+              if (c.key === 'size')     return `<div class="f-col right num">${item.is_dir ? '—' : formatSize(item.size)}</div>`;
+              if (c.key === 'ext')      return `<div class="f-col">${item.ext ? '.' + escapeHtml(item.ext) : '—'}</div>`;
+              if (c.key === 'attrs')    return `<div class="f-col right num">${escapeHtml(item.attributes_str || '—')}</div>`;
+              return '';
+            }).join('')}
           </div>`;
       }).join('')}</div>`;
     };
 
-    const colsHead = cfg.view_mode === 'list' ? `
-      <div class="list-cols-head">
+    const colsHead = viewMode === 'list' ? `
+      <div class="list-cols-head" style="grid-template-columns:${template}">
         <span></span>
-        <button data-sort="name">Имя ${cfg.sort_by === 'name' ? (cfg.sort_asc ? '↑' : '↓') : ''}</button>
-        <button data-sort="type">Тип ${cfg.sort_by === 'type' ? (cfg.sort_asc ? '↑' : '↓') : ''}</button>
-        <button class="right" data-sort="size">Размер ${cfg.sort_by === 'size' ? (cfg.sort_asc ? '↑' : '↓') : ''}</button>
-        <button class="right" data-sort="modified">Изменён ${cfg.sort_by === 'modified' ? (cfg.sort_asc ? '↑' : '↓') : ''}</button>
+        <button data-sort="name">Имя ${curSortBy === 'name' ? (curSortAsc ? '↑' : '↓') : ''}</button>
+        ${cols.map(c => c.sort
+          ? `<button class="${c.right ? 'right' : ''}" data-sort="${c.sort}">${c.label} ${curSortBy === c.sort ? (curSortAsc ? '↑' : '↓') : ''}</button>`
+          : `<span class="${c.right ? 'right' : ''}">${c.label}</span>`
+        ).join('')}
       </div>` : '';
 
     let groups = [];
@@ -1723,46 +4400,66 @@
   }
 
   function renderFloatingDockHtml() {
-    if (currentPath() === '__PC__') return '';
-    const entries = state.listing?.entries || [];
+    if (isInSettings()) return '';
+    const searching = Boolean(state.search.trim());
+    if (currentPath() === '__PC__' && !searching) return '';
+    const entries = getVisibleEntries();
     const selEntries = entries.filter(e => state.selected.has(e.path));
+
+    if (isInGDrive()) {
+      if (selEntries.length > 0) {
+        return `
+          <div class="floating-dock selection-mode">
+            <div class="dock-sel-meta num"><span>Облако: ${selEntries.length}</span></div>
+            <div class="dock-sep"></div>
+            ${selEntries.some(e => !e.is_dir) ? `<button class="pill-btn sm sl" data-act="gd-download-sel">${ICONS.download} Скачать</button>` : ''}
+            <button class="pill-btn icon sm danger sl" data-act="delete" title="Удалить в корзину Google Диска">${ICONS.trash}</button>
+            <button class="pill-btn icon sm sl" data-act="clear-sel" title="Снять выделение">${ICONS.close}</button>
+          </div>`;
+      }
+      if (searching) return '';
+      return `
+        <div class="floating-dock">
+          <button class="pill-btn primary sl" data-act="gd-upload">${ICONS.upload} Загрузить на Диск</button>
+          <button class="pill-btn tonal sl" data-act="new-folder">${ICONS.newFolder} Новая папка</button>
+        </div>`;
+    }
 
     if (selEntries.length > 0) {
       const totalBytes = selEntries.reduce((s, x) => s + (x.is_dir ? 0 : x.size), 0);
       return `
-        <div class="floating-dock-wrap">
-          <div class="floating-dock selection-mode">
-            <div class="dock-sel-meta num">
-              <span>Выбрано: ${selEntries.length}</span>
-              ${totalBytes > 0 ? `<span class="dock-sel-size">${formatSize(totalBytes)}</span>` : ''}
-            </div>
-            <div class="dock-sep"></div>
-            <button class="pill-btn sm sl" data-act="cut" title="Вырезать (Ctrl+X)">${ICONS.cut}</button>
-            <button class="pill-btn sm sl" data-act="copy" title="Копировать (Ctrl+C)">${ICONS.copy}</button>
-            <button class="pill-btn sm sl" data-act="arc-zip" title="Сжать в ZIP">${ICONS.archive} ZIP</button>
-            ${state.hasWinrar ? `<button class="pill-btn sm sl" data-act="arc-rar" title="Сжать в RAR">${ICONS.fileArchive} RAR</button>` : ''}
-            <button class="pill-btn sm sl" data-act="shelf-sel" title="На полку">${ICONS.shelf}</button>
-            <button class="pill-btn sm sl" data-act="props-sel" title="Свойства и график">${ICONS.chart}</button>
-            <button class="pill-btn sm danger sl" data-act="delete" title="Удалить в корзину">${ICONS.trash}</button>
-            <button class="pill-btn icon sm sl" data-act="clear-sel" title="Снять выделение">${ICONS.close}</button>
+        <div class="floating-dock selection-mode">
+          <div class="dock-sel-meta num">
+            <span>${selEntries.length}</span>
+            ${totalBytes > 0 ? `<span class="dock-sel-size">${formatSize(totalBytes)}</span>` : ''}
           </div>
-        </div>
-      `;
+          <div class="dock-sep"></div>
+          <button class="pill-btn icon sm sl" data-act="cut" title="Вырезать (Ctrl+X)">${ICONS.cut}</button>
+          <button class="pill-btn icon sm sl" data-act="copy" title="Копировать (Ctrl+C)">${ICONS.copy}</button>
+          <div class="dock-arc-group" aria-label="Архивация">
+            <button class="dock-arc-btn sl" data-act="arc-zip" title="Сжать в ZIP">ZIP</button>
+            <button class="dock-arc-btn sl" data-act="arc-7z" title="Сжать в 7-Zip (.7z)">7Z</button>
+            ${state.hasWinrar ? `<button class="dock-arc-btn sl" data-act="arc-rar" title="Сжать в WinRAR">RAR</button>` : ''}
+          </div>
+          <button class="pill-btn icon sm sl" data-act="shelf-sel" title="Добавить на полку">${ICONS.shelf}</button>
+          <button class="pill-btn icon sm sl" data-act="props-sel" title="Свойства и график">${ICONS.chart}</button>
+          <button class="pill-btn icon sm danger sl" data-act="delete" title="Удалить в корзину">${ICONS.trash}</button>
+          <button class="pill-btn icon sm sl" data-act="clear-sel" title="Снять выделение">${ICONS.close}</button>
+        </div>`;
     }
 
+    if (searching) return '';
+
     return `
-      <div class="floating-dock-wrap">
-        <div class="floating-dock">
-          <button class="pill-btn primary sl" data-act="new-folder">${ICONS.newFolder} Новая папка</button>
-          ${state.clipboardCount > 0 ? `<button class="pill-btn tonal sl" data-act="paste">${ICONS.paste} Вставить (${state.clipboardCount})</button>` : ''}
-        </div>
-      </div>
-    `;
+      <div class="floating-dock">
+        <button class="pill-btn primary sl" data-act="new-folder">${ICONS.newFolder} Новая папка</button>
+        ${state.clipboardCount > 0 ? `<button class="pill-btn tonal sl" data-act="paste">${ICONS.paste} Вставить (${state.clipboardCount})</button>` : ''}
+      </div>`;
   }
 
   function renderRightPaneHtml() {
     const mode = state.config.right_mode;
-    if (mode === 'hidden') return `<aside class="right-pane collapsed" id="rightPane"></aside>`;
+    if (mode === 'hidden' || isInSettings()) return '';
 
     if (mode === 'dual') {
       const list = state.dualPath === '__PC__'
@@ -1774,7 +4471,7 @@
             <button class="pill-btn icon sm sl" data-dual-up="1" title="На уровень вверх">${ICONS.up}</button>
             <div class="preview-title-wrap">
               <div class="preview-title" title="${escapeHtml(state.dualPath)}">${escapeHtml(baseNameOf(state.dualPath))}</div>
-              <div class="preview-sub">2-я панель · клик по папке открывает</div>
+              <div class="preview-sub">2-я панель · двойной клик открывает</div>
             </div>
             <button class="pill-btn icon sm sl" data-rmode="hidden" title="Скрыть">${ICONS.close}</button>
           </div>
@@ -1798,7 +4495,6 @@
       `;
     }
 
-    // PREVIEW PANE
     if (state.previewLoading) {
       return `<aside class="right-pane" id="rightPane">
         <div class="preview-folder-box" style="justify-content:center;align-items:center;color:var(--on-surface-variant)">Чтение предпросмотра…</div>
@@ -1806,6 +4502,35 @@
     }
 
     const prev = state.previewData;
+    if (prev && prev.mode === 'cloud') {
+      const ic = iconForEntry({ is_dir: prev.is_dir, kind: 'doc', ext: prev.ext });
+      return `
+        <aside class="right-pane" id="rightPane">
+          <div class="preview-head">
+            <div class="f-icon-box ${ic.cls}">${prev.is_dir ? ICONS.folder : ICONS.gdrive}</div>
+            <div class="preview-title-wrap">
+              <div class="preview-title" title="${escapeHtml(prev.name)}">${escapeHtml(prev.name)}</div>
+              <div class="preview-sub num">${prev.is_dir ? 'Облачная папка' : formatSize(prev.size)}</div>
+            </div>
+            <button class="pill-btn icon sm sl" data-rmode="hidden" title="Скрыть">${ICONS.close}</button>
+          </div>
+          <div class="preview-meta-row num">
+            <span class="meta-pill tonal">Google Диск</span>
+            ${prev.ext ? `<span class="meta-pill">${escapeHtml(prev.ext.toUpperCase())}</span>` : ''}
+            ${prev.modified_str ? `<span class="meta-pill">${escapeHtml(prev.modified_str)}</span>` : ''}
+          </div>
+          <div class="preview-folder-box">
+            <div style="font-size:12.5px;color:var(--on-surface-variant);line-height:1.55">
+              Файл хранится в облаке без синхронизации на диск. Скачайте его на ПК или откройте в браузере.
+            </div>
+          </div>
+          <div class="preview-actions">
+            ${!prev.is_dir ? `<button class="pill-btn sm primary sl" style="flex:1;justify-content:center" data-act="gd-dl-prev">${ICONS.download} Скачать</button>` : ''}
+            ${prev.web_view_link ? `<button class="pill-btn sm tonal sl" style="flex:1;justify-content:center" data-act="gd-web-prev">${ICONS.external} В браузере</button>` : ''}
+          </div>
+        </aside>`;
+    }
+
     if (prev) {
       const ic = iconForEntry({ is_dir: false, kind: prev.mode === 'image' ? 'image' : 'doc', ext: prev.ext });
       return `
@@ -1843,13 +4568,12 @@
       `;
     }
 
-    // Folder mini-analytics card or idle hint
     const fStats = state.folderMiniStats;
     const focusPath = state.previewPath || currentPath();
     return `
       <aside class="right-pane" id="rightPane">
         <div class="preview-head">
-          <div class="f-icon-box folder">${ICONS.folder}</div>
+          <div class="f-icon-box folder">${isGDrivePath(focusPath) ? ICONS.gdrive : ICONS.folder}</div>
           <div class="preview-title-wrap">
             <div class="preview-title">${escapeHtml(baseNameOf(focusPath))}</div>
             <div class="preview-sub">${fStats ? `${fStats.file_count} файлов · ${fStats.dir_count} папок` : 'Предпросмотр файлов'}</div>
@@ -1868,13 +4592,13 @@
                 ${fStats.categories.slice(0, 3).map(c => `
                   <div style="display:flex;align-items:center;gap:6px;font-size:11px">
                     <span class="cat-dot" style="width:8px;height:8px;background:${CAT_COLORS[c.key] || 'var(--primary)'}"></span>
-                    <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${c.label}</span>
+                    <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(c.label)}</span>
                     <span class="num" style="color:var(--on-surface-variant)">${Math.round((c.bytes / (fStats.total_bytes || 1)) * 100)}%</span>
                   </div>`).join('')}
               </div>
             </div>
           ` : ''}
-          ${focusPath !== '__PC__' ? `<button class="pill-btn tonal sl" style="justify-content:center" data-act="props-focus">${ICONS.chart} Открыть подробный график</button>` : ''}
+          ${focusPath !== '__PC__' && !isGDrivePath(focusPath) ? `<button class="pill-btn tonal sl" style="justify-content:center" data-act="props-focus">${ICONS.chart} Открыть подробный график</button>` : ''}
           <div style="font-size:12px;color:var(--on-surface-variant);line-height:1.55;padding:0 4px">
             Кликните по любому текстовому файлу, исходнику или картинке — предпросмотр появится здесь мгновенно.
           </div>
@@ -1890,28 +4614,114 @@
     bindRightPaneEvents();
   }
 
+  function captureScrollState() {
+    return {
+      vp: document.getElementById('fileViewport')?.scrollTop || 0,
+      st: document.getElementById('settingsMain')?.scrollTop || 0,
+      nav: document.querySelector('.nav-scroll')?.scrollTop || 0,
+      stNav: document.querySelector('.settings-nav-list')?.scrollTop || 0
+    };
+  }
+
+  function restoreScrollState(sc) {
+    if (!sc) return;
+    const vp = document.getElementById('fileViewport');
+    if (vp) vp.scrollTop = sc.vp;
+    const st = document.getElementById('settingsMain');
+    if (st) st.scrollTop = sc.st;
+    const nav = document.querySelector('.nav-scroll');
+    if (nav) nav.scrollTop = sc.nav;
+    const stNav = document.querySelector('.settings-nav-list');
+    if (stNav) stNav.scrollTop = sc.stNav;
+  }
+
   function renderWorkspace() {
-    document.getElementById('workspace').innerHTML = `
+    const sc = captureScrollState();
+    const ws = document.getElementById('workspace');
+
+    if (isInSettings()) {
+      const updDot = state.updater.status === 'available' || state.updater.status === 'ready';
+      ws.className = 'workspace settings-grid';
+      ws.innerHTML = `
+        <aside class="settings-nav">
+          ${renderScopedBgHostHtml('sidebar')}
+          <div class="settings-nav-list">
+            ${SETTINGS_SECTIONS.map(s => `
+              <button class="st-nav-item sl ${!state.settingsSearch.trim() && state.settingsSection === s.id ? 'active' : ''}" data-st-sec="${s.id}">
+                ${s.icon}
+                <span>${s.label}</span>
+                ${s.id === 'about' && updDot ? '<span class="st-nav-dot"></span>' : ''}
+              </button>`).join('')}
+          </div>
+          <div class="nav-footer">
+            <button class="nav-settings-btn sl" id="stBackToFilesBtn">${ICONS.back} <span>Назад к файлам</span></button>
+          </div>
+          <div class="sidebar-resizer" id="sidebarResizer" title="Потяните для изменения ширины (двойной клик — сброс)"></div>
+        </aside>
+        <section class="settings-main" id="settingsMain">
+          ${renderScopedBgHostHtml('canvas')}
+          <div id="settingsMainBody">${renderSettingsMainHtml()}</div>
+        </section>
+      `;
+      restoreScrollState(sc);
+      return;
+    }
+
+    const noSb = state.config.sidebar_collapsed;
+    const noRight = state.config.right_mode === 'hidden';
+    ws.className = `workspace${noSb ? ' no-sidebar' : ''}${noRight ? ' no-right' : ''}`;
+    ws.innerHTML = `
       ${renderSidebarHtml()}
       <section class="center-canvas">
+        ${renderScopedBgHostHtml('canvas')}
         <div class="file-viewport" id="fileViewport">${renderFileViewportHtml()}</div>
-        ${renderFloatingDockHtml()}
+        <div class="floating-dock-slot" id="floatingDockSlot">${renderFloatingDockHtml()}</div>
       </section>
       ${renderRightPaneHtml()}
     `;
+    restoreScrollState(sc);
+  }
+
+  // Incremental File List update (ZERO full-DOM thrashing during search typing!)
+  function updateFileListOnly() {
+    const vp = document.getElementById('fileViewport');
+    const dockSlot = document.getElementById('floatingDockSlot');
+    if (vp) {
+      const prevTop = vp.scrollTop;
+      vp.innerHTML = renderFileViewportHtml();
+      vp.scrollTop = prevTop;
+    }
+    if (dockSlot) {
+      dockSlot.innerHTML = renderFloatingDockHtml();
+    }
+    renderStatusbar();
+    bindFileViewportEvents();
+    bindDockActionEvents();
   }
 
   function renderStatusbar() {
     const cur = currentPath();
-    const entries = state.listing?.entries || [];
+    if (cur === '__SETTINGS__') {
+      document.getElementById('winStatusbar').innerHTML = `
+        <div class="status-left">
+          <span>Настройки Rika</span>
+        </div>
+        <div class="status-right num">
+          <span>Rika v${escapeHtml(state.appVersion)}</span>
+        </div>
+      `;
+      return;
+    }
+
+    const entries = getVisibleEntries();
     const total = cur === '__PC__' ? state.drives.length : entries.length;
     const sel = entries.filter(e => state.selected.has(e.path));
     const selBytes = sel.reduce((s, x) => s + (x.is_dir ? 0 : x.size), 0);
 
     const rightText = cur === '__PC__'
-      ? `${state.drives.length} дисков подключено`
+      ? `${state.drives.length} дисков · ${allCloudDrives(false).length + (state.gdriveStatus?.connected ? 1 : 0)} облаков`
       : (state.listing?.drive_free_bytes != null
-          ? `${formatSize(state.listing.drive_free_bytes)} свободно на ${state.listing.drive_letter}`
+          ? `${formatSize(state.listing.drive_free_bytes)} свободно на ${escapeHtml(state.listing.drive_letter)}`
           : '');
 
     document.getElementById('winStatusbar').innerHTML = `
@@ -1927,7 +4737,7 @@
   }
 
   /* =====================================================================
-     EVENTS
+     EVENT BINDINGS
      ===================================================================== */
   function bindRightPaneEvents() {
     const rp = document.getElementById('rightPane');
@@ -1954,9 +4764,18 @@
         else if (a === 'copy-prev-txt' && state.previewData) { rika('clipboard_set_text', { text: state.previewData.content }); showToast('Текст скопирован'); }
         else if (a === 'props-prev' && state.previewData) openPropertiesDialog(state.previewData.path);
         else if (a === 'props-focus') openPropertiesDialog(state.previewPath || currentPath());
+        else if (a === 'gd-dl-prev' && state.previewData) downloadGDriveEntry(state.previewData, null);
+        else if (a === 'gd-web-prev' && state.previewData?.web_view_link) rika('open_url', { url: state.previewData.web_view_link });
         else if (a === 'dual-copy' || a === 'dual-move') {
           const sources = [...state.selected];
           if (!sources.length) { showToast('Выберите файлы в левой панели'); return; }
+          if (isInGDrive() || sources.some(isGDrivePath)) {
+            const entries = getVisibleEntries().filter(x => sources.includes(x.path) && !x.is_dir);
+            if (!entries.length) { showToast('Выберите облачные файлы для скачивания'); return; }
+            for (const f of entries) await downloadGDriveEntry(f, state.dualPath);
+            await loadDualDir(state.dualPath);
+            return;
+          }
           try {
             const isMove = a === 'dual-move';
             const res = await rika('copy_or_move', { sources, target_dir: state.dualPath, is_move: isMove });
@@ -1969,44 +4788,854 @@
     });
   }
 
-  function bindEvents() {
-    const app = document.getElementById('rikaApp');
+  async function doGDrivePickAndUpload() {
+    const cur = currentPath();
+    if (!isGDrivePath(cur)) return;
+    const fid = gdriveFolderIdOf(cur);
+    try {
+      showToast('Выберите файлы для загрузки на Google Диск…');
+      const res = await rika('gdrive_pick_and_upload', { folder_id: fid });
+      if (res.count > 0) {
+        showToast(`Загружено на Google Диск: ${res.count}`);
+        await refreshCurrentDir(true);
+      }
+    } catch (e) { showToast(e.message); }
+  }
+
+  function bindSidebarResizer() {
+    const handle = document.getElementById('sidebarResizer');
+    if (!handle) return;
+    handle.ondblclick = e => {
+      e.stopPropagation();
+      state.config.sidebar_width = 256;
+      document.documentElement.style.setProperty('--sidebar-w', '256px');
+      persistConfig();
+      showToast('Ширина боковой панели сброшена');
+    };
+    handle.onmousedown = e => {
+      e.preventDefault();
+      e.stopPropagation();
+      const startX = e.clientX;
+      const startW = state.config.sidebar_width || 256;
+      const zoom = getUiZoom();
+      handle.classList.add('dragging');
+      document.body.style.cursor = 'col-resize';
+      const cleanup = () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        window.removeEventListener('blur', onUp);
+        handle.classList.remove('dragging');
+        document.body.style.cursor = '';
+      };
+      const onMove = mv => {
+        const dx = (mv.clientX - startX) / zoom;
+        const nextW = Math.round(Math.max(200, Math.min(420, startW + dx)));
+        state.config.sidebar_width = nextW;
+        document.documentElement.style.setProperty('--sidebar-w', `${nextW}px`);
+      };
+      const onUp = () => {
+        cleanup();
+        persistConfig();
+      };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+      window.addEventListener('blur', onUp);
+    };
+  }
+
+  function bindSettingsEvents() {
+    const ws = document.getElementById('workspace');
+    if (!ws) return;
+    bindSidebarResizer();
+
+    ws.querySelectorAll('[data-st-sec]').forEach(b => {
+      b.onclick = () => {
+        state.settingsSection = b.dataset.stSec;
+        state.settingsSearch = '';
+        render();
+      };
+    });
+    ws.querySelectorAll('[data-st-jump]').forEach(b => {
+      b.onclick = () => {
+        state.settingsSection = b.dataset.stJump;
+        state.settingsSearch = '';
+        render();
+      };
+    });
+
+    const backBtn = document.getElementById('stBackToFilesBtn');
+    if (backBtn) backBtn.onclick = exitSettingsToFiles;
+
+    const aboutLogo = document.getElementById('aboutRikaLogo');
+    if (aboutLogo) aboutLogo.onclick = () => registerRicoLogoTap();
+
+    ws.querySelectorAll('[data-st-theme]').forEach(b => {
+      b.onclick = () => {
+        state.config.theme = b.dataset.stTheme;
+        applyThemeAndBackdrop();
+        persistConfig();
+        render();
+      };
+    });
+
+    ws.querySelectorAll('[data-st-set]').forEach(b => {
+      b.onclick = () => {
+        const [k, v] = b.dataset.stSet.split(':');
+        if (!k) return;
+        state.config[k] = v;
+        applyThemeAndBackdrop();
+        persistConfig();
+        render();
+      };
+    });
+
+    ws.querySelectorAll('[data-st-set-num]').forEach(b => {
+      b.onclick = () => {
+        const [k, v] = b.dataset.stSetNum.split(':');
+        if (!k) return;
+        state.config[k] = Number(v);
+        applyThemeAndBackdrop();
+        persistConfig();
+        render();
+      };
+    });
+
+    // 5x2 Material You Accent Swatch Pills
+    ws.querySelectorAll('[data-st-accent]').forEach(b => {
+      b.onclick = () => {
+        const id = b.dataset.stAccent;
+        if (id === 'windows') {
+          state.config.accent_mode = 'windows';
+          state.config.hue = Math.round(state.winAccentHue ?? 242);
+          state.config.custom_hex = oklchToHex(state.config.hue);
+        } else {
+          const p = ACCENT_PRESETS.find(x => x.id === id) || ACCENT_PRESETS[0];
+          state.config.accent_mode = 'preset';
+          state.config.accent_preset = p.id;
+          state.config.hue = p.hue;
+          state.config.custom_hex = p.hex;
+        }
+        applyThemeAndBackdrop();
+        persistConfig();
+        render();
+      };
+    });
+
+    // Search result accent dropdown
+    ws.querySelectorAll('[data-st-accent-select]').forEach(sel => {
+      sel.onchange = () => {
+        const v = sel.value;
+        if (v === 'windows') {
+          state.config.accent_mode = 'windows';
+          state.config.hue = Math.round(state.winAccentHue ?? 242);
+          state.config.custom_hex = oklchToHex(state.config.hue);
+        } else if (v === 'custom') {
+          state.config.accent_mode = 'custom';
+        } else {
+          const p = ACCENT_PRESETS.find(x => x.id === v) || ACCENT_PRESETS[0];
+          state.config.accent_mode = 'preset';
+          state.config.accent_preset = p.id;
+          state.config.hue = p.hue;
+          state.config.custom_hex = p.hex;
+        }
+        applyThemeAndBackdrop();
+        persistConfig();
+        render();
+      };
+    });
+
+    const syncCustomAccentLiveUi = (hueVal, hexVal) => {
+      ws.querySelectorAll('.accent-swatch-pill.active').forEach(el => el.classList.remove('active'));
+      const degEl = document.getElementById('stHueDeg');
+      if (degEl) degEl.textContent = `${Math.round(hueVal)}°`;
+      const badgeTxt = document.getElementById('stAccentBadgeText');
+      if (badgeTxt) badgeTxt.textContent = 'Свой цвет';
+      const sw = document.getElementById('stHexSwatch');
+      if (sw) sw.style.background = hexVal;
+    };
+
+    const hueSl = document.getElementById('stHueSlider');
+    if (hueSl) hueSl.oninput = e => {
+      const h = Number(e.target.value);
+      const hex = oklchToHex(h);
+      state.config.accent_mode = 'custom';
+      state.config.hue = h;
+      state.config.custom_hex = hex;
+      const hi = document.getElementById('stHexInput');
+      if (hi) hi.value = hex;
+      applyThemeAndBackdrop();
+      syncCustomAccentLiveUi(h, hex);
+      persistConfig();
+    };
+
+    const hexInp = document.getElementById('stHexInput');
+    if (hexInp) {
+      const handleHexUpdate = (commitNormalize) => {
+        const raw = hexInp.value.trim();
+        const parsed = hexToOklch(raw);
+        if (!parsed) return;
+        const safe = sanitizeHex(raw);
+        state.config.accent_mode = 'custom';
+        state.config.hue = parsed.H;
+        state.config.custom_hex = safe;
+        if (commitNormalize) hexInp.value = safe;
+        const sl = document.getElementById('stHueSlider');
+        if (sl) sl.value = String(parsed.H);
+        applyThemeAndBackdrop();
+        syncCustomAccentLiveUi(parsed.H, safe);
+        persistConfig();
+      };
+      hexInp.oninput = () => handleHexUpdate(false);
+      hexInp.onchange = () => handleHexUpdate(true);
+    }
+
+    const bindSlider = (id, key, labelId, suffix, rerenderOnEnd = false) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.oninput = e => {
+        state.config[key] = Number(e.target.value);
+        const lb = document.getElementById(labelId);
+        if (lb) lb.textContent = `${state.config[key]}${suffix}`;
+        applyThemeAndBackdrop();
+        persistConfig();
+      };
+      if (rerenderOnEnd) {
+        el.onchange = () => render();
+      }
+    };
+    bindSlider('stBlurSlider', 'bg_blur', 'stBlurVal', ' px');
+    bindSlider('stDimSlider', 'bg_dim', 'stDimVal', '%');
+    bindSlider('stAlphaSlider', 'surface_opacity', 'stAlphaVal', '%');
+    bindSlider('stScaleSlider', 'ui_scale', 'stScaleVal', '%', true);
+
+    ws.querySelectorAll('[data-st-toggle]').forEach(b => {
+      b.onclick = () => {
+        const k = b.dataset.stToggle;
+        state.config[k] = !state.config[k];
+        persistConfig();
+        render();
+      };
+    });
+
+    ws.querySelectorAll('[data-st-select]').forEach(sel => {
+      sel.onchange = () => {
+        const k = sel.dataset.stSelect;
+        let v = sel.value;
+        if (k === 'ui_scale') v = Number(v);
+        else if (k === 'sort_asc') v = v === 'true';
+        state.config[k] = v;
+        if (k === 'view_mode' || k === 'sort_by' || k === 'sort_asc') {
+          applyFolderViewPref(currentPath());
+        }
+        applyThemeAndBackdrop();
+        persistConfig();
+        render();
+      };
+    });
+
+    ws.querySelectorAll('[data-st-col]').forEach(b => {
+      b.onclick = () => {
+        const col = b.dataset.stCol;
+        const set = new Set(state.config.visible_columns || []);
+        if (set.has(col)) set.delete(col); else set.add(col);
+        state.config.visible_columns = [...set];
+        persistConfig();
+        const body = document.getElementById('settingsMainBody');
+        if (body) { body.innerHTML = renderSettingsMainHtml(); bindSettingsEvents(); }
+      };
+    });
+
+    ws.querySelectorAll('[data-st-disconn]').forEach(b => {
+      b.onclick = async () => {
+        try {
+          await rika('disconnect_network_drive', { letter: b.dataset.stDisconn });
+          showToast(`Диск ${b.dataset.stDisconn} отключён`);
+          await refreshNetworkAndCloud();
+          render();
+        } catch (e) { showToast(e.message); }
+      };
+    });
+    ws.querySelectorAll('[data-st-rm-cloud]').forEach(b => {
+      b.onclick = () => {
+        state.config.cloud_drives = state.config.cloud_drives.filter(c => c.id !== b.dataset.stRmCloud);
+        persistConfig();
+        render();
+      };
+    });
+    ws.querySelectorAll('[data-st-toggle-cloud]').forEach(b => {
+      b.onclick = () => {
+        toggleHiddenCloudId(b.dataset.stToggleCloud, b.dataset.cloudProv);
+        render();
+      };
+    });
+
+    ws.querySelectorAll('[data-goto]').forEach(el => {
+      el.onclick = () => navigateTo(el.dataset.goto);
+    });
+
+    ws.querySelectorAll('[data-st-act]').forEach(b => {
+      b.onclick = async () => {
+        const a = b.dataset.stAct;
+        if (a === 'clear-st-search') { state.settingsSearch = ''; render(); }
+        else if (a === 'pick-bg') {
+          try {
+            const res = await rika('pick_bg_photo');
+            if (res.path) {
+              state.config.bg_photo_path = res.path;
+              state.bgCacheBust++;
+              applyThemeAndBackdrop();
+              persistConfig();
+              render();
+              showToast('Фоновое фото установлено');
+            }
+          } catch (e) { showToast(e.message); }
+        }
+        else if (a === 'clear-bg') {
+          state.config.bg_photo_path = null;
+          applyThemeAndBackdrop();
+          persistConfig();
+          render();
+          showToast('Фоновое фото убрано');
+        }
+        else if (a === 'toggle-default-fm' || a === 'update-default-fm') {
+          const enable = a === 'update-default-fm' ? true : !state.defaultFmStatus?.is_default;
+          try {
+            const st = await rika('set_default_file_manager', { enable });
+            state.defaultFmStatus = st || { is_default: enable };
+            showToast(state.defaultFmStatus.is_default
+              ? 'Rika установлена проводником по умолчанию'
+              : 'Возвращён стандартный Проводник Windows');
+            render();
+          } catch (e) { showToast(e.message); }
+        }
+        else if (a === 'disconn-gdrive-api') {
+          await rika('gdrive_disconnect');
+          state.gdriveStatus = { connected: false, email: '', used_bytes: 0, limit_bytes: 0, has_client_id: false };
+          showToast('Облачный Google Диск отключён');
+          render();
+        }
+        else if (a === 'reset-folder-views') {
+          state.config.folder_views = {};
+          persistConfig();
+          showToast('Сохранённые виды папок сброшены');
+        }
+        else if (a === 'connect-net') openConnectModal('network');
+        else if (a === 'connect-gdrive') openConnectModal('gdrive');
+        else if (a === 'show-config' && state.configPath) rika('show_in_explorer', { path: state.configPath });
+        else if (a === 'open-github') rika('open_url', { url: 'https://github.com/GXUser7/Rika' });
+        else if (a === 'open-release-notes') {
+          const url = state.updater?.release_url || 'https://github.com/GXUser7/Rika/releases';
+          rika('open_url', { url }).catch(e => showToast(e.message));
+        }
+        else if (a === 'upd-check') {
+          state.updater = { ...state.updater, status: 'checking', error: null };
+          updateUpdaterUiLive();
+          try {
+            const res = await rika('updater_check', { manual: true });
+            if (res && typeof res === 'object') {
+              state.updater = { ...state.updater, ...res };
+              updateUpdaterUiLive();
+            }
+          } catch (e) {
+            state.updater = { ...state.updater, status: 'failed', error: e.message };
+            updateUpdaterUiLive();
+          }
+        }
+        else if (a === 'upd-download') {
+          try {
+            const res = await rika('updater_download');
+            if (res && typeof res === 'object') {
+              state.updater = { ...state.updater, ...res };
+              updateUpdaterUiLive();
+            }
+          } catch (e) { showToast(e.message); }
+        }
+        else if (a === 'upd-cancel') {
+          try {
+            const res = await rika('updater_cancel');
+            if (res && typeof res === 'object') state.updater = { ...state.updater, ...res };
+            updateUpdaterUiLive();
+            showToast('Загрузка обновления отменена');
+          } catch (e) { showToast(e.message); }
+        }
+        else if (a === 'upd-install') {
+          try {
+            showToast('Запускаем установку обновления…');
+            await rika('updater_install');
+          } catch (e) { showToast(e.message); }
+        }
+        else if (a === 'rico-easter') openRicoEasterEgg();
+        else if (a === 'export-cfg') {
+          try {
+            const res = await rika('export_config');
+            if (res.path) showToast(`Настройки экспортированы: ${baseNameOf(res.path)}`);
+          } catch (e) { showToast(e.message); }
+        }
+        else if (a === 'import-cfg') {
+          try {
+            const cfg = await rika('import_config');
+            if (cfg) {
+              state.config = normalizeConfigClient(cfg);
+              applyThemeAndBackdrop();
+              render();
+              showToast('Настройки импортированы');
+            }
+          } catch (e) { showToast(e.message); }
+        }
+        else if (a === 'reset-cfg') {
+          openModal(`
+            <div class="simple-modal">
+              <h3>Сбросить все настройки?</h3>
+              <div style="font-size:13px;color:var(--on-surface-variant)">Все темы, колонки и параметры вернутся к значениям по умолчанию.</div>
+              <div class="modal-footer">
+                <button class="pill-btn sm sl" id="rsCancel">Отмена</button>
+                <button class="pill-btn sm danger sl" id="rsOk">Сбросить</button>
+              </div>
+            </div>`);
+          document.getElementById('rsCancel').onclick = closeModal;
+          document.getElementById('rsOk').onclick = async () => {
+            closeModal();
+            try {
+              const def = await rika('reset_config');
+              state.config = normalizeConfigClient(def);
+              applyFolderViewPref(currentPath());
+              applyThemeAndBackdrop();
+              render();
+              showToast('Настройки сброшены');
+            } catch (e) { showToast(e.message); }
+          };
+        }
+      };
+    });
+  }
+
+  function bindDockActionEvents() {
+    const dockSlot = document.getElementById('floatingDockSlot');
+    if (!dockSlot) return;
+    const entries = getVisibleEntries();
+    dockSlot.querySelectorAll('[data-act]').forEach(el => {
+      el.onclick = async e => {
+        e.stopPropagation();
+        const a = el.dataset.act;
+        if (a === 'new-folder') openNewFolderModal(currentPath());
+        else if (a === 'gd-upload') doGDrivePickAndUpload();
+        else if (a === 'gd-download-sel') {
+          const selFiles = entries.filter(x => state.selected.has(x.path) && !x.is_dir);
+          for (const f of selFiles) await downloadGDriveEntry(f, null);
+        }
+        else if (a === 'cut') doClipboardCopy(true);
+        else if (a === 'copy') doClipboardCopy(false);
+        else if (a === 'paste') doClipboardPaste();
+        else if (a === 'delete') doDelete();
+        else if (a === 'arc-zip') doCompress('zip');
+        else if (a === 'arc-7z') doCompress('7z');
+        else if (a === 'arc-rar') doCompress('rar');
+        else if (a === 'clear-sel') { state.selected.clear(); updateFileListOnly(); }
+        else if (a === 'shelf-sel') addToShelf(entries.filter(x => state.selected.has(x.path)));
+        else if (a === 'props-sel') {
+          const sel = [...state.selected];
+          openPropertiesDialog(sel.length === 1 ? sel[0] : currentPath());
+        }
+      };
+    });
+  }
+
+  function bindFileViewportEvents() {
+    const vp = document.getElementById('fileViewport');
+    if (!vp) return;
+
+    const btnDisCase = vp.querySelector('#emptyDisableCaseBtn');
+    if (btnDisCase) btnDisCase.onclick = () => {
+      state.config.search_case_sensitive = false;
+      persistConfig();
+      renderTitlebar(); bindEvents();
+      if (state.config.search_subfolders || isInGDrive() || currentPath() === '__PC__') triggerRecursiveOrCloudSearch();
+      else updateFileListOnly();
+    };
+    const btnEnSub = vp.querySelector('#emptyEnableSubBtn');
+    if (btnEnSub) btnEnSub.onclick = () => {
+      state.config.search_subfolders = true;
+      persistConfig();
+      renderTitlebar(); bindEvents();
+      triggerRecursiveOrCloudSearch();
+    };
+    const btnClr = vp.querySelector('#emptyClearSearchBtn');
+    if (btnClr) btnClr.onclick = () => {
+      clearTimeout(subSearchTimer);
+      state.search = '';
+      state.subSearchResults = null;
+      state.subSearchLoading = false;
+      const si = document.getElementById('rikaSearchInput');
+      const sc = document.getElementById('searchClearBtn');
+      if (si) si.value = '';
+      if (sc) sc.classList.remove('visible');
+      updateFileListOnly();
+    };
     const entries = getVisibleEntries();
 
-    // Ribbon & Dock actions
+    vp.querySelectorAll('[data-open-connect]').forEach(el => {
+      el.onclick = () => openConnectModal(el.dataset.openConnect || 'network');
+    });
+    vp.querySelectorAll('[data-drive-open]').forEach(el => {
+      el.onclick = () => navigateTo(el.dataset.driveOpen);
+    });
+    vp.querySelectorAll('[data-sort]').forEach(el => {
+      el.onclick = () => {
+        const col = el.dataset.sort;
+        if (state.activeSortBy === col) state.activeSortAsc = !state.activeSortAsc;
+        else { state.activeSortBy = col; state.activeSortAsc = true; }
+        saveFolderViewPref();
+        persistConfig();
+        render();
+      };
+    });
+    vp.querySelectorAll('[data-toggle-group]').forEach(el => {
+      el.onclick = () => {
+        const k = el.dataset.toggleGroup;
+        state.collapsedGroups.has(k) ? state.collapsedGroups.delete(k) : state.collapsedGroups.add(k);
+        updateFileListOnly();
+      };
+    });
+
+    // Inline Rename with double-commit guard!
+    vp.querySelectorAll('.rename-input').forEach(inp => {
+      let committed = false;
+      const finish = (doCommit) => {
+        if (committed) return;
+        committed = true;
+        if (doCommit) commitRename(inp.dataset.renamePath, inp.value);
+        else { state.renamingPath = null; render(); }
+      };
+      inp.onclick = e => e.stopPropagation();
+      inp.ondblclick = e => e.stopPropagation();
+      inp.onkeydown = e => {
+        e.stopPropagation();
+        if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+        if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+      };
+      inp.onblur = () => finish(true);
+    });
+
+    // File Entries + Internal Pointer Drag & Drop (cloud move + self-drop guard + blur/Esc cleanup!)
+    let suppressNextClick = false;
+    vp.querySelectorAll('[data-entry-path]').forEach(el => {
+      const p = el.dataset.entryPath;
+      const entry = entries.find(x => x.path === p);
+      el.onmousedown = e => {
+        if (e.button !== 0 || e.target.closest('input') || state.renamingPath) return;
+        const sx = e.clientX, sy = e.clientY;
+        const dragPaths = state.selected.has(p) ? [...state.selected] : [p];
+        const dragEntries = entries.filter(x => dragPaths.includes(x.path));
+        let dragging = false;
+        let lastTargetEl = null;
+        const ghost = document.getElementById('dragGhost');
+
+        const clearHighlight = () => {
+          if (lastTargetEl) { lastTargetEl.classList.remove('drop-target'); lastTargetEl = null; }
+        };
+
+        const cleanupDrag = () => {
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', onUp);
+          window.removeEventListener('blur', onCancel);
+          window.removeEventListener('keydown', onEscKey);
+          clearHighlight();
+          ghost.classList.remove('show');
+        };
+
+        const onCancel = () => {
+          cleanupDrag();
+          dragging = false;
+          setTimeout(() => { suppressNextClick = false; }, 40);
+        };
+
+        const onEscKey = (ke) => {
+          if (ke.key === 'Escape') {
+            ke.preventDefault();
+            onCancel();
+          }
+        };
+
+        const resolveDropTarget = (x, y) => {
+          const hit = document.elementFromPoint(x, y);
+          if (!hit) return null;
+          const entryEl = hit.closest('[data-entry-path]');
+          if (entryEl) {
+            const tp = entryEl.dataset.entryPath;
+            const te = entries.find(q => q.path === tp);
+            if (te && te.is_dir && !dragPaths.some(dp => pathEq(dp, tp))) {
+              return { el: entryEl, kind: 'folder', path: tp, label: te.name };
+            }
+          }
+          const gotoEl = hit.closest('[data-goto]');
+          if (gotoEl && gotoEl.dataset.goto !== '__PC__' && gotoEl.dataset.goto !== '__SETTINGS__') {
+            const gp = gotoEl.dataset.goto;
+            // Block self-drop & dropping onto already-active current directory!
+            if (!dragPaths.some(dp => pathEq(dp, gp)) && !pathEq(gp, currentPath())) {
+              return { el: gotoEl, kind: 'folder', path: gp, label: baseNameOf(gp) };
+            }
+          }
+          const favZone = hit.closest('#favGridDrop');
+          if (favZone && dragEntries.some(x => x.is_dir && !isGDrivePath(x.path))) {
+            return { el: favZone, kind: 'pin', label: 'Избранное' };
+          }
+          const crumbEl = hit.closest('[data-crumb-path]');
+          if (crumbEl && crumbEl.dataset.crumbPath !== '__PC__' && crumbEl.dataset.crumbPath !== '__SETTINGS__' && !pathEq(crumbEl.dataset.crumbPath, currentPath())) {
+            return { el: crumbEl, kind: 'folder', path: crumbEl.dataset.crumbPath, label: baseNameOf(crumbEl.dataset.crumbPath) };
+          }
+          const shelfEl = hit.closest('#shelfDrop');
+          if (shelfEl && !isInGDrive()) {
+            return { el: shelfEl, kind: 'shelf', label: 'Полку' };
+          }
+          const rpEl = hit.closest('#rightPane');
+          if (rpEl && state.config.right_mode === 'dual' && state.dualPath !== '__PC__' && !pathEq(state.dualPath, currentPath())) {
+            return { el: rpEl, kind: 'dual', path: state.dualPath, label: baseNameOf(state.dualPath) };
+          }
+          return null;
+        };
+
+        const onMove = mv => {
+          const dist = Math.hypot(mv.clientX - sx, mv.clientY - sy);
+          if (!dragging && dist < 8) return;
+          dragging = true;
+          suppressNextClick = true;
+          clearHighlight();
+          const tgt = resolveDropTarget(mv.clientX, mv.clientY);
+          if (tgt) {
+            tgt.el.classList.add('drop-target');
+            lastTargetEl = tgt.el;
+          }
+          const isCopy = mv.ctrlKey || mv.metaKey;
+          const cntLabel = dragPaths.length === 1 ? baseNameOf(dragPaths[0]) : `${dragPaths.length} эл.`;
+          let actionTxt = isCopy ? 'Копировать' : 'Переместить';
+          if (tgt?.kind === 'pin') actionTxt = 'Закрепить в Избранном:';
+          else if (tgt?.kind === 'shelf') actionTxt = 'На полку:';
+          else if (tgt && isInGDrive() && isGDrivePath(tgt.path)) actionTxt = 'Переместить в Google Диске:';
+          else if (tgt && !isInGDrive() && isGDrivePath(tgt.path)) actionTxt = 'Загрузить в Google Диск:';
+          else if (tgt && isInGDrive() && !isGDrivePath(tgt.path)) actionTxt = 'Скачать в папку:';
+          ghost.innerHTML = `${ICONS.moveFolder} <span>${actionTxt} ${escapeHtml(cntLabel)}${tgt ? ' → ' + escapeHtml(tgt.label) : ''}</span>`;
+          ghost.style.left = (mv.clientX + 14) + 'px';
+          ghost.style.top  = (mv.clientY + 14) + 'px';
+          ghost.classList.add('show');
+        };
+
+        const onUp = async up => {
+          cleanupDrag();
+          if (!dragging) return;
+          setTimeout(() => { suppressNextClick = false; }, 50);
+
+          const tgt = resolveDropTarget(up.clientX, up.clientY);
+          if (!tgt) return;
+
+          if (tgt.kind === 'pin') {
+            let added = 0;
+            for (const de of dragEntries) {
+              if (de.is_dir && !isGDrivePath(de.path) && !isPinned(de.path)) {
+                state.config.pinned_paths.push(normPath(de.path));
+                added++;
+              }
+            }
+            if (added) { persistConfig(); render(); showToast(`Закреплено в Избранном: ${added}`); }
+            return;
+          }
+          if (tgt.kind === 'shelf') {
+            addToShelf(dragEntries);
+            return;
+          }
+          // Cloud-to-cloud move inside Google Drive via gdrive_move!
+          if (isInGDrive() && isGDrivePath(tgt.path)) {
+            const targetId = gdriveFolderIdOf(tgt.path);
+            let moved = 0;
+            showToast(`Перемещаем в «${tgt.label}»…`);
+            try {
+              for (const dp of dragPaths) {
+                const fid = gdriveFolderIdOf(dp);
+                if (fid === targetId) continue;
+                await rika('gdrive_move', { file_id: fid, target_folder_id: targetId });
+                moved++;
+              }
+              if (moved > 0) {
+                state.selected.clear();
+                showToast(`Перемещено в «${tgt.label}»: ${moved}`);
+                await refreshCurrentDir(true);
+              }
+            } catch (err) { showToast(err.message); }
+            return;
+          }
+          // Upload local files to Google Drive cloud
+          if (isGDrivePath(tgt.path) && !isInGDrive()) {
+            const fid = gdriveFolderIdOf(tgt.path);
+            showToast(`Загружаем в Google Диск (${dragPaths.length})…`);
+            try {
+              const res = await rika('gdrive_upload', { paths: dragPaths, folder_id: fid });
+              showToast(`Загружено на Google Диск: ${res.count}`);
+            } catch (err) { showToast(err.message); }
+            return;
+          }
+          // Download Google Drive cloud files to local folder
+          if (isInGDrive() && !isGDrivePath(tgt.path)) {
+            const filesOnly = dragEntries.filter(x => !x.is_dir);
+            if (!filesOnly.length) { showToast('Выберите файлы для скачивания с Google Диска'); return; }
+            for (const f of filesOnly) {
+              await downloadGDriveEntry(f, tgt.path);
+            }
+            if (tgt.kind === 'dual') await loadDualDir(state.dualPath);
+            return;
+          }
+          // Standard local move / copy (Ctrl = copy)
+          if (!isInGDrive() && !isGDrivePath(tgt.path)) {
+            const isCopy = up.ctrlKey || up.metaKey;
+            try {
+              const res = await rika('copy_or_move', { sources: dragPaths, target_dir: tgt.path, is_move: !isCopy });
+              showToast(`${isCopy ? 'Скопировано' : 'Перемещено'} в «${tgt.label}»: ${(res.created || []).length}`);
+              if (!isCopy) await refreshCurrentDir(true);
+              if (tgt.kind === 'dual') await loadDualDir(state.dualPath);
+            } catch (err) { showToast(err.message); }
+          }
+        };
+
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', onUp);
+        window.addEventListener('blur', onCancel);
+        window.addEventListener('keydown', onEscKey);
+      };
+
+      el.onclick = e => {
+        if (suppressNextClick) return;
+        e.stopPropagation();
+        hideContextMenu();
+        if (state.config.single_click_open && !e.ctrlKey && !e.shiftKey && !e.metaKey) {
+          openEntry(entry);
+          return;
+        }
+        if (e.ctrlKey || e.metaKey) {
+          state.selected.has(p) ? state.selected.delete(p) : state.selected.add(p);
+          state.lastSelectedPath = p;
+        } else if (e.shiftKey && state.lastSelectedPath) {
+          const i1 = entries.findIndex(x => x.path === state.lastSelectedPath);
+          const i2 = entries.findIndex(x => x.path === p);
+          if (i1 >= 0 && i2 >= 0) {
+            const [lo, hi] = i1 < i2 ? [i1, i2] : [i2, i1];
+            state.selected = new Set(entries.slice(lo, hi + 1).map(x => x.path));
+          }
+        } else {
+          state.selected = new Set([p]);
+          state.lastSelectedPath = p;
+        }
+        updateFileListOnly();
+        loadPreviewForSelection();
+      };
+      el.ondblclick = e => { e.stopPropagation(); openEntry(entry); };
+      el.oncontextmenu = e => {
+        e.preventDefault(); e.stopPropagation();
+        if (!state.selected.has(p)) {
+          state.selected = new Set([p]);
+          state.lastSelectedPath = p;
+          updateFileListOnly();
+          loadPreviewForSelection();
+        }
+        showContextMenu(e.clientX, e.clientY, entry);
+      };
+    });
+
+    // Empty viewport context menu & zoom-safe marquee selection
+    vp.oncontextmenu = e => {
+      if (e.target.closest('[data-entry-path]') || e.target.closest('[data-drive-open]')) return;
+      e.preventDefault();
+      showContextMenu(e.clientX, e.clientY, null);
+    };
+    vp.onmousedown = e => {
+      if (e.button !== 0 || e.target.closest('[data-entry-path]') || e.target.closest('[data-drive-open]') || e.target.closest('button') || e.target.closest('input')) return;
+      hideContextMenu();
+      const sx = e.clientX, sy = e.clientY;
+      const rect = document.getElementById('marqueeRect');
+      const rectScale = getRectScaleFactor();
+      let dragged = false;
+      const onMove = mv => {
+        const dx = mv.clientX - sx, dy = mv.clientY - sy;
+        if (!dragged && Math.hypot(dx, dy) < 6) return;
+        dragged = true;
+        const x1 = Math.min(sx, mv.clientX), y1 = Math.min(sy, mv.clientY);
+        const w = Math.abs(dx), h = Math.abs(dy);
+        rect.style.display = 'block';
+        rect.style.left = x1 + 'px'; rect.style.top = y1 + 'px';
+        rect.style.width = w + 'px'; rect.style.height = h + 'px';
+        const mb = { left: x1, right: x1 + w, top: y1, bottom: y1 + h };
+        const ns = new Set();
+        vp.querySelectorAll('[data-entry-path]').forEach(ie => {
+          const raw = ie.getBoundingClientRect();
+          const b = rectScale === 1
+            ? raw
+            : { left: raw.left * rectScale, right: raw.right * rectScale, top: raw.top * rectScale, bottom: raw.bottom * rectScale };
+          const hit = !(b.right < mb.left || b.left > mb.right || b.bottom < mb.top || b.top > mb.bottom);
+          ie.classList.toggle('selected', hit);
+          if (hit) ns.add(ie.dataset.entryPath);
+        });
+        state.selected = ns;
+      };
+      const onUp = () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+        window.removeEventListener('blur', onUp);
+        rect.style.display = 'none';
+        if (!dragged) state.selected.clear();
+        updateFileListOnly();
+        loadPreviewForSelection();
+      };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+      window.addEventListener('blur', onUp);
+    };
+  }
+
+  function bindEvents() {
+    const app = document.getElementById('rikaApp');
+    bindSidebarResizer();
+
+    // Tabs
+    app.querySelectorAll('.win-tab').forEach(b => {
+      b.onclick = e => {
+        const cid = e.target.closest('[data-close-tab]')?.dataset.closeTab;
+        if (cid) { closeTab(cid); return; }
+        if (state.activeTabId !== b.dataset.tabId) {
+          state.activeTabId = b.dataset.tabId;
+          state.selected.clear();
+          refreshCurrentDir(false);
+        }
+      };
+    });
+    const addTab = document.getElementById('addTabBtn');
+    if (addTab) addTab.onclick = () => openInNewTab();
+
+    const exitSet = document.getElementById('exitSettingsBtn');
+    if (exitSet) exitSet.onclick = exitSettingsToFiles;
+
+    // Titlebar & Sidebar actions (dock actions bound in bindDockActionEvents)
     app.querySelectorAll('[data-act]').forEach(el => {
-      if (el.closest('#rightPane')) return;
+      if (el.closest('#rightPane') || el.closest('#floatingDockSlot')) return;
       el.onclick = async e => {
         e.stopPropagation();
         const a = el.dataset.act;
         if (a === 'back') goBack();
         else if (a === 'forward') goForward();
         else if (a === 'up') goUp();
-        else if (a === 'pin-cur') togglePin(currentPath());
-        else if (a === 'new-folder') openNewFolderModal(currentPath());
-        else if (a === 'cut') doClipboardCopy(true);
-        else if (a === 'copy') doClipboardCopy(false);
-        else if (a === 'paste') doClipboardPaste();
-        else if (a === 'delete') doDelete();
-        else if (a === 'arc-zip') doCompress('zip');
-        else if (a === 'arc-rar') doCompress('rar');
-        else if (a === 'clear-sel') { state.selected.clear(); render(); }
-        else if (a === 'shelf-sel') addToShelf(entries.filter(x => state.selected.has(x.path)));
-        else if (a === 'props-sel') {
-          const sel = [...state.selected];
-          openPropertiesDialog(sel.length === 1 ? sel[0] : currentPath());
+        else if (a === 'refresh') refreshCurrentDir(false);
+        else if (a === 'toggle-sidebar') {
+          state.config.sidebar_collapsed = !state.config.sidebar_collapsed;
+          persistConfig();
+          render();
         }
+        else if (a === 'pin-cur') togglePin(currentPath());
         else if (a === 'clear-shelf') { state.shelf = []; render(); }
         else if (a === 'shelf-copy' || a === 'shelf-move') {
           const dst = currentPath();
-          if (dst === '__PC__') { showToast('Откройте папку для переноса с полки'); return; }
+          if (dst === '__PC__' || dst === '__SETTINGS__' || isGDrivePath(dst)) {
+            showToast('Откройте локальную папку для переноса с полки');
+            return;
+          }
           try {
             const isMove = a === 'shelf-move';
-            const res = await rika('copy_or_move', {
-              sources: state.shelf.map(s => s.path),
-              target_dir: dst,
-              is_move: isMove
-            });
+            const res = await rika('copy_or_move', { sources: state.shelf.map(s => s.path), target_dir: dst, is_move: isMove });
             state.shelf = [];
             showToast(`${isMove ? 'Перенесено' : 'Скопировано'} с полки: ${res.created.length}`);
             await refreshCurrentDir(true);
@@ -2017,14 +5646,18 @@
 
     // Breadcrumbs & inline path editor
     app.querySelectorAll('[data-crumb-path]').forEach(el => {
-      el.onclick = e => { e.stopPropagation(); navigateTo(el.dataset.crumbPath); };
+      el.onclick = e => {
+        e.stopPropagation();
+        if (el.dataset.crumbPath === '__SETTINGS__') { state.settingsSearch = ''; render(); }
+        else navigateTo(el.dataset.crumbPath);
+      };
     });
     const bw = document.getElementById('breadcrumbsWrap');
-    if (bw && !state.editingPath) {
+    if (bw && !state.editingPath && !isInSettings()) {
       bw.onclick = e => {
         if (e.target.closest('button')) return;
         state.editingPath = true;
-        renderTopRibbon();
+        renderTitlebar();
         bindEvents();
         const pi = document.getElementById('pathEditInput');
         if (pi) { pi.focus(); pi.select(); }
@@ -2043,12 +5676,128 @@
           render();
         }
       };
-      pi.onblur = () => { state.editingPath = false; renderTopRibbon(); bindEvents(); };
+      pi.onblur = () => { state.editingPath = false; renderTitlebar(); bindEvents(); };
     }
+
+    // Unified Top Search (Incremental DOM Updates — NEVER tears down input or sidebar!)
+    const si = document.getElementById('rikaSearchInput');
+    const sclear = document.getElementById('searchClearBtn');
+    if (si) {
+      si.oninput = e => {
+        const val = e.target.value;
+        if (sclear) sclear.classList.toggle('visible', Boolean(val));
+        if (isInSettings()) {
+          state.settingsSearch = val;
+          const stBody = document.getElementById('settingsMainBody');
+          if (stBody) {
+            stBody.innerHTML = renderSettingsMainHtml();
+            bindSettingsEvents();
+          }
+          document.querySelectorAll('.st-nav-item').forEach(btn => {
+            btn.classList.toggle('active', !val.trim() && btn.dataset.stSec === state.settingsSection);
+          });
+          return;
+        }
+        state.search = val;
+        if (!val.trim()) {
+          clearTimeout(subSearchTimer);
+          state.subSearchResults = null;
+          state.subSearchLoading = false;
+          updateFileListOnly();
+          return;
+        }
+        if (state.config.search_live) {
+          if (state.config.search_subfolders || isInGDrive() || currentPath() === '__PC__') {
+            triggerRecursiveOrCloudSearch();
+          } else {
+            updateFileListOnly();
+          }
+        }
+      };
+      si.onkeydown = e => {
+        if (e.key === 'Enter') {
+          const low = si.value.trim().toLowerCase();
+          if (['кабум', 'kaboom', 'рико', 'riko', 'rico'].includes(low)) {
+            e.preventDefault();
+            openRicoEasterEgg();
+            return;
+          }
+          if (!isInSettings()) {
+            if (state.config.search_subfolders || isInGDrive() || currentPath() === '__PC__') triggerRecursiveOrCloudSearch();
+            else updateFileListOnly();
+          }
+        } else if (e.key === 'Escape') {
+          if (isInSettings()) {
+            state.settingsSearch = '';
+            si.value = '';
+            if (sclear) sclear.classList.remove('visible');
+            const stBody = document.getElementById('settingsMainBody');
+            if (stBody) { stBody.innerHTML = renderSettingsMainHtml(); bindSettingsEvents(); }
+            document.querySelectorAll('.st-nav-item').forEach(btn => {
+              btn.classList.toggle('active', btn.dataset.stSec === state.settingsSection);
+            });
+          } else {
+            clearTimeout(subSearchTimer);
+            state.search = '';
+            state.subSearchResults = null;
+            state.subSearchLoading = false;
+            si.value = '';
+            if (sclear) sclear.classList.remove('visible');
+            updateFileListOnly();
+          }
+        }
+      };
+    }
+    const scase = document.getElementById('searchCasePill');
+    if (scase) scase.onclick = e => {
+      e.preventDefault(); e.stopPropagation();
+      state.config.search_case_sensitive = false;
+      persistConfig();
+      renderTitlebar(); bindEvents();
+      if (state.search.trim()) {
+        if (state.config.search_subfolders || isInGDrive() || currentPath() === '__PC__') triggerRecursiveOrCloudSearch();
+        else updateFileListOnly();
+      }
+      showToast('Учёт регистра при поиске выключен');
+    };
+    if (sclear) sclear.onclick = e => {
+      e.preventDefault(); e.stopPropagation();
+      if (si) si.value = '';
+      sclear.classList.remove('visible');
+      if (isInSettings()) {
+        state.settingsSearch = '';
+        const stBody = document.getElementById('settingsMainBody');
+        if (stBody) { stBody.innerHTML = renderSettingsMainHtml(); bindSettingsEvents(); }
+        document.querySelectorAll('.st-nav-item').forEach(btn => {
+          btn.classList.toggle('active', btn.dataset.stSec === state.settingsSection);
+        });
+      } else {
+        state.search = '';
+        state.subSearchResults = null;
+        state.subSearchLoading = false;
+        updateFileListOnly();
+      }
+      si?.focus();
+    };
+    const sscope = document.getElementById('searchScopeBtn');
+    if (sscope) sscope.onclick = e => {
+      e.preventDefault(); e.stopPropagation();
+      if (isInSettings() || isInGDrive()) return;
+      state.config.search_subfolders = !state.config.search_subfolders;
+      persistConfig();
+      showToast(state.config.search_subfolders ? 'Поиск: текущая папка + подпапки' : 'Поиск: только текущая папка');
+      if (state.search.trim()) triggerRecursiveOrCloudSearch();
+      render();
+    };
 
     // View & Right mode
     app.querySelectorAll('[data-view]').forEach(el => {
-      el.onclick = () => { state.config.view_mode = el.dataset.view; persistConfig(); render(); };
+      el.onclick = () => {
+        state.activeViewMode = el.dataset.view;
+        saveFolderViewPref();
+        persistConfig();
+        render();
+      };
     });
     app.querySelectorAll('[data-rmode]').forEach(el => {
       if (el.closest('#rightPane')) return;
@@ -2065,17 +5814,18 @@
       };
     });
 
-    // Sort menu & column headers
+    // Sort popover
     const sortBtn = document.getElementById('sortMenuBtn');
     if (sortBtn) sortBtn.onclick = e => { e.stopPropagation(); state.sortMenuOpen = !state.sortMenuOpen; renderTopRibbon(); bindEvents(); };
     const sortPop = document.getElementById('sortPopover');
     if (sortPop) sortPop.onclick = e => e.stopPropagation();
 
-    app.querySelectorAll('[data-sort-pick], [data-sort]').forEach(el => {
+    app.querySelectorAll('[data-sort-pick]').forEach(el => {
       el.onclick = () => {
-        const col = el.dataset.sortPick || el.dataset.sort;
-        if (state.config.sort_by === col) state.config.sort_asc = !state.config.sort_asc;
-        else { state.config.sort_by = col; state.config.sort_asc = true; }
+        const col = el.dataset.sortPick;
+        if (state.activeSortBy === col) state.activeSortAsc = !state.activeSortAsc;
+        else { state.activeSortBy = col; state.activeSortAsc = true; }
+        saveFolderViewPref();
         persistConfig();
         render();
       };
@@ -2088,23 +5838,61 @@
         render();
       };
     });
-    app.querySelectorAll('[data-toggle-group]').forEach(el => {
-      el.onclick = () => {
-        const k = el.dataset.toggleGroup;
-        state.collapsedGroups.has(k) ? state.collapsedGroups.delete(k) : state.collapsedGroups.add(k);
-        render();
-      };
+
+    // Sidebar controls
+    bindSidebarFooterEvents();
+    const recBtn = document.getElementById('openRecycleBtn');
+    if (recBtn) recBtn.onclick = () => rika('open_recycle_bin').catch(e => showToast(e.message));
+
+    const togNet = document.getElementById('toggleNetworkBtn');
+    if (togNet) togNet.onclick = () => { state.sidebarNetworkOpen = !state.sidebarNetworkOpen; render(); };
+
+    const connBtn = document.getElementById('openConnectModalBtn');
+    if (connBtn) connBtn.onclick = () => openConnectModal('network');
+    const connEmpty = document.getElementById('openConnectEmptyBtn');
+    if (connEmpty) connEmpty.onclick = () => openConnectModal('network');
+
+    app.querySelectorAll('[data-open-connect]').forEach(el => {
+      if (el.closest('#fileViewport')) return;
+      el.onclick = () => openConnectModal(el.dataset.openConnect || 'network');
     });
 
-    // Sidebar navigation & unpin
+    // Sidebar navigation & unpin / disconnect / hide cloud (hidden_clouds single source of truth!)
     app.querySelectorAll('[data-goto]').forEach(el => {
-      el.onclick = e => {
+      el.onclick = async e => {
         const unpin = e.target.closest('[data-unpin-idx]');
         if (unpin) {
           e.stopPropagation();
           state.config.pinned_paths.splice(Number(unpin.dataset.unpinIdx), 1);
           persistConfig();
-          showToast('Откреплено от быстрого доступа');
+          showToast('Откреплено из избранного');
+          render();
+          return;
+        }
+        const dis = e.target.closest('[data-disconn-net]');
+        if (dis) {
+          e.stopPropagation();
+          try {
+            await rika('disconnect_network_drive', { letter: dis.dataset.disconnNet });
+            showToast(`Диск ${dis.dataset.disconnNet} отключён`);
+            await refreshNetworkAndCloud();
+            render();
+          } catch (err) { showToast(err.message); }
+          return;
+        }
+        const rmSc = e.target.closest('[data-rm-net-sc]');
+        if (rmSc) {
+          e.stopPropagation();
+          state.config.network_shortcuts.splice(Number(rmSc.dataset.rmNetSc), 1);
+          persistConfig();
+          render();
+          return;
+        }
+        const hideC = e.target.closest('[data-hide-cloud]');
+        if (hideC) {
+          e.stopPropagation();
+          toggleHiddenCloudId(hideC.dataset.hideCloud, hideC.dataset.cloudProv);
+          showToast('Скрыто из боковой панели (вернуть можно в Настройки → Сеть и облако)');
           render();
           return;
         }
@@ -2112,116 +5900,13 @@
       };
     });
 
-    // This PC drive tiles
-    app.querySelectorAll('[data-drive-open]').forEach(el => {
-      el.onclick = () => navigateTo(el.dataset.driveOpen);
-    });
-
-    // Search filter
-    const si = document.getElementById('rikaSearchInput');
-    if (si) si.oninput = e => {
-      state.search = e.target.value;
-      const pos = e.target.selectionStart;
-      render();
-      const next = document.getElementById('rikaSearchInput');
-      if (next) { next.focus(); next.setSelectionRange(pos, pos); }
-    };
-
-    // Inline Rename
-    app.querySelectorAll('.rename-input').forEach(inp => {
-      inp.onclick = e => e.stopPropagation();
-      inp.ondblclick = e => e.stopPropagation();
-      inp.onkeydown = e => {
-        e.stopPropagation();
-        if (e.key === 'Enter') commitRename(inp.dataset.renamePath, inp.value);
-        if (e.key === 'Escape') { state.renamingPath = null; render(); }
-      };
-      inp.onblur = () => commitRename(inp.dataset.renamePath, inp.value);
-    });
-
-    // File Entries
-    app.querySelectorAll('[data-entry-path]').forEach(el => {
-      const p = el.dataset.entryPath;
-      const entry = entries.find(x => x.path === p);
-      el.onclick = e => {
-        e.stopPropagation();
-        hideContextMenu();
-        if (e.ctrlKey || e.metaKey) {
-          state.selected.has(p) ? state.selected.delete(p) : state.selected.add(p);
-          state.lastSelectedPath = p;
-        } else if (e.shiftKey && state.lastSelectedPath) {
-          const i1 = entries.findIndex(x => x.path === state.lastSelectedPath);
-          const i2 = entries.findIndex(x => x.path === p);
-          if (i1 >= 0 && i2 >= 0) {
-            const [lo, hi] = i1 < i2 ? [i1, i2] : [i2, i1];
-            state.selected = new Set(entries.slice(lo, hi + 1).map(x => x.path));
-          }
-        } else {
-          state.selected = new Set([p]);
-          state.lastSelectedPath = p;
-        }
-        render();
-        loadPreviewForSelection();
-      };
-      el.ondblclick = e => { e.stopPropagation(); openEntry(entry); };
-      el.oncontextmenu = e => {
-        e.preventDefault(); e.stopPropagation();
-        if (!state.selected.has(p)) {
-          state.selected = new Set([p]);
-          state.lastSelectedPath = p;
-          render();
-          loadPreviewForSelection();
-        }
-        showContextMenu(e.clientX, e.clientY, entry);
-      };
-    });
-
-    // Viewport empty click, context menu & marquee selection
-    const vp = document.getElementById('fileViewport');
-    if (vp) {
-      vp.oncontextmenu = e => {
-        if (e.target.closest('[data-entry-path]') || e.target.closest('[data-drive-open]')) return;
-        e.preventDefault();
-        showContextMenu(e.clientX, e.clientY, null);
-      };
-      vp.onmousedown = e => {
-        if (e.button !== 0 || e.target.closest('[data-entry-path]') || e.target.closest('[data-drive-open]') || e.target.closest('button') || e.target.closest('input')) return;
-        hideContextMenu();
-        const sx = e.clientX, sy = e.clientY;
-        const rect = document.getElementById('marqueeRect');
-        let dragged = false;
-        const onMove = mv => {
-          const dx = mv.clientX - sx, dy = mv.clientY - sy;
-          if (!dragged && Math.hypot(dx, dy) < 6) return;
-          dragged = true;
-          const x1 = Math.min(sx, mv.clientX), y1 = Math.min(sy, mv.clientY);
-          const w = Math.abs(dx), h = Math.abs(dy);
-          rect.style.display = 'block';
-          rect.style.left = x1 + 'px'; rect.style.top = y1 + 'px';
-          rect.style.width = w + 'px'; rect.style.height = h + 'px';
-          const mb = { left: x1, right: x1 + w, top: y1, bottom: y1 + h };
-          const ns = new Set();
-          vp.querySelectorAll('[data-entry-path]').forEach(ie => {
-            const b = ie.getBoundingClientRect();
-            const hit = !(b.right < mb.left || b.left > mb.right || b.bottom < mb.top || b.top > mb.bottom);
-            ie.classList.toggle('selected', hit);
-            if (hit) ns.add(ie.dataset.entryPath);
-          });
-          state.selected = ns;
-        };
-        const onUp = () => {
-          window.removeEventListener('mousemove', onMove);
-          window.removeEventListener('mouseup', onUp);
-          rect.style.display = 'none';
-          if (!dragged) state.selected.clear();
-          render();
-          loadPreviewForSelection();
-        };
-        window.addEventListener('mousemove', onMove);
-        window.addEventListener('mouseup', onUp);
-      };
+    if (isInSettings()) {
+      bindSettingsEvents();
+      return;
     }
 
+    bindFileViewportEvents();
+    bindDockActionEvents();
     bindRightPaneEvents();
   }
 
@@ -2252,58 +5937,125 @@
     if (!e.target.closest('#fileViewport')) e.preventDefault();
   });
 
+  // Side mouse buttons (XButton1 = 3 Back, XButton2 = 4 Forward) + BrowserBack/Forward keys
+  let lastSideNavAt = 0;
+  function handleSideNav(dir) {
+    const now = performance.now();
+    if (now - lastSideNavAt < 70) return;
+    lastSideNavAt = now;
+    if (document.getElementById('modalBackdrop')?.classList.contains('open')) return;
+    hideContextMenu();
+    if (dir === 'back') {
+      if (isInSettings()) exitSettingsToFiles();
+      else goBack();
+    } else if (dir === 'forward') {
+      if (!isInSettings()) goForward();
+    }
+  }
+  window.addEventListener('mousedown', e => {
+    if (e.button === 3 || e.button === 4) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+  window.addEventListener('mouseup', e => {
+    if (e.button === 3) {
+      e.preventDefault();
+      e.stopPropagation();
+      handleSideNav('back');
+    } else if (e.button === 4) {
+      e.preventDefault();
+      e.stopPropagation();
+      handleSideNav('forward');
+    }
+  }, true);
+  window.addEventListener('auxclick', e => {
+    if (e.button === 3 || e.button === 4) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+
   document.addEventListener('keydown', e => {
+    if (e.key === 'BrowserBack') {
+      e.preventDefault();
+      handleSideNav('back');
+      return;
+    }
+    if (e.key === 'BrowserForward') {
+      e.preventDefault();
+      handleSideNav('forward');
+      return;
+    }
     if (document.getElementById('modalBackdrop').classList.contains('open')) {
       if (e.key === 'Escape') closeModal();
       return;
     }
-    if (e.target.tagName === 'INPUT') return;
 
     const k = e.key.toLowerCase();
+    if ((e.ctrlKey || e.metaKey) && k === 'f') {
+      e.preventDefault();
+      const si = document.getElementById('rikaSearchInput');
+      if (si) { si.focus(); si.select(); }
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key === ',') {
+      e.preventDefault();
+      openSettingsTab('appearance');
+      return;
+    }
+    if (e.key === 'F5') {
+      e.preventDefault();
+      refreshCurrentDir(false);
+      return;
+    }
+
+    if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
+
     if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); goBack(); }
     else if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); goForward(); }
-    else if (e.altKey && e.key === 'Enter') {
+    else if (e.altKey && e.key === 'ArrowUp' && !isInSettings()) { e.preventDefault(); goUp(); }
+    else if (e.altKey && e.key === 'Enter' && !isInSettings()) {
       e.preventDefault();
       const sel = [...state.selected];
       openPropertiesDialog(sel.length === 1 ? sel[0] : currentPath());
     }
-    else if ((e.ctrlKey || e.metaKey) && k === 'l') {
+    else if ((e.ctrlKey || e.metaKey) && k === 'l' && !isInSettings()) {
       e.preventDefault();
       state.editingPath = true;
-      renderTopRibbon(); bindEvents();
+      renderTitlebar(); bindEvents();
       const pi = document.getElementById('pathEditInput');
       if (pi) { pi.focus(); pi.select(); }
     }
-    else if ((e.ctrlKey || e.metaKey) && k === 'f') {
-      e.preventDefault();
-      document.getElementById('rikaSearchInput')?.focus();
-    }
     else if ((e.ctrlKey || e.metaKey) && k === 't') {
       e.preventDefault();
-      openInNewTab(currentPath());
+      openInNewTab();
     }
-    else if ((e.ctrlKey || e.metaKey) && k === 'a') {
+    else if ((e.ctrlKey || e.metaKey) && k === 'w') {
+      e.preventDefault();
+      if (state.activeTabId) closeTab(state.activeTabId);
+    }
+    else if (!isInSettings() && (e.ctrlKey || e.metaKey) && k === 'a') {
       e.preventDefault();
       state.selected = new Set(getVisibleEntries().map(x => x.path));
-      render();
+      updateFileListOnly();
     }
-    else if ((e.ctrlKey || e.metaKey) && e.shiftKey && k === 'n') {
+    else if (!isInSettings() && !state.search.trim() && (e.ctrlKey || e.metaKey) && e.shiftKey && k === 'n') {
       e.preventDefault(); openNewFolderModal(currentPath());
     }
-    else if ((e.ctrlKey || e.metaKey) && k === 'c') { e.preventDefault(); doClipboardCopy(false); }
-    else if ((e.ctrlKey || e.metaKey) && k === 'x') { e.preventDefault(); doClipboardCopy(true); }
-    else if ((e.ctrlKey || e.metaKey) && k === 'v') { e.preventDefault(); doClipboardPaste(); }
-    else if (e.key === 'Delete') { e.preventDefault(); doDelete(); }
-    else if (e.key === 'F2') { e.preventDefault(); startRename(); }
-    else if (e.key === 'F5') { e.preventDefault(); refreshCurrentDir(false); }
-    else if (e.key === 'Backspace') { e.preventDefault(); goBack(); }
-    else if (e.key === 'Enter' && state.selected.size === 1) {
+    else if (!isInSettings() && (e.ctrlKey || e.metaKey) && k === 'c') { e.preventDefault(); doClipboardCopy(false); }
+    else if (!isInSettings() && (e.ctrlKey || e.metaKey) && k === 'x') { e.preventDefault(); doClipboardCopy(true); }
+    else if (!isInSettings() && (e.ctrlKey || e.metaKey) && k === 'v') { e.preventDefault(); doClipboardPaste(); }
+    else if (!isInSettings() && e.key === 'Delete') { e.preventDefault(); doDelete(); }
+    else if (!isInSettings() && e.key === 'F2') { e.preventDefault(); startRename(); }
+    else if (!isInSettings() && e.key === 'Backspace') { e.preventDefault(); goBack(); }
+    else if (!isInSettings() && e.key === 'Enter' && state.selected.size === 1) {
       e.preventDefault();
       const p = [...state.selected][0];
-      const entry = (state.listing?.entries || []).find(x => x.path === p);
+      const entry = getVisibleEntries().find(x => x.path === p);
       openEntry(entry);
     }
-    else if (e.key === ' ') {
+    else if (!isInSettings() && e.key === ' ') {
       e.preventDefault();
       state.config.right_mode = state.config.right_mode === 'preview' ? 'hidden' : 'preview';
       persistConfig();
@@ -2319,26 +6071,56 @@
   });
 
   /* =====================================================================
-     BOOTSTRAP
+     FAST BOOTSTRAP (ASYNC NETWORK & CLOUD AFTER FIRST PAINT!)
      ===================================================================== */
   async function boot() {
     try {
       const data = await rika('bootstrap');
-      state.config = { ...state.config, ...data.config };
+      state.config = normalizeConfigClient(data.config);
+      state.configPath = data.config_path || '';
       state.drives = data.drives || [];
-      state.systemFolders = data.system_folders || [];
+      state.systemFolders = data.system_folders || data.quick_access || [];
+      state.userHome = data.user_home || null;
       state.installedApps = data.installed_apps || [];
-      state.hasWinrar = Boolean(data.has_winrar);
+      state.hasWinrar = Boolean(data.has_winrar ?? data.has_rar);
+      state.has7zipCli = Boolean(data.has_7zip_cli ?? data.has_7z);
+      if (Array.isArray(data.network_drives)) state.networkDrives = data.network_drives;
+      if (Array.isArray(data.available_letters)) state.availableLetters = data.available_letters;
+      if (data.cloud_env) state.cloudEnv = data.cloud_env;
+      if (data.has_rclone != null) state.cloudEnv.has_rclone = Boolean(data.has_rclone);
+      state.winLightTheme = Boolean(data.win_light_theme);
+      if (data.win_accent_hue != null) state.winAccentHue = Number(data.win_accent_hue);
+      if (data.gdrive_status) state.gdriveStatus = { ...state.gdriveStatus, ...data.gdrive_status };
+      if (data.default_fm_status) state.defaultFmStatus = { ...state.defaultFmStatus, ...data.default_fm_status };
+      if (data.app_version) state.appVersion = data.app_version;
+      if (data.updater_state) state.updater = { ...state.updater, ...data.updater_state };
 
       const start = data.initial_path || '__PC__';
-      state.tabs = [{ id: 'tab-init', path: start, history: [start], historyIdx: 0 }];
+      state.tabs = [makeTab('tab-init', start)];
       state.activeTabId = 'tab-init';
-      state.dualPath = start;
+      state.dualPath = isGDrivePath(start) || start === '__SETTINGS__' ? '__PC__' : start;
 
+      applyFolderViewPref(start);
       applyThemeAndBackdrop();
       await refreshCurrentDir(false);
+
+      // Load potentially slow network/cloud drives asynchronously AFTER first paint!
+      refreshNetworkAndCloud().then(() => {
+        if (!document.getElementById('modalBackdrop')?.classList.contains('open')) {
+          render();
+        }
+      });
+
+      if (!data.updater_state) {
+        rika('updater_get_state').then(st => {
+          if (st && typeof st === 'object') {
+            state.updater = { ...state.updater, ...st };
+            updateUpdaterUiLive();
+          }
+        }).catch(() => {});
+      }
     } catch (err) {
-      document.body.innerHTML = `<div style="padding:32px;color:#fff;font-family:sans-serif">Ошибка запуска Rika: ${escapeHtml(err.message)}</div>`;
+      document.body.innerHTML = `<div style="padding:32px;color:var(--on-surface);background:var(--surface-solid);font-family:var(--font-ui)">Ошибка запуска Rika: ${escapeHtml(err.message)}</div>`;
     }
   }
 
