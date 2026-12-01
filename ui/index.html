@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="dark" data-has-bg="0">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Rika</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="rika-app" id="rikaApp" tabindex="0">
+    <!-- Custom User Background Photo + GPU Blur Layer (Zero CPU at idle) -->
+    <div class="bg-photo-host" id="bgPhotoHost" aria-hidden="true">
+      <img class="bg-photo-img" id="bgPhotoImg" alt="">
+      <div class="bg-photo-veil"></div>
+    </div>
+
+    <!-- Main UI Foreground -->
+    <div class="rika-fg">
+      <header class="win-titlebar" id="winTitlebar"></header>
+      <div class="top-ribbon" id="topRibbon"></div>
+      <main class="workspace" id="workspace"></main>
+      <footer class="win-statusbar" id="winStatusbar"></footer>
+    </div>
+
+    <!-- Floating Snackbar -->
+    <div class="rika-snackbar" id="rikaSnackbar">
+      <span id="snackbarMsg"></span>
+    </div>
+
+    <!-- Modal Backdrop (Properties Charts / Appearance Settings / New Folder) -->
+    <div class="rika-modal-backdrop" id="modalBackdrop"></div>
+  </div>
+
+  <!-- Custom Split-Island Context Menu + Marquee Box -->
+  <div class="ctx-menu" id="ctxMenu" role="menu"></div>
+  <div class="marquee-rect" id="marqueeRect"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
