@@ -24,6 +24,7 @@ pub struct DriveInfo {
     pub fs_name: String,
     pub kind: String,
     pub is_removable: bool,
+    pub is_network: bool,
     pub total_bytes: u64,
     pub free_bytes: u64,
     pub used_pct: u8,
@@ -46,6 +47,9 @@ pub struct FsEntry {
     pub size: u64,
     pub modified_ms: i64,
     pub modified_str: String,
+    pub created_ms: i64,
+    pub created_str: String,
+    pub attributes_str: String,
     pub is_hidden: bool,
     pub readonly: bool,
 }
@@ -80,6 +84,7 @@ pub fn list_drives() -> Vec<DriveInfo> {
         let wide = to_wide_null(&root);
 
         let dtype = unsafe { GetDriveTypeW(wide.as_ptr()) };
+        let is_network = dtype == DRIVE_REMOTE;
         let (kind, is_removable) = match dtype {
             DRIVE_REMOVABLE => ("USB-накопитель".to_string(), true),
             DRIVE_REMOTE => ("Сетевой диск".to_string(), false),
@@ -153,6 +158,7 @@ pub fn list_drives() -> Vec<DriveInfo> {
             fs_name,
             kind,
             is_removable,
+            is_network,
             total_bytes: total,
             free_bytes: total_free,
             used_pct,
@@ -257,6 +263,27 @@ pub fn read_directory(path_str: &str, show_hidden: bool) -> Result<DirListing, S
                 })
                 .unwrap_or((0, String::new()));
 
+            let (created_ms, created_str) = meta
+                .created()
+                .ok()
+                .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
+                .map(|dur| {
+                    let ms = dur.as_millis() as i64;
+                    let dt: DateTime<Local> =
+                        DateTime::from_timestamp_millis(ms).unwrap_or_default().into();
+                    (ms, dt.format("%d.%m.%Y %H:%M").to_string())
+                })
+                .unwrap_or((0, String::new()));
+
+            let readonly = meta.permissions().readonly();
+            let mut attr_s = String::new();
+            if is_dir { attr_s.push('D'); }
+            if readonly { attr_s.push('R'); }
+            if is_hidden { attr_s.push('H'); }
+            if is_system { attr_s.push('S'); }
+            if (attrs & 0x20) != 0 { attr_s.push('A'); }
+            if attr_s.is_empty() { attr_s.push('—'); }
+
             Some(FsEntry {
                 name,
                 path: full.to_string_lossy().into_owned(),
@@ -266,8 +293,11 @@ pub fn read_directory(path_str: &str, show_hidden: bool) -> Result<DirListing, S
                 size,
                 modified_ms,
                 modified_str,
+                created_ms,
+                created_str,
+                attributes_str: attr_s,
                 is_hidden,
-                readonly: meta.permissions().readonly(),
+                readonly,
             })
         })
         .collect();
@@ -475,4 +505,137 @@ pub fn move_to_new_folder(paths: &[String], parent_dir: &str) -> Result<String, 
     let folder = create_folder(parent_dir, &base_name)?;
     copy_or_move_items(paths, &folder, true)?;
     Ok(folder)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UserHomeInfo {
+    pub name: String,
+    pub path: String,
+}
+
+pub fn get_user_home() -> Option<UserHomeInfo> {
+    let p = dirs::home_dir()?;
+    let name = p
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Пользователь".to_string());
+    Some(UserHomeInfo {
+        name,
+        path: p.to_string_lossy().into_owned(),
+    })
+}
+
+pub fn search_directory(
+    root_str: &str,
+    query: &str,
+    show_hidden: bool,
+    case_sensitive: bool,
+) -> Result<Vec<FsEntry>, String> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root = Path::new(root_str);
+    if !root.is_dir() {
+        return Err("Папка для поиска недоступна".into());
+    }
+    let q_cmp = if case_sensitive {
+        q.to_string()
+    } else {
+        q.to_lowercase()
+    };
+
+    let mut out = Vec::new();
+    for de in walkdir::WalkDir::new(root)
+        .min_depth(1)
+        .max_depth(6)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        if out.len() >= 300 {
+            break;
+        }
+        let name = de.file_name().to_string_lossy().into_owned();
+        let matched = if case_sensitive {
+            name.contains(&q_cmp)
+        } else {
+            name.to_lowercase().contains(&q_cmp)
+        };
+        if !matched {
+            continue;
+        }
+        let Ok(meta) = de.metadata() else {
+            continue;
+        };
+        let attrs = meta.file_attributes();
+        let is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN) != 0;
+        let is_system = (attrs & FILE_ATTRIBUTE_SYSTEM) != 0;
+        if !show_hidden && (is_hidden || is_system) {
+            continue;
+        }
+        let full = de.path();
+        let is_dir = meta.is_dir();
+        let ext = if is_dir {
+            String::new()
+        } else {
+            full.extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase()
+        };
+        let kind = if is_dir {
+            "folder".to_string()
+        } else {
+            classify_kind(&ext).to_string()
+        };
+        let size = if is_dir { 0 } else { meta.len() };
+        let (modified_ms, modified_str) = meta
+            .modified()
+            .ok()
+            .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
+            .map(|dur| {
+                let ms = dur.as_millis() as i64;
+                let dt: DateTime<Local> =
+                    DateTime::from_timestamp_millis(ms).unwrap_or_default().into();
+                (ms, dt.format("%d.%m.%Y %H:%M").to_string())
+            })
+            .unwrap_or((0, String::new()));
+        let (created_ms, created_str) = meta
+            .created()
+            .ok()
+            .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
+            .map(|dur| {
+                let ms = dur.as_millis() as i64;
+                let dt: DateTime<Local> =
+                    DateTime::from_timestamp_millis(ms).unwrap_or_default().into();
+                (ms, dt.format("%d.%m.%Y %H:%M").to_string())
+            })
+            .unwrap_or((0, String::new()));
+        let readonly = meta.permissions().readonly();
+        let mut attr_s = String::new();
+        if is_dir { attr_s.push('D'); }
+        if readonly { attr_s.push('R'); }
+        if is_hidden { attr_s.push('H'); }
+        if is_system { attr_s.push('S'); }
+        if (attrs & 0x20) != 0 { attr_s.push('A'); }
+        if attr_s.is_empty() { attr_s.push('—'); }
+
+        out.push(FsEntry {
+            name,
+            path: full.to_string_lossy().into_owned(),
+            is_dir,
+            ext,
+            kind,
+            size,
+            modified_ms,
+            modified_str,
+            created_ms,
+            created_str,
+            attributes_str: attr_s,
+            is_hidden,
+            readonly,
+        });
+    }
+    Ok(out)
 }

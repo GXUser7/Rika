@@ -4,6 +4,8 @@ mod analytics;
 mod archive;
 mod config;
 mod fs_ops;
+mod gdrive;
+mod network;
 mod preview;
 mod win_shell;
 
@@ -18,7 +20,7 @@ use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::window::{Icon, WindowBuilder};
-use wry::{WebContext, WebViewBuilder};
+use wry::{DragDropEvent, WebContext, WebViewBuilder};
 use wry::http::{Request, Response, StatusCode, header};
 
 const INDEX_HTML: &[u8] = include_bytes!("../ui/index.html");
@@ -27,6 +29,7 @@ const APP_JS: &[u8] = include_bytes!("../ui/app.js");
 const FONT_UNBOUNDED: &[u8] = include_bytes!("../assets/fonts/unbounded.ttf");
 const FONT_ONEST: &[u8] = include_bytes!("../assets/fonts/onest.ttf");
 const ICON_PNG: &[u8] = include_bytes!("../assets/rika.png");
+const RICO_EASTER_JPG: &[u8] = include_bytes!("../assets/rico_easter.jpg");
 
 #[derive(Debug)]
 enum UserEvent {
@@ -38,6 +41,12 @@ enum UserEvent {
     },
     FsChanged(String),
     WindowAction(String),
+    OsDragDrop {
+        kind: String,
+        paths: Vec<String>,
+        x: i32,
+        y: i32,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -51,10 +60,18 @@ struct RpcIncoming {
 #[derive(Serialize)]
 struct BootstrapPayload {
     config: config::RikaConfig,
+    config_path: String,
     drives: Vec<fs_ops::DriveInfo>,
     system_folders: Vec<fs_ops::SystemFolder>,
+    user_home: Option<fs_ops::UserHomeInfo>,
     installed_apps: Vec<win_shell::InstalledApp>,
     has_winrar: bool,
+    has_7zip_cli: bool,
+    network_drives: Vec<network::MappedNetworkDrive>,
+    available_letters: Vec<String>,
+    cloud_env: network::CloudEnvironment,
+    win_light_theme: bool,
+    win_accent_hue: Option<u16>,
     initial_path: String,
 }
 
@@ -117,6 +134,7 @@ fn handle_custom_protocol(req: Request<Vec<u8>>) -> Response<std::borrow::Cow<'s
         ),
         "/fonts/unbounded.ttf" => (StatusCode::OK, "font/ttf", FONT_UNBOUNDED.into()),
         "/fonts/onest.ttf" => (StatusCode::OK, "font/ttf", FONT_ONEST.into()),
+        "/assets/rico.jpg" => (StatusCode::OK, "image/jpeg", RICO_EASTER_JPG.into()),
         "/local-file" => {
             let query = uri.query().unwrap_or("");
             let file_path = query
@@ -161,6 +179,14 @@ fn resolve_initial_path(cfg: &config::RikaConfig) -> String {
         {
             return parent.to_string_lossy().into_owned();
         }
+    }
+    if cfg.startup_mode == "pc" {
+        return "__PC__".to_string();
+    }
+    if cfg.startup_mode == "home"
+        && let Some(h) = dirs::home_dir()
+    {
+        return h.to_string_lossy().into_owned();
     }
     if let Some(last) = &cfg.last_path
         && (last == "__PC__" || Path::new(last).is_dir())
@@ -247,15 +273,89 @@ fn dispatch_rpc(
                 let initial_path = resolve_initial_path(&cfg);
                 let payload = BootstrapPayload {
                     config: cfg,
+                    config_path: config::config_path().to_string_lossy().into_owned(),
                     drives: fs_ops::list_drives(),
                     system_folders: fs_ops::list_system_folders(),
+                    user_home: fs_ops::get_user_home(),
                     installed_apps: win_shell::detect_installed_apps(),
                     has_winrar: win_shell::has_winrar(),
+                    has_7zip_cli: archive::has_7zip_cli(),
+                    network_drives: network::list_mapped_network_drives(),
+                    available_letters: network::available_drive_letters(),
+                    cloud_env: network::detect_cloud_environment(),
+                    win_light_theme: network::detect_windows_light_theme(),
+                    win_accent_hue: network::detect_windows_accent_hue(),
                     initial_path,
                 };
                 serde_json::to_value(payload).map_err(|e| e.to_string())
             }
             "list_drives" => serde_json::to_value(fs_ops::list_drives()).map_err(|e| e.to_string()),
+            "list_network_and_cloud" => {
+                let payload = json!({
+                    "drives": fs_ops::list_drives(),
+                    "network_drives": network::list_mapped_network_drives(),
+                    "available_letters": network::available_drive_letters(),
+                    "cloud_env": network::detect_cloud_environment(),
+                });
+                Ok(payload)
+            }
+            "map_network_drive" => {
+                let letter = req.params["letter"].as_str().unwrap_or("AUTO");
+                let remote = req.params["remote"].as_str().unwrap_or("");
+                let username = req.params["username"].as_str().unwrap_or("");
+                let password = req.params["password"].as_str().unwrap_or("");
+                let persistent = req.params["persistent"].as_bool().unwrap_or(true);
+                network::map_network_drive(letter, remote, username, password, persistent)
+                    .map(|p| json!({ "path": p }))
+            }
+            "disconnect_network_drive" => {
+                let letter = req.params["letter"].as_str().unwrap_or("");
+                network::disconnect_network_drive(letter).map(|_| json!(null))
+            }
+            "pick_folder" => {
+                let title = req.params["title"].as_str().unwrap_or("Выберите папку");
+                Ok(json!({ "path": network::pick_folder(title) }))
+            }
+            "launch_gdrive_desktop" => network::launch_gdrive_desktop().map(|_| json!(null)),
+            "rclone_mount_drive" => {
+                let remote = req.params["remote"].as_str().unwrap_or("");
+                let letter = req.params["letter"].as_str().unwrap_or("G:");
+                network::rclone_mount_drive(remote, letter).map(|p| json!({ "path": p }))
+            }
+            "open_recycle_bin" => network::open_recycle_bin().map(|_| json!(null)),
+            "open_url" => {
+                let url = req.params["url"].as_str().unwrap_or("");
+                win_shell::open_url(url).map(|_| json!(null))
+            }
+            "search_dir" => {
+                let path = req.params["path"].as_str().unwrap_or("");
+                let query = req.params["query"].as_str().unwrap_or("");
+                let show_hidden = req.params["show_hidden"].as_bool().unwrap_or(false);
+                let case_sensitive = req.params["case_sensitive"].as_bool().unwrap_or(false);
+                fs_ops::search_directory(path, query, show_hidden, case_sensitive)
+                    .and_then(|res| serde_json::to_value(res).map_err(|e| e.to_string()))
+            }
+            "export_config" => {
+                let cfg = cfg_state.lock().map(|g| g.clone()).unwrap_or_default();
+                config::export_config_to_file(&cfg).map(|p| json!({ "path": p }))
+            }
+            "import_config" => config::import_config_from_file().and_then(|opt| match opt {
+                Some(new_cfg) => {
+                    if let Ok(mut g) = cfg_state.lock() {
+                        *g = new_cfg.clone();
+                    }
+                    serde_json::to_value(new_cfg).map_err(|e| e.to_string())
+                }
+                None => Ok(json!(null)),
+            }),
+            "reset_config" => {
+                let def = config::RikaConfig::default();
+                if let Ok(mut g) = cfg_state.lock() {
+                    *g = def.clone();
+                }
+                config::save_config(&def)
+                    .and_then(|_| serde_json::to_value(def).map_err(|e| e.to_string()))
+            }
             "read_dir" => {
                 let path = req.params["path"].as_str().unwrap_or("");
                 let show_hidden = req.params["show_hidden"].as_bool().unwrap_or(false);
@@ -327,6 +427,12 @@ fn dispatch_rpc(
                 let target_dir = req.params["target_dir"].as_str().unwrap_or("");
                 archive::compress_zip(&sources, target_dir).map(|p| json!({ "path": p }))
             }
+            "compress_7z" => {
+                let sources: Vec<String> = serde_json::from_value(req.params["sources"].clone())
+                    .unwrap_or_default();
+                let target_dir = req.params["target_dir"].as_str().unwrap_or("");
+                archive::compress_7z(&sources, target_dir).map(|p| json!({ "path": p }))
+            }
             "compress_rar" => {
                 let sources: Vec<String> = serde_json::from_value(req.params["sources"].clone())
                     .unwrap_or_default();
@@ -380,6 +486,140 @@ fn dispatch_rpc(
             "clipboard_get_files" => win_shell::clipboard_get_files()
                 .and_then(|c| serde_json::to_value(c).map_err(|e| e.to_string())),
             "pick_bg_photo" => Ok(json!({ "path": win_shell::pick_background_photo() })),
+            "gdrive_connect_token" => {
+                let token = req.params["token"].as_str().unwrap_or("");
+                gdrive::connect_with_access_token(token).and_then(|auth| {
+                    if let Ok(mut g) = cfg_state.lock() {
+                        g.gdrive_auth = auth.clone();
+                        let _ = config::save_config(&g);
+                    }
+                    serde_json::to_value(auth).map_err(|e| e.to_string())
+                })
+            }
+            "gdrive_connect_oauth" => {
+                let cid = req.params["client_id"].as_str().unwrap_or("");
+                let csec = req.params["client_secret"].as_str().unwrap_or("");
+                gdrive::connect_with_oauth(cid, csec).and_then(|auth| {
+                    if let Ok(mut g) = cfg_state.lock() {
+                        g.gdrive_auth = auth.clone();
+                        let _ = config::save_config(&g);
+                    }
+                    serde_json::to_value(auth).map_err(|e| e.to_string())
+                })
+            }
+            "gdrive_disconnect" => {
+                let def = config::GDriveAuthConfig::default();
+                if let Ok(mut g) = cfg_state.lock() {
+                    g.gdrive_auth = def.clone();
+                    let _ = config::save_config(&g);
+                }
+                Ok(json!(null))
+            }
+            "gdrive_list" => {
+                let folder_id = req.params["folder_id"].as_str().unwrap_or("root");
+                let search_q = req.params["query"].as_str();
+                let mut auth = cfg_state
+                    .lock()
+                    .map(|g| g.gdrive_auth.clone())
+                    .unwrap_or_default();
+                let res = gdrive::list_folder(&mut auth, folder_id, search_q);
+                if let Ok(mut g) = cfg_state.lock() {
+                    g.gdrive_auth = auth;
+                    let _ = config::save_config(&g);
+                }
+                res.and_then(|l| serde_json::to_value(l).map_err(|e| e.to_string()))
+            }
+            "gdrive_upload" => {
+                let paths: Vec<String> =
+                    serde_json::from_value(req.params["paths"].clone()).unwrap_or_default();
+                let folder_id = req.params["folder_id"].as_str().unwrap_or("root");
+                let mut auth = cfg_state
+                    .lock()
+                    .map(|g| g.gdrive_auth.clone())
+                    .unwrap_or_default();
+                let res = gdrive::upload_items(&mut auth, &paths, folder_id);
+                if let Ok(mut g) = cfg_state.lock() {
+                    g.gdrive_auth = auth;
+                    let _ = config::save_config(&g);
+                }
+                res.map(|count| json!({ "count": count }))
+            }
+            "gdrive_pick_and_upload" => {
+                let folder_id = req.params["folder_id"].as_str().unwrap_or("root");
+                let paths = gdrive::pick_files_to_upload();
+                if paths.is_empty() {
+                    Ok(json!({ "count": 0 }))
+                } else {
+                    let mut auth = cfg_state
+                        .lock()
+                        .map(|g| g.gdrive_auth.clone())
+                        .unwrap_or_default();
+                    let res = gdrive::upload_items(&mut auth, &paths, folder_id);
+                    if let Ok(mut g) = cfg_state.lock() {
+                        g.gdrive_auth = auth;
+                        let _ = config::save_config(&g);
+                    }
+                    res.map(|count| json!({ "count": count }))
+                }
+            }
+            "gdrive_download" => {
+                let file_id = req.params["file_id"].as_str().unwrap_or("");
+                let name = req.params["name"].as_str().unwrap_or("file");
+                let mime_type = req.params["mime_type"].as_str().unwrap_or("");
+                let dest_dir = req.params["dest_dir"].as_str();
+                let mut auth = cfg_state
+                    .lock()
+                    .map(|g| g.gdrive_auth.clone())
+                    .unwrap_or_default();
+                let res = gdrive::download_file(&mut auth, file_id, name, mime_type, dest_dir);
+                if let Ok(mut g) = cfg_state.lock() {
+                    g.gdrive_auth = auth;
+                    let _ = config::save_config(&g);
+                }
+                res.map(|p| json!({ "path": p }))
+            }
+            "gdrive_create_folder" => {
+                let parent_id = req.params["parent_id"].as_str().unwrap_or("root");
+                let name = req.params["name"].as_str().unwrap_or("Новая папка");
+                let mut auth = cfg_state
+                    .lock()
+                    .map(|g| g.gdrive_auth.clone())
+                    .unwrap_or_default();
+                let res = gdrive::create_folder(&mut auth, parent_id, name);
+                if let Ok(mut g) = cfg_state.lock() {
+                    g.gdrive_auth = auth;
+                    let _ = config::save_config(&g);
+                }
+                res.map(|id| json!({ "id": id }))
+            }
+            "gdrive_rename" => {
+                let file_id = req.params["file_id"].as_str().unwrap_or("");
+                let new_name = req.params["new_name"].as_str().unwrap_or("");
+                let mut auth = cfg_state
+                    .lock()
+                    .map(|g| g.gdrive_auth.clone())
+                    .unwrap_or_default();
+                let res = gdrive::rename_item(&mut auth, file_id, new_name);
+                if let Ok(mut g) = cfg_state.lock() {
+                    g.gdrive_auth = auth;
+                    let _ = config::save_config(&g);
+                }
+                res.map(|_| json!(null))
+            }
+            "gdrive_delete" => {
+                let ids: Vec<String> =
+                    serde_json::from_value(req.params["ids"].clone()).unwrap_or_default();
+                let mut auth = cfg_state
+                    .lock()
+                    .map(|g| g.gdrive_auth.clone())
+                    .unwrap_or_default();
+                let res = gdrive::delete_items(&mut auth, &ids);
+                if let Ok(mut g) = cfg_state.lock() {
+                    g.gdrive_auth = auth;
+                    let _ = config::save_config(&g);
+                }
+                res.map(|count| json!({ "count": count }))
+            }
             "save_config" => {
                 match serde_json::from_value::<config::RikaConfig>(req.params) {
                     Ok(new_cfg) => {
@@ -438,6 +678,7 @@ fn main() -> wry::Result<()> {
     let mut web_context = WebContext::new(Some(wv_data_dir));
 
     let ipc_proxy = proxy.clone();
+    let dnd_proxy = proxy.clone();
     let webview = WebViewBuilder::with_web_context(&mut web_context)
         .with_background_color((20, 19, 26, 255))
         .with_custom_protocol("rika".into(), move |_id, request| {
@@ -445,6 +686,46 @@ fn main() -> wry::Result<()> {
         })
         .with_ipc_handler(move |msg| {
             let _ = ipc_proxy.send_event(UserEvent::RpcRequest(msg.body().to_string()));
+        })
+        .with_drag_drop_handler(move |ev| {
+            match ev {
+                DragDropEvent::Enter { paths, position } => {
+                    let ps = paths.into_iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                    let _ = dnd_proxy.send_event(UserEvent::OsDragDrop {
+                        kind: "enter".into(),
+                        paths: ps,
+                        x: position.0,
+                        y: position.1,
+                    });
+                }
+                DragDropEvent::Over { position } => {
+                    let _ = dnd_proxy.send_event(UserEvent::OsDragDrop {
+                        kind: "over".into(),
+                        paths: Vec::new(),
+                        x: position.0,
+                        y: position.1,
+                    });
+                }
+                DragDropEvent::Drop { paths, position } => {
+                    let ps = paths.into_iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                    let _ = dnd_proxy.send_event(UserEvent::OsDragDrop {
+                        kind: "drop".into(),
+                        paths: ps,
+                        x: position.0,
+                        y: position.1,
+                    });
+                }
+                DragDropEvent::Leave => {
+                    let _ = dnd_proxy.send_event(UserEvent::OsDragDrop {
+                        kind: "leave".into(),
+                        paths: Vec::new(),
+                        x: 0,
+                        y: 0,
+                    });
+                }
+                _ => {}
+            }
+            true
         })
         .with_url("http://rika.localhost/")
         .build(&window)?;
@@ -477,6 +758,11 @@ fn main() -> wry::Result<()> {
             Event::UserEvent(UserEvent::FsChanged(path)) => {
                 let p_json = serde_json::to_string(&path).unwrap_or_else(|_| "\"\"".into());
                 let script = format!("window.__rikaFsChanged && window.__rikaFsChanged({p_json});");
+                let _ = webview.evaluate_script(&script);
+            }
+            Event::UserEvent(UserEvent::OsDragDrop { kind, paths, x, y }) => {
+                let payload = json!({ "kind": kind, "paths": paths, "x": x, "y": y }).to_string();
+                let script = format!("window.__rikaOsDrop && window.__rikaOsDrop({payload});");
                 let _ = webview.evaluate_script(&script);
             }
             Event::UserEvent(UserEvent::WindowAction(act)) => match act.as_str() {

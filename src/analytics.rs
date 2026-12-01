@@ -59,7 +59,7 @@ fn fmt_time(t: std::io::Result<std::time::SystemTime>) -> String {
 fn cat_bucket(kind: &str) -> (&'static str, &'static str) {
     match kind {
         "image" | "media" => ("media", "Медиа и картинки"),
-        "archive" => ("archive", "Архивы (ZIP/RAR)"),
+        "archive" => ("archive", "Архивы (ZIP/7Z/RAR)"),
         "bin" => ("bin", "Бинарники и шрифты"),
         "code" | "script" => ("code", "Код и скрипты"),
         _ => ("doc", "Документы и конфиги"),
@@ -171,7 +171,7 @@ pub fn analyze_properties(path_str: &str, include_sha256: bool) -> Result<ItemPr
 
     let mut totals = [
         ("media", "Медиа и картинки", 0u64, 0usize),
-        ("archive", "Архивы (ZIP/RAR)", 0u64, 0usize),
+        ("archive", "Архивы (ZIP/7Z/RAR)", 0u64, 0usize),
         ("bin", "Бинарники и шрифты", 0u64, 0usize),
         ("doc", "Документы и конфиги", 0u64, 0usize),
         ("code", "Код и скрипты", 0u64, 0usize),

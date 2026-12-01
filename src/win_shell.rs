@@ -349,3 +349,10 @@ pub fn has_winrar() -> bool {
     Path::new(r"C:\Program Files\WinRAR\Rar.exe").exists()
         || Path::new(r"C:\Program Files (x86)\WinRAR\Rar.exe").exists()
 }
+
+pub fn open_url(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err("Некорректная ссылка".into());
+    }
+    open_item(url)
+}
