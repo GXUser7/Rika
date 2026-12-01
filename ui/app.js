@@ -97,9 +97,9 @@
      CONSTANTS: LOGO, M3E ACCENT PRESETS (5x2 WITH WINDOWS), CLEAN SVGS
      ===================================================================== */
   const RIKA_LOGO_SVG = `<svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
-    <path d="M7 18C7 13.58 10.58 10 15 10H24C26 10 27.9 11 29 12.6L30.8 15.2H43C47.42 15.2 51 18.78 51 23.2V37C51 41.42 47.42 45 43 45H15C10.58 45 7 41.42 7 37V18Z" fill="var(--primary-container)"/>
-    <path d="M13 26C13 21.58 16.58 18 21 18H30C32 18 33.9 19 35 20.6L36.8 23.2H49C53.42 23.2 57 26.78 57 31.2V46C57 50.42 53.42 54 49 54H21C16.58 54 13 50.42 13 46V26Z" fill="var(--primary)"/>
-    <path d="M31 32L39 38.5L31 45" stroke="var(--on-primary)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="12" y="18.4" width="48.8" height="31.1" rx="3.4" fill="var(--logo-back)"/>
+    <rect x="9.4" y="20.8" width="48.8" height="31.3" rx="3.6" fill="var(--logo-front)"/>
+    <path d="M12.43 13.59 Q14.05 12.41 15.67 13.59 L22.53 18.57 Q24.15 19.75 23.53 21.65 L20.91 29.71 Q20.29 31.61 18.29 31.61 L9.81 31.61 Q7.81 31.61 7.20 29.71 L4.58 21.65 Q3.96 19.75 5.58 18.57 Z" fill="var(--logo-badge)"/>
   </svg>`;
 
   const ACCENT_PRESETS = [

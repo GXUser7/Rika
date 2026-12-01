@@ -113,6 +113,11 @@
   --ft-script:     var(--cat-code);
   --ft-archive:    var(--cat-archive);
   --ft-image:      var(--cat-media);
+
+  /* Dynamic Material 3 Expressive App Logo (reacts live to --d, --h, --c-acc!) */
+  --logo-back:     oklch(calc(0.50 - 0.22 * var(--d)) calc((0.085 - 0.030 * var(--d)) * var(--c-acc)) var(--h));
+  --logo-front:    oklch(calc(0.70 - 0.27 * var(--d)) calc((0.090 - 0.015 * var(--d)) * var(--c-acc)) var(--h));
+  --logo-badge:    oklch(calc(0.45 + 0.43 * var(--d)) calc((0.145 - 0.035 * var(--d)) * var(--c-acc)) var(--h));
 }
 
 /* Polarity, Surface Tone, Neutral Accent & Warm Calibration */
