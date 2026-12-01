@@ -4,7 +4,7 @@ use serde::Serialize;
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use windows_sys::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
@@ -71,7 +71,73 @@ fn to_wide_null(s: &str) -> Vec<u16> {
         .collect()
 }
 
-pub fn list_drives() -> Vec<DriveInfo> {
+fn wide_buf_to_string(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len]).trim().to_string()
+}
+
+/// Validates a single local filename / folder name component for Windows.
+/// Rejects path separators, `..`, `:`, illegal characters, control chars, and reserved device names.
+pub fn validate_single_name(name: &str) -> Result<String, String> {
+    let clean = name.trim();
+    if clean.is_empty() {
+        return Err("Имя не может быть пустым".into());
+    }
+    if clean == "." || clean == ".." {
+        return Err("Недопустимое имя файла".into());
+    }
+    if clean.ends_with('.') {
+        return Err("Имя не может заканчиваться точкой".into());
+    }
+    for ch in clean.chars() {
+        if (ch as u32) < 0x20 || ch == '\x7f' {
+            return Err("Имя содержит недопустимые управляющие символы".into());
+        }
+        if matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            return Err(format!("Имя содержит недопустимый символ «{ch}»"));
+        }
+    }
+    let stem = clean
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        return Err(format!("Зарезервированное системное имя Windows: «{clean}»"));
+    }
+
+    let mut comps = Path::new(clean).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(clean.to_string()),
+        _ => Err("Имя должно состоять из одного элемента без пути".into()),
+    }
+}
+
+fn list_drives_inner(probe_remote: bool) -> Vec<DriveInfo> {
     let mut drives = Vec::new();
     let mask = unsafe { GetLogicalDrives() };
     for i in 0..26u8 {
@@ -92,6 +158,23 @@ pub fn list_drives() -> Vec<DriveInfo> {
             _ => ("Локальный диск".to_string(), false),
         };
 
+        // Never stall fast startup on offline DRIVE_REMOTE probes
+        if is_network && !probe_remote {
+            drives.push(DriveInfo {
+                letter,
+                path: root,
+                label: "Сетевой диск".to_string(),
+                fs_name: "SMB".to_string(),
+                kind,
+                is_removable,
+                is_network,
+                total_bytes: 0,
+                free_bytes: 0,
+                used_pct: 0,
+            });
+            continue;
+        }
+
         let mut free_avail = 0u64;
         let mut total = 0u64;
         let mut total_free = 0u64;
@@ -103,7 +186,8 @@ pub fn list_drives() -> Vec<DriveInfo> {
                 &mut total_free,
             )
         };
-        if ok_space == 0 || total == 0 {
+        if (ok_space == 0 || total == 0) && !is_network {
+            // Skip empty removable/optical slots with no media inserted
             continue;
         }
 
@@ -125,10 +209,11 @@ pub fn list_drives() -> Vec<DriveInfo> {
         };
 
         let label = if ok_vol != 0 {
-            let len = vol_buf.iter().position(|&c| c == 0).unwrap_or(0);
-            let s = String::from_utf16_lossy(&vol_buf[..len]).trim().to_string();
+            let s = wide_buf_to_string(&vol_buf);
             if s.is_empty() {
-                if ch == 'C' {
+                if is_network {
+                    "Сетевой диск".to_string()
+                } else if ch == 'C' {
                     "Система".to_string()
                 } else {
                     "Локальный диск".to_string()
@@ -136,20 +221,33 @@ pub fn list_drives() -> Vec<DriveInfo> {
             } else {
                 s
             }
+        } else if is_network {
+            "Сетевой диск".to_string()
         } else {
             "Диск".to_string()
         };
 
         let fs_name = if ok_vol != 0 {
-            let len = fs_buf.iter().position(|&c| c == 0).unwrap_or(0);
-            let s = String::from_utf16_lossy(&fs_buf[..len]).trim().to_string();
-            if s.is_empty() { "NTFS".to_string() } else { s }
+            let s = wide_buf_to_string(&fs_buf);
+            if s.is_empty() {
+                if is_network { "SMB".to_string() } else { "NTFS".to_string() }
+            } else {
+                s
+            }
+        } else if is_network {
+            "SMB".to_string()
         } else {
             "NTFS".to_string()
         };
 
-        let used = total.saturating_sub(total_free);
-        let used_pct = ((used as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0) as u8;
+        let used_pct = if total > 0 {
+            let used = total.saturating_sub(total_free);
+            ((used as f64 / total as f64) * 100.0)
+                .round()
+                .clamp(0.0, 100.0) as u8
+        } else {
+            0
+        };
 
         drives.push(DriveInfo {
             letter,
@@ -165,6 +263,17 @@ pub fn list_drives() -> Vec<DriveInfo> {
         });
     }
     drives
+}
+
+/// Fast drive list for startup bootstrap: queries local disks immediately and includes remote
+/// drives without blocking on offline SMB `GetDiskFreeSpaceExW` timeouts.
+pub fn list_drives_fast() -> Vec<DriveInfo> {
+    list_drives_inner(false)
+}
+
+/// Full drive list including remote drive free/total capacity probes.
+pub fn list_drives() -> Vec<DriveInfo> {
+    list_drives_inner(true)
 }
 
 pub fn list_system_folders() -> Vec<SystemFolder> {
@@ -373,34 +482,39 @@ pub fn unique_target_path(dir: &Path, desired_name: &str) -> PathBuf {
 }
 
 pub fn create_folder(parent: &str, name: &str) -> Result<String, String> {
-    let clean = name.trim();
-    if clean.is_empty() {
-        return Err("Имя папки не может быть пустым".into());
+    let clean = validate_single_name(name)?;
+    let parent_path = Path::new(parent);
+    if !parent_path.is_dir() {
+        return Err("Родительская папка недоступна".into());
     }
-    let target = unique_target_path(Path::new(parent), clean);
-    fs::create_dir_all(&target).map_err(|e| format!("Не удалось создать папку: {e}"))?;
+    let target = unique_target_path(parent_path, &clean);
+    fs::create_dir(&target).map_err(|e| format!("Не удалось создать папку: {e}"))?;
     Ok(target.to_string_lossy().into_owned())
 }
 
 pub fn create_file(parent: &str, name: &str, content: &str) -> Result<String, String> {
-    let clean = name.trim();
-    if clean.is_empty() {
-        return Err("Имя файла не может быть пустым".into());
+    let clean = validate_single_name(name)?;
+    let parent_path = Path::new(parent);
+    if !parent_path.is_dir() {
+        return Err("Родительская папка недоступна".into());
     }
-    let target = unique_target_path(Path::new(parent), clean);
+    let target = unique_target_path(parent_path, &clean);
     fs::write(&target, content).map_err(|e| format!("Не удалось создать файл: {e}"))?;
     Ok(target.to_string_lossy().into_owned())
 }
 
 pub fn rename_item(old_path: &str, new_name: &str) -> Result<String, String> {
-    let clean = new_name.trim();
-    if clean.is_empty() {
-        return Err("Пустое имя".into());
-    }
+    let clean = validate_single_name(new_name)?;
     let src = Path::new(old_path);
+    if !src.exists() {
+        return Err("Исходный файл или папка не найдены".into());
+    }
     let parent = src.parent().ok_or("Невозможно переименовать корень")?;
-    let dst = parent.join(clean);
-    if dst.exists() && dst != src {
+    let dst = parent.join(&clean);
+    let same_ci = dst
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&src.to_string_lossy());
+    if dst.exists() && !same_ci {
         return Err(format!("Элемент «{clean}» уже существует"));
     }
     fs::rename(src, &dst).map_err(|e| format!("Ошибка переименования: {e}"))?;
@@ -420,14 +534,49 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let ty = entry.file_type().map_err(|e| e.to_string())?;
+        if ty.is_symlink() {
+            continue;
+        }
         let target = dst.join(entry.file_name());
         if ty.is_dir() {
             copy_dir_recursive(&entry.path(), &target)?;
-        } else {
+        } else if ty.is_file() {
             fs::copy(entry.path(), target).map_err(|e| e.to_string())?;
         }
     }
     Ok(())
+}
+
+fn normalize_path_key(p: &Path) -> String {
+    let resolved = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = resolved.to_string_lossy().replace('/', "\\");
+    let stripped = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s
+    };
+    let lower = stripped.to_lowercase();
+    if lower.len() > 3 {
+        lower.trim_end_matches('\\').to_string()
+    } else {
+        lower
+    }
+}
+
+fn is_same_or_subpath_ci(ancestor: &Path, candidate: &Path) -> bool {
+    let anc = normalize_path_key(ancestor);
+    let cand = normalize_path_key(candidate);
+    if cand == anc {
+        return true;
+    }
+    let prefix = if anc.ends_with('\\') {
+        anc
+    } else {
+        format!("{anc}\\")
+    };
+    cand.starts_with(&prefix)
 }
 
 pub fn copy_or_move_items(
@@ -439,7 +588,9 @@ pub fn copy_or_move_items(
     if !dst_root.is_dir() {
         return Err("Целевая папка недоступна".into());
     }
+    let dst_key = normalize_path_key(dst_root);
     let mut created = Vec::new();
+
     for s in sources {
         let src = Path::new(s);
         if !src.exists() {
@@ -451,24 +602,44 @@ pub fn copy_or_move_items(
             .to_string_lossy()
             .into_owned();
 
-        // Guard against copying/moving a folder into itself
-        if src.is_dir() && dst_root.starts_with(src) {
+        // Case-insensitive guard against copying/moving a folder into itself or a descendant
+        if src.is_dir() && is_same_or_subpath_ci(src, dst_root) {
             return Err(format!("Нельзя перенести «{fname}» внутрь самой себя"));
+        }
+
+        // Skip no-op move into the item's own parent directory
+        if is_move
+            && let Some(src_parent) = src.parent()
+            && normalize_path_key(src_parent) == dst_key
+        {
+            created.push(src.to_string_lossy().into_owned());
+            continue;
         }
 
         let dst = unique_target_path(dst_root, &fname);
         if is_move {
             if fs::rename(src, &dst).is_err() {
                 if src.is_dir() {
-                    copy_dir_recursive(src, &dst)?;
-                    fs::remove_dir_all(src).map_err(|e| e.to_string())?;
+                    if let Err(e) = copy_dir_recursive(src, &dst) {
+                        let _ = fs::remove_dir_all(&dst);
+                        return Err(format!("Не удалось перенести папку «{fname}»: {e}"));
+                    }
+                    fs::remove_dir_all(src)
+                        .map_err(|e| format!("Скопировано, но не удалось удалить исходную папку «{fname}»: {e}"))?;
                 } else {
-                    fs::copy(src, &dst).map_err(|e| e.to_string())?;
-                    fs::remove_file(src).map_err(|e| e.to_string())?;
+                    if let Err(e) = fs::copy(src, &dst) {
+                        let _ = fs::remove_file(&dst);
+                        return Err(format!("Не удалось перенести файл «{fname}»: {e}"));
+                    }
+                    fs::remove_file(src)
+                        .map_err(|e| format!("Скопировано, но не удалось удалить исходный файл «{fname}»: {e}"))?;
                 }
             }
         } else if src.is_dir() {
-            copy_dir_recursive(src, &dst)?;
+            if let Err(e) = copy_dir_recursive(src, &dst) {
+                let _ = fs::remove_dir_all(&dst);
+                return Err(format!("Не удалось скопировать папку «{fname}»: {e}"));
+            }
         } else {
             fs::copy(src, &dst).map_err(|e| e.to_string())?;
         }
@@ -525,117 +696,358 @@ pub fn get_user_home() -> Option<UserHomeInfo> {
     })
 }
 
+fn is_noisy_search_dir(name_lc: &str) -> bool {
+    matches!(
+        name_lc,
+        "$recycle.bin"
+            | "system volume information"
+            | "winsxs"
+            | "servicing"
+            | "installer"
+            | "assembly"
+            | "node_modules"
+            | ".git"
+            | ".hg"
+            | ".svn"
+            | "__pycache__"
+            | "cache"
+            | "code cache"
+            | "gpucache"
+            | "shadercache"
+            | "dawncache"
+            | "crashpad"
+            | "temp"
+            | "tmp"
+            | "inetcache"
+    )
+}
+
+fn dir_search_priority(name_lc: &str) -> u8 {
+    match name_lc {
+        "users" | "projects" | "desktop" | "downloads" | "documents" | "pictures" | "videos"
+        | "music" => 0,
+        "windows" | "program files" | "program files (x86)" | "programdata" | "msys64"
+        | "appdata" => 2,
+        _ => 1,
+    }
+}
+
+fn matches_search_tokens(name: &str, tokens: &[String], case_sensitive: bool) -> bool {
+    if case_sensitive {
+        tokens.iter().all(|t| name.contains(t.as_str()))
+    } else {
+        let lc = name.to_lowercase();
+        tokens.iter().all(|t| lc.contains(t.as_str()))
+    }
+}
+
+#[cfg(test)]
 pub fn search_directory(
     root_str: &str,
     query: &str,
     show_hidden: bool,
     case_sensitive: bool,
 ) -> Result<Vec<FsEntry>, String> {
+    let dummy = std::sync::atomic::AtomicU64::new(1);
+    search_directory_cancelable(root_str, query, show_hidden, case_sensitive, &dummy, 1)
+}
+
+pub fn search_directory_cancelable(
+    root_str: &str,
+    query: &str,
+    show_hidden: bool,
+    case_sensitive: bool,
+    cancel_gen: &std::sync::atomic::AtomicU64,
+    my_gen: u64,
+) -> Result<Vec<FsEntry>, String> {
+    use std::collections::{HashSet, VecDeque};
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
     let q = query.trim();
     if q.is_empty() {
         return Ok(Vec::new());
     }
-    let root = Path::new(root_str);
-    if !root.is_dir() {
-        return Err("Папка для поиска недоступна".into());
+
+    let tokens: Vec<String> = q
+        .split_whitespace()
+        .map(|part| {
+            if case_sensitive {
+                part.to_string()
+            } else {
+                part.to_lowercase()
+            }
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return Ok(Vec::new());
     }
-    let q_cmp = if case_sensitive {
-        q.to_string()
+
+    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+    let mut seen_dirs: HashSet<String> = HashSet::new();
+
+    if root_str == "__PC__" {
+        // Prioritize user's primary folders first, then all local fixed drives
+        let mut seeds: Vec<PathBuf> = Vec::new();
+        if let Some(d) = dirs::desktop_dir() { seeds.push(d); }
+        if let Some(d) = dirs::download_dir() { seeds.push(d); }
+        if let Some(d) = dirs::document_dir() { seeds.push(d); }
+        if let Some(d) = dirs::picture_dir() { seeds.push(d); }
+        if let Some(d) = dirs::home_dir() { seeds.push(d); }
+        for drv in list_drives_fast() {
+            if !drv.is_network {
+                seeds.push(PathBuf::from(drv.path));
+            }
+        }
+        for seed in seeds {
+            if seed.is_dir() {
+                let key = seed.to_string_lossy().to_ascii_lowercase();
+                if seen_dirs.insert(key) {
+                    queue.push_back((seed, 0));
+                }
+            }
+        }
     } else {
-        q.to_lowercase()
-    };
+        let root = PathBuf::from(root_str);
+        if !root.is_dir() {
+            return Err("Папка для поиска недоступна".into());
+        }
+        seen_dirs.insert(root.to_string_lossy().to_ascii_lowercase());
+        queue.push_back((root, 0));
+    }
 
     let mut out = Vec::new();
-    for de in walkdir::WalkDir::new(root)
-        .min_depth(1)
-        .max_depth(6)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(Result::ok)
-    {
-        if out.len() >= 300 {
+    let mut seen_results: HashSet<String> = HashSet::new();
+    let mut visited = 0usize;
+    const MAX_DEPTH: usize = 10;
+    const MAX_VISITED: usize = 250_000;
+    const MAX_RESULTS: usize = 300;
+    let deadline = Instant::now() + Duration::from_millis(4000);
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        if out.len() >= MAX_RESULTS || visited >= MAX_VISITED || Instant::now() >= deadline {
             break;
         }
-        let name = de.file_name().to_string_lossy().into_owned();
-        let matched = if case_sensitive {
-            name.contains(&q_cmp)
-        } else {
-            name.to_lowercase().contains(&q_cmp)
-        };
-        if !matched {
-            continue;
+        if cancel_gen.load(Ordering::Relaxed) != my_gen {
+            break;
         }
-        let Ok(meta) = de.metadata() else {
-            continue;
-        };
-        let attrs = meta.file_attributes();
-        let is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN) != 0;
-        let is_system = (attrs & FILE_ATTRIBUTE_SYSTEM) != 0;
-        if !show_hidden && (is_hidden || is_system) {
-            continue;
-        }
-        let full = de.path();
-        let is_dir = meta.is_dir();
-        let ext = if is_dir {
-            String::new()
-        } else {
-            full.extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_lowercase()
-        };
-        let kind = if is_dir {
-            "folder".to_string()
-        } else {
-            classify_kind(&ext).to_string()
-        };
-        let size = if is_dir { 0 } else { meta.len() };
-        let (modified_ms, modified_str) = meta
-            .modified()
-            .ok()
-            .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
-            .map(|dur| {
-                let ms = dur.as_millis() as i64;
-                let dt: DateTime<Local> =
-                    DateTime::from_timestamp_millis(ms).unwrap_or_default().into();
-                (ms, dt.format("%d.%m.%Y %H:%M").to_string())
-            })
-            .unwrap_or((0, String::new()));
-        let (created_ms, created_str) = meta
-            .created()
-            .ok()
-            .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
-            .map(|dur| {
-                let ms = dur.as_millis() as i64;
-                let dt: DateTime<Local> =
-                    DateTime::from_timestamp_millis(ms).unwrap_or_default().into();
-                (ms, dt.format("%d.%m.%Y %H:%M").to_string())
-            })
-            .unwrap_or((0, String::new()));
-        let readonly = meta.permissions().readonly();
-        let mut attr_s = String::new();
-        if is_dir { attr_s.push('D'); }
-        if readonly { attr_s.push('R'); }
-        if is_hidden { attr_s.push('H'); }
-        if is_system { attr_s.push('S'); }
-        if (attrs & 0x20) != 0 { attr_s.push('A'); }
-        if attr_s.is_empty() { attr_s.push('—'); }
 
-        out.push(FsEntry {
-            name,
-            path: full.to_string_lossy().into_owned(),
-            is_dir,
-            ext,
-            kind,
-            size,
-            modified_ms,
-            modified_str,
-            created_ms,
-            created_str,
-            attributes_str: attr_s,
-            is_hidden,
-            readonly,
-        });
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+
+        let mut child_dirs: Vec<(u8, PathBuf)> = Vec::new();
+        for entry_res in rd {
+            visited += 1;
+            if visited & 255 == 0
+                && (cancel_gen.load(Ordering::Relaxed) != my_gen || Instant::now() >= deadline)
+            {
+                break;
+            }
+            if visited > MAX_VISITED || out.len() >= MAX_RESULTS {
+                break;
+            }
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let name_lc = name.to_lowercase();
+            let full = entry.path();
+            let is_dir = ft.is_dir();
+
+            let matched = matches_search_tokens(&name, &tokens, case_sensitive);
+
+            // Only fetch metadata when needed (matched, or checking hidden attrs on subdirs)
+            if is_dir && depth < MAX_DEPTH && !is_noisy_search_dir(&name_lc) {
+                let mut skip_dir = false;
+                if !show_hidden {
+                    if name.starts_with('.') {
+                        skip_dir = true;
+                    } else if let Ok(meta) = entry.metadata() {
+                        let attrs = meta.file_attributes();
+                        if (attrs & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0 {
+                            skip_dir = true;
+                        }
+                    }
+                }
+                if !skip_dir {
+                    let key = full.to_string_lossy().to_ascii_lowercase();
+                    if seen_dirs.insert(key) {
+                        let prio = if depth <= 1 {
+                            dir_search_priority(&name_lc)
+                        } else {
+                            1
+                        };
+                        child_dirs.push((prio, full.clone()));
+                    }
+                }
+            }
+
+            if !matched {
+                continue;
+            }
+
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let attrs = meta.file_attributes();
+            let is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN) != 0;
+            let is_system = (attrs & FILE_ATTRIBUTE_SYSTEM) != 0;
+            if !show_hidden && (is_hidden || is_system) {
+                continue;
+            }
+
+            let full_str = full.to_string_lossy().into_owned();
+            if !seen_results.insert(full_str.to_ascii_lowercase()) {
+                continue;
+            }
+
+            let ext = if is_dir {
+                String::new()
+            } else {
+                full.extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_lowercase()
+            };
+            let kind = if is_dir {
+                "folder".to_string()
+            } else {
+                classify_kind(&ext).to_string()
+            };
+            let size = if is_dir { 0 } else { meta.len() };
+            let (modified_ms, modified_str) = meta
+                .modified()
+                .ok()
+                .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
+                .map(|dur| {
+                    let ms = dur.as_millis() as i64;
+                    let dt: DateTime<Local> =
+                        DateTime::from_timestamp_millis(ms).unwrap_or_default().into();
+                    (ms, dt.format("%d.%m.%Y %H:%M").to_string())
+                })
+                .unwrap_or((0, String::new()));
+            let (created_ms, created_str) = meta
+                .created()
+                .ok()
+                .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
+                .map(|dur| {
+                    let ms = dur.as_millis() as i64;
+                    let dt: DateTime<Local> =
+                        DateTime::from_timestamp_millis(ms).unwrap_or_default().into();
+                    (ms, dt.format("%d.%m.%Y %H:%M").to_string())
+                })
+                .unwrap_or((0, String::new()));
+            let readonly = meta.permissions().readonly();
+            let mut attr_s = String::new();
+            if is_dir { attr_s.push('D'); }
+            if readonly { attr_s.push('R'); }
+            if is_hidden { attr_s.push('H'); }
+            if is_system { attr_s.push('S'); }
+            if (attrs & 0x20) != 0 { attr_s.push('A'); }
+            if attr_s.is_empty() { attr_s.push('—'); }
+
+            out.push(FsEntry {
+                name,
+                path: full_str,
+                is_dir,
+                ext,
+                kind,
+                size,
+                modified_ms,
+                modified_str,
+                created_ms,
+                created_str,
+                attributes_str: attr_s,
+                is_hidden,
+                readonly,
+            });
+        }
+
+        if depth <= 1 && child_dirs.len() > 1 {
+            child_dirs.sort_by_key(|(prio, _)| *prio);
+        }
+        for (_, sub) in child_dirs {
+            queue.push_back((sub, depth + 1));
+        }
     }
+
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_single_name() {
+        assert!(validate_single_name("hello.txt").is_ok());
+        assert!(validate_single_name("Новая папка (2)").is_ok());
+        assert!(validate_single_name("").is_err());
+        assert!(validate_single_name("..").is_err());
+        assert!(validate_single_name("../escape").is_err());
+        assert!(validate_single_name(r"a\b").is_err());
+        assert!(validate_single_name("C:\\Windows").is_err());
+        assert!(validate_single_name("file:ads").is_err());
+        assert!(validate_single_name("CON").is_err());
+        assert!(validate_single_name("nul.txt").is_err());
+        assert!(validate_single_name("trailing.").is_err());
+    }
+
+    #[test]
+    fn test_case_insensitive_self_move_and_noop_parent_move() {
+        let tmp = std::env::temp_dir().join(format!("rika_move_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let dir_a = tmp.join("MyFolder");
+        let sub = dir_a.join("Sub");
+        fs::create_dir_all(&sub).unwrap();
+        let file = tmp.join("sample.txt");
+        fs::write(&file, "hi").unwrap();
+
+        // Case-mismatched move of folder into its own subfolder must be rejected
+        let sub_lower = sub.to_string_lossy().to_lowercase();
+        assert!(
+            copy_or_move_items(&[dir_a.to_string_lossy().into_owned()], &sub_lower, true).is_err()
+        );
+
+        // Moving a file into its own parent must be a no-op (NOT creating "— копия")
+        let moved = copy_or_move_items(
+            &[file.to_string_lossy().into_owned()],
+            &tmp.to_string_lossy(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(moved.len(), 1);
+        assert!(file.exists());
+        assert!(!tmp.join("sample — копия.txt").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_bfs_search_multi_token_and_noise_pruning() {
+        let base = std::env::temp_dir().join(format!("rika_search_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("Users").join("Docs")).unwrap();
+        fs::create_dir_all(base.join("node_modules").join("pkg")).unwrap();
+        fs::write(base.join("Users").join("Docs").join("ВайбЗюмэ_финал.pdf"), b"ok").unwrap();
+        fs::write(base.join("node_modules").join("pkg").join("вайбзюмэ_noise.js"), b"no").unwrap();
+
+        let res = search_directory(&base.to_string_lossy(), "вайб зюмэ", true, false).unwrap();
+        assert_eq!(res.len(), 1, "should find user file and skip node_modules noise");
+        assert_eq!(res[0].name, "ВайбЗюмэ_финал.pdf");
+
+        let cs = search_directory(&base.to_string_lossy(), "вайбзюмэ", true, true).unwrap();
+        assert!(cs.is_empty(), "case-sensitive mismatch should return empty");
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
