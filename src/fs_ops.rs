@@ -983,6 +983,137 @@ pub fn search_directory_cancelable(
     Ok(out)
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct TrashEntry {
+    pub trash_id: String,
+    pub original_parent: String,
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub ext: String,
+    pub kind: String,
+    pub size: u64,
+    pub modified_ms: i64,
+    pub modified_str: String,
+    pub created_ms: i64,
+    pub created_str: String,
+    pub attributes_str: String,
+    pub is_hidden: bool,
+    pub readonly: bool,
+}
+
+pub fn list_recycle_bin() -> Result<Vec<TrashEntry>, String> {
+    let items = trash::os_limited::list()
+        .map_err(|e| format!("Не удалось прочитать Корзину Windows: {e}"))?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let trash_id = item.id.to_string_lossy().into_owned();
+        let name = item.name.to_string_lossy().into_owned();
+        let original_parent = item.original_parent.to_string_lossy().into_owned();
+        let meta = fs::metadata(Path::new(&item.id)).ok();
+        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        let size = if is_dir {
+            0
+        } else {
+            meta.as_ref().map(|m| m.len()).unwrap_or(0)
+        };
+        let ext = if is_dir {
+            String::new()
+        } else {
+            Path::new(&name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase()
+        };
+        let kind = if is_dir {
+            "folder".to_string()
+        } else {
+            classify_kind(&ext).to_string()
+        };
+        let deleted_ms = item.time_deleted.saturating_mul(1000);
+        let deleted_str = if deleted_ms > 0 {
+            let dt: DateTime<Local> = DateTime::from_timestamp_millis(deleted_ms)
+                .unwrap_or_default()
+                .into();
+            dt.format("%d.%m.%Y %H:%M").to_string()
+        } else {
+            String::new()
+        };
+        out.push(TrashEntry {
+            path: format!("__TRASH__::{trash_id}"),
+            trash_id,
+            original_parent,
+            name,
+            is_dir,
+            ext,
+            kind,
+            size,
+            modified_ms: deleted_ms,
+            modified_str: deleted_str.clone(),
+            created_ms: deleted_ms,
+            created_str: deleted_str,
+            attributes_str: if is_dir { "D".into() } else { "—".into() },
+            is_hidden: false,
+            readonly: false,
+        });
+    }
+    out.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms));
+    Ok(out)
+}
+
+pub fn restore_recycle_bin(ids: &[String]) -> Result<usize, String> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let want: std::collections::HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
+    let all = trash::os_limited::list()
+        .map_err(|e| format!("Не удалось открыть Корзину: {e}"))?;
+    let matched: Vec<trash::TrashItem> = all
+        .into_iter()
+        .filter(|it| want.contains(it.id.to_string_lossy().as_ref()))
+        .collect();
+    let count = matched.len();
+    if count == 0 {
+        return Err("Выбранные элементы уже удалены или восстановлены".into());
+    }
+    trash::os_limited::restore_all(matched)
+        .map_err(|e| format!("Не удалось восстановить из Корзины: {e}"))?;
+    Ok(count)
+}
+
+pub fn purge_recycle_bin(ids: &[String]) -> Result<usize, String> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let want: std::collections::HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
+    let all = trash::os_limited::list()
+        .map_err(|e| format!("Не удалось открыть Корзину: {e}"))?;
+    let matched: Vec<trash::TrashItem> = all
+        .into_iter()
+        .filter(|it| want.contains(it.id.to_string_lossy().as_ref()))
+        .collect();
+    let count = matched.len();
+    if count == 0 {
+        return Ok(0);
+    }
+    trash::os_limited::purge_all(matched)
+        .map_err(|e| format!("Не удалось удалить навсегда: {e}"))?;
+    Ok(count)
+}
+
+pub fn empty_recycle_bin() -> Result<usize, String> {
+    let all = trash::os_limited::list()
+        .map_err(|e| format!("Не удалось открыть Корзину: {e}"))?;
+    let count = all.len();
+    if count == 0 {
+        return Ok(0);
+    }
+    trash::os_limited::purge_all(all)
+        .map_err(|e| format!("Не удалось очистить Корзину: {e}"))?;
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

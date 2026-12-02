@@ -49,6 +49,14 @@ enum UserEvent {
     FsChanged(String),
     UpdaterState(Value),
     WindowAction(String),
+    ArmExternalDrag {
+        paths: Vec<String>,
+    },
+    DisarmExternalDrag,
+    StartNativeDrag {
+        req_id: Option<u64>,
+        paths: Vec<String>,
+    },
     OsDragDrop {
         kind: String,
         paths: Vec<String>,
@@ -392,11 +400,16 @@ fn normalize_cli_path_arg(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    // Windows Explorer "This PC" shell CLSID
+    // Windows Explorer "This PC" / "Recycle Bin" shell CLSIDs
     if trimmed.eq_ignore_ascii_case("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")
         || trimmed.eq_ignore_ascii_case("shell:MyComputerFolder")
     {
         return Some("__PC__".to_string());
+    }
+    if trimmed.eq_ignore_ascii_case("::{645FF040-5081-101B-9F08-00AA002F954E}")
+        || trimmed.eq_ignore_ascii_case("shell:RecycleBinFolder")
+    {
+        return Some("__TRASH__".to_string());
     }
     // Handle Windows "%1" quoting edge case on drive roots like `C:"` -> `C:\`
     let cleaned = if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
@@ -449,6 +462,8 @@ fn resolve_initial_path(cfg: &config::RikaConfig, gdrive_connected: bool) -> Str
 fn is_virtual_path(path: &str) -> bool {
     path.is_empty()
         || path == "__PC__"
+        || path == "__TRASH__"
+        || path.starts_with("__TRASH__::")
         || path == "__SETTINGS__"
         || path == "__GDRIVE__"
         || path.starts_with("__GDRIVE__/")
@@ -563,6 +578,38 @@ fn dispatch_rpc(req: RpcIncoming, proxy: EventLoopProxy<UserEvent>, state: Share
         return;
     }
 
+    if req.method == "drag_arm_external" {
+        let paths: Vec<String> =
+            serde_json::from_value(req.params["paths"].clone()).unwrap_or_default();
+        let _ = proxy.send_event(UserEvent::ArmExternalDrag { paths });
+        let _ = proxy.send_event(UserEvent::RpcResponse {
+            id: req.id,
+            ok: true,
+            payload: json!(null),
+        });
+        return;
+    }
+
+    if req.method == "drag_disarm_external" {
+        let _ = proxy.send_event(UserEvent::DisarmExternalDrag);
+        let _ = proxy.send_event(UserEvent::RpcResponse {
+            id: req.id,
+            ok: true,
+            payload: json!(null),
+        });
+        return;
+    }
+
+    if req.method == "start_native_drag" {
+        let paths: Vec<String> =
+            serde_json::from_value(req.params["paths"].clone()).unwrap_or_default();
+        let _ = proxy.send_event(UserEvent::StartNativeDrag {
+            req_id: Some(req.id),
+            paths,
+        });
+        return;
+    }
+
     thread::spawn(move || {
         let result: Result<Value, String> = match req.method.as_str() {
             "bootstrap" => {
@@ -639,6 +686,34 @@ fn dispatch_rpc(req: RpcIncoming, proxy: EventLoopProxy<UserEvent>, state: Share
                 network::rclone_mount_drive(remote, letter).map(|p| json!({ "path": p }))
             }
             "open_recycle_bin" => network::open_recycle_bin().map(|_| json!(null)),
+            "trash_list" => {
+                stop_watcher(&state.watch);
+                fs_ops::list_recycle_bin()
+                    .and_then(|entries| serde_json::to_value(entries).map_err(|e| e.to_string()))
+            }
+            "trash_restore" => {
+                let ids: Vec<String> = req.params["ids"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                fs_ops::restore_recycle_bin(&ids).map(|restored| json!({ "restored": restored }))
+            }
+            "trash_purge" => {
+                let ids: Vec<String> = req.params["ids"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                fs_ops::purge_recycle_bin(&ids).map(|purged| json!({ "purged": purged }))
+            }
+            "trash_empty" => fs_ops::empty_recycle_bin().map(|purged| json!({ "purged": purged })),
             "open_url" => {
                 let url = req.params["url"].as_str().unwrap_or("");
                 win_shell::open_url(url).map(|_| json!(null))
@@ -1111,6 +1186,9 @@ fn main() -> wry::Result<()> {
     let ipc_proxy = proxy.clone();
     let dnd_proxy = proxy.clone();
     let last_dnd_over = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
+    let native_drag_active = Arc::new(AtomicBool::new(false));
+    let drag_watch_gen = Arc::new(AtomicU64::new(0));
+    let dnd_self_flag = Arc::clone(&native_drag_active);
 
     let webview = WebViewBuilder::with_web_context(&mut web_context)
         .with_background_color((20, 19, 26, 255))
@@ -1121,6 +1199,10 @@ fn main() -> wry::Result<()> {
             let _ = ipc_proxy.send_event(UserEvent::RpcRequest(msg.body().to_string()));
         })
         .with_drag_drop_handler(move |ev| {
+            // Suppress self-drop overlay while dragging files OUT of Rika via Windows OLE
+            if dnd_self_flag.load(Ordering::SeqCst) {
+                return true;
+            }
             match ev {
                 DragDropEvent::Enter { paths, position } => {
                     let ps = paths
@@ -1227,6 +1309,86 @@ fn main() -> wry::Result<()> {
                 let payload = json!({ "kind": kind, "paths": paths, "x": x, "y": y }).to_string();
                 let script = format!("window.__rikaOsDrop && window.__rikaOsDrop({payload});");
                 let _ = webview.evaluate_script(&script);
+            }
+            Event::UserEvent(UserEvent::ArmExternalDrag { paths }) => {
+                let my_gen = drag_watch_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                if !paths.is_empty() {
+                    #[cfg(target_os = "windows")]
+                    {
+                        use tao::platform::windows::WindowExtWindows;
+                        let rika_hwnd = window.hwnd();
+                        let watch_gen = Arc::clone(&drag_watch_gen);
+                        let watch_proxy = proxy.clone();
+                        thread::spawn(move || {
+                            let started = Instant::now();
+                            while watch_gen.load(Ordering::SeqCst) == my_gen
+                                && started.elapsed() < Duration::from_secs(30)
+                            {
+                                match win_shell::is_cursor_outside_window(rika_hwnd) {
+                                    None => break,
+                                    Some(true) => {
+                                        // Disarm watcher and trigger native Windows OLE drag immediately!
+                                        if watch_gen
+                                            .compare_exchange(
+                                                my_gen,
+                                                my_gen + 1,
+                                                Ordering::SeqCst,
+                                                Ordering::SeqCst,
+                                            )
+                                            .is_ok()
+                                        {
+                                            let _ = watch_proxy.send_event(
+                                                UserEvent::StartNativeDrag {
+                                                    req_id: None,
+                                                    paths,
+                                                },
+                                            );
+                                        }
+                                        break;
+                                    }
+                                    Some(false) => {
+                                        thread::sleep(Duration::from_millis(16));
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::DisarmExternalDrag) => {
+                drag_watch_gen.fetch_add(1, Ordering::SeqCst);
+            }
+            Event::UserEvent(UserEvent::StartNativeDrag { req_id, paths }) => {
+                drag_watch_gen.fetch_add(1, Ordering::SeqCst);
+                let _ = webview.evaluate_script(
+                    "window.__rikaOnNativeDragStart && window.__rikaOnNativeDragStart();",
+                );
+                #[cfg(target_os = "windows")]
+                let result = {
+                    use tao::platform::windows::WindowExtWindows;
+                    let hwnd = window.hwnd();
+                    native_drag_active.store(true, Ordering::SeqCst);
+                    let res = win_shell::start_native_file_drag(hwnd, &paths);
+                    native_drag_active.store(false, Ordering::SeqCst);
+                    res
+                };
+                #[cfg(not(target_os = "windows"))]
+                let result: Result<win_shell::NativeDragResult, String> =
+                    Err("Native OLE drag is Windows-only".to_string());
+
+                let (ok, payload) = match result {
+                    Ok(v) => (true, json!(v)),
+                    Err(e) => (false, json!(e)),
+                };
+                let end_script = format!(
+                    "window.__rikaOnNativeDragEnd && window.__rikaOnNativeDragEnd({payload});"
+                );
+                let _ = webview.evaluate_script(&end_script);
+                if let Some(id) = req_id {
+                    let msg = json!({ "id": id, "ok": ok, "data": payload }).to_string();
+                    let script = format!("window.__rikaResolve && window.__rikaResolve({msg});");
+                    let _ = webview.evaluate_script(&script);
+                }
             }
             Event::UserEvent(UserEvent::WindowAction(act)) => match act.as_str() {
                 "win_drag" => {

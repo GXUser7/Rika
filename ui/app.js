@@ -41,7 +41,7 @@
       return;
     }
     const cur = currentPath();
-    if (cur === '__SETTINGS__' || cur === '__PC__') {
+    if (cur === '__SETTINGS__' || cur === '__PC__' || cur === '__TRASH__') {
       if (ev.kind === 'drop') {
         overlay.classList.remove('show');
         lastOsDropKey = '';
@@ -96,11 +96,22 @@
   /* =====================================================================
      CONSTANTS: LOGO, M3E ACCENT PRESETS (5x2 WITH WINDOWS), CLEAN SVGS
      ===================================================================== */
-  const RIKA_LOGO_SVG = `<svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
-    <rect x="12" y="18.4" width="48.8" height="31.1" rx="3.4" fill="var(--logo-back)"/>
-    <rect x="9.4" y="20.8" width="48.8" height="31.3" rx="3.6" fill="var(--logo-front)"/>
-    <path d="M12.43 13.59 Q14.05 12.41 15.67 13.59 L22.53 18.57 Q24.15 19.75 23.53 21.65 L20.91 29.71 Q20.29 31.61 18.29 31.61 L9.81 31.61 Q7.81 31.61 7.20 29.71 L4.58 21.65 Q3.96 19.75 5.58 18.57 Z" fill="var(--logo-badge)"/>
+  function makeRikaLogoSvg(maskId = 'rika-logo-cut') {
+    const pentD = 'M14.1 2.7 Q16.2 1.15 18.3 2.7 L27.9 9.7 Q30.0 11.2 29.2 13.7 L25.55 24.95 Q24.75 27.4 22.15 27.4 L10.25 27.4 Q7.65 27.4 6.85 24.95 L3.2 13.7 Q2.4 11.2 4.5 9.7 Z';
+    return `<svg viewBox="0 0 64 52" fill="none" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <mask id="${maskId}">
+        <rect x="0" y="0" width="64" height="52" fill="#fff"/>
+        <path d="${pentD}" fill="#000" stroke="#000" stroke-width="4.6" stroke-linejoin="round"/>
+      </mask>
+    </defs>
+    <g mask="url(#${maskId})">
+      <rect x="12.5" y="9" width="49.5" height="37" rx="7" fill="var(--logo-back)"/>
+      <rect x="8.5" y="13.5" width="49.5" height="37" rx="7" fill="var(--logo-front)"/>
+    </g>
+    <path d="${pentD}" fill="var(--logo-badge)"/>
   </svg>`;
+  }
 
   const ACCENT_PRESETS = [
     { id: 'indigo',   label: 'Индиго',  hue: 272, hex: '#7C8CF8', neutral: false },
@@ -259,10 +270,10 @@
     defaultFmStatus: { is_default: false, registered_command: null, current_exe: '', needs_path_update: false },
 
     // GitHub Releases Auto-Updater live state
-    appVersion: '1.0.0',
+    appVersion: '1.1.0',
     updater: {
       status: 'idle',
-      current_version: '1.0.0',
+      current_version: '1.1.0',
       latest_version: null,
       release_notes: '',
       release_url: 'https://github.com/GXUser7/Rika/releases',
@@ -310,6 +321,7 @@
     folderMiniStats: null,
 
     search: '',
+    searchOpen: false,
     subSearchResults: null,
     subSearchLoading: false,
     settingsSearch: '',
@@ -458,9 +470,19 @@
   function isInSettings() {
     return currentPath() === '__SETTINGS__';
   }
+  function isTrashPath(p) {
+    return Boolean(p && (p === '__TRASH__' || p.startsWith('__TRASH__::')));
+  }
+  function isInTrash() {
+    return currentPath() === '__TRASH__';
+  }
+  function trashIdOf(p) {
+    return String(p || '').replace(/^__TRASH__::/, '');
+  }
 
   function baseNameOf(p, tabForCloud = activeTab()) {
     if (!p || p === '__PC__') return 'Этот компьютер';
+    if (p === '__TRASH__') return 'Корзина';
     if (p === '__SETTINGS__') return 'Настройки';
     if (p === '__RICO_BG__') return 'Пингвин Рико';
     if (isGDrivePath(p)) {
@@ -917,7 +939,7 @@
       return;
     }
 
-    const next = (targetPath === '__PC__' || isGDrivePath(targetPath)) ? targetPath : normPath(targetPath);
+    const next = (targetPath === '__PC__' || targetPath === '__TRASH__' || isGDrivePath(targetPath)) ? targetPath : normPath(targetPath);
 
     if (state.config.one_tab_per_folder) {
       const dup = state.tabs.find(t => t.id !== state.activeTabId && pathEq(t.path, next));
@@ -959,6 +981,7 @@
 
     tab.path = next;
     state.search = '';
+    state.searchOpen = false;
     state.subSearchResults = null;
     state.subSearchLoading = false;
     state.editingPath = false;
@@ -1021,6 +1044,33 @@
       state.listing = null;
       state.loadingDir = false;
       render();
+      return;
+    }
+    if (p === '__TRASH__') {
+      if (!silent) {
+        state.loadingDir = true;
+        render();
+      }
+      try {
+        const entries = await rika('trash_list');
+        if (currentPath() !== '__TRASH__') return;
+        state.listing = {
+          path: '__TRASH__',
+          name: 'Корзина',
+          parent: '__PC__',
+          entries: Array.isArray(entries) ? entries : [],
+          drive_free_bytes: 0,
+          drive_letter: 'Корзина'
+        };
+        state.dirError = null;
+        state.loadingDir = false;
+        render();
+        loadPreviewForSelection();
+      } catch (err) {
+        state.dirError = err.message;
+        state.loadingDir = false;
+        render();
+      }
       return;
     }
     if (isGDrivePath(p)) {
@@ -1116,7 +1166,7 @@
       return;
     }
 
-    if ((!state.config.search_subfolders && cur !== '__PC__') || !q || cur === '__SETTINGS__') {
+    if ((!state.config.search_subfolders && cur !== '__PC__') || !q || cur === '__SETTINGS__' || cur === '__TRASH__') {
       state.subSearchResults = null;
       state.subSearchLoading = false;
       updateFileListOnly();
@@ -1149,7 +1199,7 @@
 
   async function loadDualDir(path) {
     // Guard virtual paths that local read_dir cannot read
-    const safeTarget = (!path || path === '__PC__' || path === '__SETTINGS__' || isGDrivePath(path))
+    const safeTarget = (!path || path === '__PC__' || path === '__SETTINGS__' || path === '__TRASH__' || isGDrivePath(path))
       ? '__PC__'
       : normPath(path);
     state.dualPath = safeTarget;
@@ -1238,13 +1288,17 @@
       state.activeTabId = state.tabs[state.tabs.length - 1].id;
       refreshCurrentDir(false);
     } else {
-      renderTopRibbon();
+      renderTitlebar();
       bindEvents();
     }
   }
 
   async function openEntry(entry) {
     if (!entry) return;
+    if (isTrashPath(entry.path)) {
+      showToast('Сначала восстановите элемент из Корзины, чтобы открыть его');
+      return;
+    }
     if (isGDrivePath(entry.path)) {
       if (entry.is_dir) {
         navigateTo(entry.path, true, entry.name);
@@ -1279,6 +1333,79 @@
     }
   }
 
+  async function doTrashRestore(pathsOverride) {
+    const paths = pathsOverride || [...state.selected];
+    const ids = paths.filter(isTrashPath).map(trashIdOf).filter(Boolean);
+    if (!ids.length) return;
+    try {
+      const res = await rika('trash_restore', { ids });
+      state.selected.clear();
+      showToast(`Восстановлено из Корзины: ${res.restored || ids.length}`);
+      await refreshCurrentDir(true);
+    } catch (err) { showToast(err.message); }
+  }
+
+  async function doTrashPurge(pathsOverride) {
+    const paths = pathsOverride || [...state.selected];
+    const ids = paths.filter(isTrashPath).map(trashIdOf).filter(Boolean);
+    if (!ids.length) return;
+    openModal(`
+      <div class="simple-modal">
+        <div class="modal-head">
+          <h3>Удалить навсегда?</h3>
+          <button class="pill-btn icon sm sl" id="mClose">${ICONS.close}</button>
+        </div>
+        <div style="font-size:13px;color:var(--on-surface-variant)">
+          Выбранные элементы (${ids.length}) будут безвозвратно удалены с диска. Это действие нельзя отменить.
+        </div>
+        <div class="modal-footer">
+          <button class="pill-btn sm sl" id="tpCancel">Отмена</button>
+          <button class="pill-btn sm danger sl" id="tpOk">${ICONS.trash} Удалить навсегда</button>
+        </div>
+      </div>`);
+    document.getElementById('mClose').onclick = closeModal;
+    document.getElementById('tpCancel').onclick = closeModal;
+    document.getElementById('tpOk').onclick = async () => {
+      closeModal();
+      try {
+        const res = await rika('trash_purge', { ids });
+        state.selected.clear();
+        showToast(`Удалено навсегда: ${res.purged || ids.length}`);
+        await refreshCurrentDir(true);
+      } catch (err) { showToast(err.message); }
+    };
+  }
+
+  async function doTrashEmpty() {
+    const total = state.listing?.entries?.length || 0;
+    if (!total) { showToast('Корзина уже пуста'); return; }
+    openModal(`
+      <div class="simple-modal">
+        <div class="modal-head">
+          <h3>Очистить Корзину?</h3>
+          <button class="pill-btn icon sm sl" id="mClose">${ICONS.close}</button>
+        </div>
+        <div style="font-size:13px;color:var(--on-surface-variant)">
+          Все элементы в Корзине (${total}) будут удалены безвозвратно.
+        </div>
+        <div class="modal-footer">
+          <button class="pill-btn sm sl" id="teCancel">Отмена</button>
+          <button class="pill-btn sm danger sl" id="teOk">${ICONS.trash} Очистить всё</button>
+        </div>
+      </div>`);
+    document.getElementById('mClose').onclick = closeModal;
+    document.getElementById('teCancel').onclick = closeModal;
+    document.getElementById('teOk').onclick = async () => {
+      closeModal();
+      try {
+        const res = await rika('trash_empty');
+        state.selected.clear();
+        showToast(`Корзина очищена (удалено: ${res.purged || total})`);
+        await refreshCurrentDir(true);
+      } catch (err) { showToast(err.message); }
+    };
+  }
+
   /* =====================================================================
      LIVE PREVIEW LOADER (GUARDS VIRTUAL __GDRIVE__ PATHS!)
      ===================================================================== */
@@ -1291,6 +1418,27 @@
     if (sel.length === 1) {
       const item = entries.find(e => e.path === sel[0]);
       if (!item) return;
+
+      // Recycle Bin items: show clean deleted-item metadata panel
+      if (isTrashPath(item.path)) {
+        state.previewPath = item.path;
+        state.previewLoading = false;
+        state.folderMiniStats = null;
+        state.previewData = {
+          path: item.path,
+          trash_id: item.trash_id || trashIdOf(item.path),
+          original_parent: item.original_parent || '',
+          name: item.name,
+          ext: item.ext || '',
+          is_dir: item.is_dir,
+          mode: 'trash',
+          size: item.size || 0,
+          modified_str: formatDateMs(item.modified_ms, item.modified_str),
+          encoding: 'Корзина Windows'
+        };
+        renderRightPaneOnly();
+        return;
+      }
 
       // Cloud items: show clean cloud metadata panel without calling local Windows Rust ops
       if (isGDrivePath(item.path)) {
@@ -1374,6 +1522,10 @@
   async function doClipboardCopy(isCut, pathsOverride) {
     const paths = pathsOverride || [...state.selected];
     if (!paths.length) return;
+    if (isInTrash() || paths.some(isTrashPath)) {
+      showToast('Восстановите элемент из Корзины, чтобы копировать или переносить его');
+      return;
+    }
     if (isInGDrive() || paths.some(isGDrivePath)) {
       showToast('Буфер Windows недоступен для облака — перетащите элемент или нажмите «Скачать»');
       return;
@@ -1424,6 +1576,10 @@
   async function doDelete(pathsOverride) {
     const paths = pathsOverride || [...state.selected];
     if (!paths.length) return;
+    if (isInTrash() || paths.every(isTrashPath)) {
+      await doTrashPurge(paths);
+      return;
+    }
     const isCloud = isInGDrive() || paths.every(isGDrivePath);
     const exec = async () => {
       try {
@@ -1510,10 +1666,11 @@
   }
 
   function addToShelf(entries) {
+    if (isInTrash()) { showToast('Сначала восстановите файлы из Корзины'); return; }
     if (isInGDrive()) { showToast('Полка работает для локальных файлов'); return; }
     let added = 0;
     for (const e of entries) {
-      if (isGDrivePath(e.path)) continue;
+      if (isGDrivePath(e.path) || isTrashPath(e.path)) continue;
       if (!state.shelf.some(s => pathEq(s.path, e.path))) {
         state.shelf.push({ path: e.path, name: e.name, is_dir: e.is_dir });
         added++;
@@ -1524,7 +1681,7 @@
   }
 
   function openNewFolderModal(parentDir = currentPath()) {
-    if (!parentDir || parentDir === '__PC__' || parentDir === '__SETTINGS__') { showToast('Откройте диск или папку'); return; }
+    if (!parentDir || parentDir === '__PC__' || parentDir === '__TRASH__' || parentDir === '__SETTINGS__') { showToast('Откройте диск или папку'); return; }
     openModal(`
       <div class="simple-modal">
         <h3>Новая папка</h3>
@@ -2388,6 +2545,47 @@
     const curDir = currentPath();
     const cfg = state.config;
 
+    // Recycle Bin Context Menu
+    if (isInTrash()) {
+      const selTrash = state.selected.size > 0 && entry && state.selected.has(entry.path)
+        ? [...state.selected]
+        : (entry ? [entry.path] : []);
+      if (entry) {
+        menu.innerHTML = `
+          <div class="ctx-island">
+            <div class="ctx-target-head">${iconForEntry(entry).svg} <span>${escapeHtml(entry.name)}</span></div>
+            <button class="ctx-item accent sl" data-ctx="trash-restore">${ICONS.refresh} <span>Восстановить${selTrash.length > 1 ? ` (${selTrash.length})` : ''}</span></button>
+            ${entry.original_parent ? `<button class="ctx-item sl" data-ctx="trash-orig">${ICONS.folderOpen} <span>Открыть исходную папку</span></button>` : ''}
+            <button class="ctx-item sl" style="color:var(--danger)" data-ctx="trash-purge">${ICONS.trash} <span>Удалить навсегда</span></button>
+          </div>
+          <div class="ctx-island">
+            <button class="ctx-item sl" style="color:var(--danger)" data-ctx="trash-empty">${ICONS.trash} <span>Очистить всю Корзину</span></button>
+          </div>`;
+      } else {
+        menu.innerHTML = `
+          <div class="ctx-island">
+            <button class="ctx-item accent sl" data-ctx="trash-restore-all">${ICONS.refresh} <span>Восстановить всё</span></button>
+            <button class="ctx-item sl" data-ctx="refresh">${ICONS.refresh} <span>Обновить (F5)</span></button>
+            <button class="ctx-item sl" style="color:var(--danger)" data-ctx="trash-empty">${ICONS.trash} <span>Очистить Корзину</span></button>
+          </div>`;
+      }
+      menu.classList.add('open');
+      positionContextMenu(menu, x, y);
+      menu.querySelectorAll('[data-ctx]').forEach(btn => {
+        btn.onclick = async () => {
+          const a = btn.dataset.ctx;
+          hideContextMenu();
+          if (a === 'trash-restore') await doTrashRestore(selTrash);
+          else if (a === 'trash-restore-all') await doTrashRestore((state.listing?.entries || []).map(e => e.path));
+          else if (a === 'trash-orig' && entry?.original_parent) navigateTo(entry.original_parent);
+          else if (a === 'trash-purge') await doTrashPurge(selTrash);
+          else if (a === 'trash-empty') await doTrashEmpty();
+          else if (a === 'refresh') refreshCurrentDir(false);
+        };
+      });
+      return;
+    }
+
     // Cloud Google Drive Context Menu
     if (isGDrivePath(curDir)) {
       if (entry) {
@@ -2609,7 +2807,7 @@
         else if (a === 'props-dir') openPropertiesDialog(curDir);
         else if (a === 'show-win') rika('show_in_explorer', { path: entry.path });
         else if (a === 'show-dir') rika('open_item', { path: curDir });
-        else if (a === 'search-in') { await navigateTo(entry.path); setTimeout(() => document.getElementById('rikaSearchInput')?.focus(), 50); }
+        else if (a === 'search-in') { await navigateTo(entry.path); setTimeout(() => openTopSearch(true), 40); }
         else if (a === 'dup') {
           try {
             const res = await rika('duplicate_items', { paths: activePaths });
@@ -2855,7 +3053,7 @@
     const cfg = state.config;
     const u = state.updater || {};
     const status = u.status || 'idle';
-    const curVer = u.current_version || state.appVersion || '1.0.0';
+    const curVer = u.current_version || state.appVersion || '1.1.0';
     const latVer = u.latest_version || '';
     const pct = Math.max(0, Math.min(100, Math.round(Number(u.percent) || 0)));
 
@@ -3596,7 +3794,7 @@
       <div class="st-inner">
         <h1 class="st-page-title">О программе</h1>
         <div class="about-hero">
-          <div class="about-logo" id="aboutRikaLogo" title="Rika">${RIKA_LOGO_SVG}</div>
+          <div class="about-logo" id="aboutRikaLogo" title="Rika">${makeRikaLogoSvg('rika-cut-about')}</div>
           <div class="about-info">
             <h2>Rika</h2>
             <p>Быстрый и выразительный проводник для Windows на Rust · Material 3 Expressive</p>
@@ -3672,6 +3870,12 @@
         ...activeGDriveCrumbs().map(c => ({ label: c.name, path: `__GDRIVE__/${c.id}`, isRoot: false }))
       ];
     }
+    if (p === '__TRASH__') {
+      return [
+        { label: 'Этот ПК', path: '__PC__', isRoot: true },
+        { label: 'Корзина', path: '__TRASH__', isRoot: false }
+      ];
+    }
     const out = [{ label: 'Этот ПК', path: '__PC__', isRoot: true }];
     if (!p || p === '__PC__') return out;
     const parts = p.split('\\').filter(Boolean);
@@ -3683,75 +3887,124 @@
     return out;
   }
 
+  function hasActiveSearchQuery() {
+    return isInSettings() ? Boolean(state.settingsSearch.trim()) : Boolean(state.search.trim());
+  }
+
+  function isSearchExpanded() {
+    return Boolean(state.searchOpen || hasActiveSearchQuery());
+  }
+
+  function openTopSearch(selectAll = false) {
+    state.searchOpen = true;
+    const box = document.getElementById('topSearchMorph');
+    const si = document.getElementById('rikaSearchInput');
+    if (box && si) {
+      box.classList.add('open');
+      box.title = '';
+      setTimeout(() => {
+        si.focus();
+        if (selectAll) si.select();
+      }, 20);
+      return;
+    }
+    renderTitlebar();
+    bindEvents();
+    const si2 = document.getElementById('rikaSearchInput');
+    if (si2) {
+      si2.focus();
+      if (selectAll) si2.select();
+    }
+  }
+
+  function collapseTopSearch(clearQuery = false) {
+    const si = document.getElementById('rikaSearchInput');
+    const sclear = document.getElementById('searchClearBtn');
+    if (clearQuery) {
+      if (isInSettings()) {
+        state.settingsSearch = '';
+        if (si) si.value = '';
+        const stBody = document.getElementById('settingsMainBody');
+        if (stBody) { stBody.innerHTML = renderSettingsMainHtml(); bindSettingsEvents(); }
+        document.querySelectorAll('.st-nav-item').forEach(btn => {
+          btn.classList.toggle('active', btn.dataset.stSec === state.settingsSection);
+        });
+      } else {
+        clearTimeout(subSearchTimer);
+        state.search = '';
+        state.subSearchResults = null;
+        state.subSearchLoading = false;
+        if (si) si.value = '';
+        updateFileListOnly();
+      }
+    }
+    if (hasActiveSearchQuery()) return;
+    state.searchOpen = false;
+    const box = document.getElementById('topSearchMorph');
+    if (box) {
+      box.classList.remove('open');
+      box.title = 'Поиск (Ctrl+F)';
+    }
+    if (sclear) sclear.title = 'Свернуть поиск (Esc)';
+    if (si && document.activeElement === si) si.blur();
+  }
+
+  /* =====================================================================
+     ROW 1: TITLEBAR — LOGO + SIDEBAR TOGGLE + TABS + DRAG ZONE + MORPH SEARCH + CAPTIONS
+     ===================================================================== */
   function renderTitlebar() {
     const tb = document.getElementById('winTitlebar');
     const cur = currentPath();
     const inSet = isInSettings();
-    tb.classList.toggle('no-sidebar', Boolean(state.config.sidebar_collapsed && !inSet));
-    const allCrumbs = buildCrumbs(cur);
-    const truncated = allCrumbs.length > 4;
-    const visibleCrumbs = truncated ? allCrumbs.slice(-3) : allCrumbs;
-    const pinned = !inSet && cur !== '__PC__' && !isGDrivePath(cur) && isPinned(cur);
+    const sbOpen = !state.config.sidebar_collapsed || inSet;
     const searchVal = inSet ? state.settingsSearch : state.search;
+    const searchExpanded = isSearchExpanded();
     const searchPh = inSet
       ? 'Поиск по настройкам…'
-      : (cur === '__PC__' ? 'Поиск на этом ПК…' : `Поиск в ${baseNameOf(cur)}…`);
+      : (cur === '__PC__' ? 'Поиск на этом ПК…' : (cur === '__TRASH__' ? 'Поиск в Корзине…' : `Поиск в ${baseNameOf(cur)}…`));
     const scopeLabel = inSet
       ? 'Настройки'
-      : (cur === '__PC__' ? 'Этот ПК' : baseNameOf(cur));
-    const scopeIcon = inSet ? ICONS.settings : (isGDrivePath(cur) ? ICONS.gdrive : (cur === '__PC__' ? ICONS.pc : ICONS.folder));
+      : (cur === '__PC__' ? 'Этот ПК' : (cur === '__TRASH__' ? 'Корзина' : baseNameOf(cur)));
+    const scopeIcon = inSet ? ICONS.settings : (isGDrivePath(cur) ? ICONS.gdrive : (cur === '__PC__' ? ICONS.pc : (cur === '__TRASH__' ? ICONS.trash : ICONS.folder)));
 
     tb.innerHTML = `
-      <div class="tb-left-col" data-drag-zone="1">
-        <button class="win-app-id sl" id="logoHomeBtn" title="Этот компьютер">
-          <div class="win-logo">${RIKA_LOGO_SVG}</div>
-          <span class="win-app-name">Rika</span>
-        </button>
-        <div class="tb-nav-group">
-          <button class="tb-icon-btn sl" data-act="back" title="Назад (Alt+← / Mouse 4)">${ICONS.back}</button>
-          <button class="tb-icon-btn sl" data-act="forward" title="Вперёд (Alt+→ / Mouse 5)">${ICONS.forward}</button>
-          <button class="tb-icon-btn sl" data-act="up" title="Вверх (Alt+↑)">${ICONS.up}</button>
-          <button class="tb-icon-btn sl" data-act="refresh" title="Обновить (F5)">${ICONS.refresh}</button>
-          <button class="tb-icon-btn sl ${!state.config.sidebar_collapsed ? 'active' : ''}" data-act="toggle-sidebar" title="Показать / скрыть боковую панель">${ICONS.sidebar}</button>
-        </div>
+      <button class="win-app-id sl" id="logoHomeBtn" title="Этот компьютер">
+        <div class="win-logo">${makeRikaLogoSvg('rika-cut-tb')}</div>
+        <span class="win-app-name">Rika</span>
+      </button>
+
+      <button class="tb-icon-btn sb-toggle sl ${sbOpen ? 'active' : ''}" data-act="toggle-sidebar" title="${inSet ? 'Навигация настроек' : (sbOpen ? 'Скрыть боковую панель' : 'Показать боковую панель')}">
+        ${ICONS.sidebar}
+      </button>
+
+      <div class="win-tabs" id="winTabsBar">
+        ${state.tabs.map(t => {
+          const isSet = t.path === '__SETTINGS__';
+          const isPc = t.path === '__PC__';
+          const isTr = t.path === '__TRASH__';
+          const isGd = isGDrivePath(t.path);
+          const ico = isSet ? ICONS.settings : (isGd ? ICONS.gdrive : (isTr ? ICONS.trash : (isPc ? ICONS.home : ICONS.folder)));
+          return `
+            <button class="win-tab sl ${t.id === state.activeTabId ? 'active' : ''} ${isSet ? 'settings-tab' : ''}" data-tab-id="${t.id}" title="${escapeHtml(t.path)}">
+              ${ico}
+              <span class="tab-label">${escapeHtml(baseNameOf(t.path, t))}</span>
+              ${state.tabs.length > 1 ? `<span class="tab-close" data-close-tab="${t.id}">${ICONS.close}</span>` : ''}
+            </button>`;
+        }).join('')}
       </div>
+      <button class="win-tab-add sl" id="addTabBtn" title="Новая вкладка (Ctrl+T)">${ICONS.plus}</button>
 
-      <div class="tb-center-col" data-drag-zone="1">
-        <div class="tb-location-bar">
-          <div class="breadcrumbs-wrap" id="breadcrumbsWrap" title="${inSet ? 'Раздел настроек' : 'Кликните для ввода пути (Ctrl+L)'}">
-            ${state.editingPath && !inSet ? `
-              <input class="path-edit-input" id="pathEditInput" value="${escapeHtml(cur === '__PC__' ? '' : cur)}" placeholder="Введите путь, например C:\\Users или \\\\server\\share" />
-            ` : `
-              <div class="breadcrumbs">
-                ${truncated ? `<button class="crumb-btn sl" data-crumb-path="${escapeHtml(allCrumbs[allCrumbs.length - 4].path)}" title="${escapeHtml(allCrumbs[allCrumbs.length - 4].label)}">…</button><span class="crumb-sep">›</span>` : ''}
-                ${visibleCrumbs.map((c, idx, arr) => `
-                  ${idx > 0 ? '<span class="crumb-sep">›</span>' : ''}
-                  <button class="crumb-btn sl ${idx === arr.length - 1 ? 'current' : ''}" data-crumb-path="${escapeHtml(c.path)}">
-                    ${c.isRoot ? (inSet ? ICONS.settings : ICONS.home) : (c.path === '__GDRIVE__/root' ? ICONS.gdrive : '')}
-                    <span>${escapeHtml(c.label)}</span>
-                  </button>
-                `).join('')}
-              </div>
-            `}
-          </div>
-          ${!inSet && cur !== '__PC__' && !isGDrivePath(cur) ? `
-            <button class="pin-cur-btn sl ${pinned ? 'pinned' : ''}" data-act="pin-cur" title="${pinned ? 'Открепить' : 'В избранное'}">
-              ${pinned ? ICONS.pinFill : ICONS.pin}
-            </button>` : ''}
-        </div>
+      <div class="tb-drag-spacer" data-drag-zone="1"></div>
 
-        <label class="unified-search ${inSet ? 'settings-mode' : ''}">
-          ${ICONS.search}
-          <input type="text" id="rikaSearchInput" placeholder="${escapeHtml(searchPh)}" value="${escapeHtml(searchVal)}" />
-          <button type="button" class="search-clear-btn ${searchVal ? 'visible' : ''}" id="searchClearBtn" title="Очистить">${ICONS.close}</button>
-          ${!inSet && !isGDrivePath(cur) && state.config.search_case_sensitive ? `<button type="button" class="search-case-pill" id="searchCasePill" title="Включён учёт регистра букв — нажмите, чтобы выключить">Aa</button>` : ''}
-          <button type="button" class="search-scope-pill" id="searchScopeBtn" title="${inSet ? 'Режим поиска по настройкам' : (isGDrivePath(cur) ? 'Поиск на Google Диске' : (cur === '__PC__' ? 'Поиск по всему ПК' : (state.config.search_subfolders ? 'Поиск с подпапками (нажмите чтобы переключить)' : 'Поиск в текущей папке (нажмите для поиска в подпапках)')))}">
-            ${scopeIcon}
-            <span>${escapeHtml(scopeLabel)}${!inSet && !isGDrivePath(cur) && (state.config.search_subfolders || cur === '__PC__') ? ' +' : ''}</span>
-          </button>
-        </label>
-
-        <div class="tb-drag-spacer" data-drag-zone="1"></div>
+      <div class="top-search-morph ${searchExpanded ? 'open' : ''} ${inSet ? 'settings-mode' : ''}" id="topSearchMorph" title="${searchExpanded ? '' : 'Поиск (Ctrl+F)'}">
+        <span class="ts-ico">${ICONS.search}</span>
+        <input type="text" class="ts-input" id="rikaSearchInput" placeholder="${escapeHtml(searchPh)}" value="${escapeHtml(searchVal)}" />
+        <button type="button" class="search-clear-btn" id="searchClearBtn" title="${searchVal ? 'Очистить поиск (Esc)' : 'Свернуть поиск (Esc)'}">${ICONS.close}</button>
+        ${!inSet && !isGDrivePath(cur) && state.config.search_case_sensitive ? `<button type="button" class="search-case-pill" id="searchCasePill" title="Включён учёт регистра букв — нажмите, чтобы выключить">Aa</button>` : ''}
+        <button type="button" class="search-scope-pill" id="searchScopeBtn" title="${inSet ? 'Режим поиска по настройкам' : (isGDrivePath(cur) ? 'Поиск на Google Диске' : (cur === '__TRASH__' ? 'Поиск в Корзине' : (cur === '__PC__' ? 'Поиск по всему ПК' : (state.config.search_subfolders ? 'Поиск с подпапками (нажмите чтобы переключить)' : 'Поиск в текущей папке (нажмите для поиска в подпапках)'))))}">
+          ${scopeIcon}
+          <span>${escapeHtml(scopeLabel)}${!inSet && !isGDrivePath(cur) && cur !== '__TRASH__' && (state.config.search_subfolders || cur === '__PC__') ? ' +' : ''}</span>
+        </button>
       </div>
 
       <div class="win-caption-btns">
@@ -3771,41 +4024,62 @@
 
     tb.onmousedown = e => {
       if (e.button !== 0 || e.detail !== 1) return;
-      if (e.target.closest('button, input, label, select, .breadcrumbs-wrap')) return;
+      if (e.target.closest('button, input, label, select, .top-search-morph, .win-tab')) return;
       rika('win_drag');
     };
     tb.ondblclick = e => {
-      if (e.target.closest('button, input, label, select, .breadcrumbs-wrap')) return;
+      if (e.target.closest('button, input, label, select, .top-search-morph, .win-tab')) return;
       rika('win_maximize');
     };
   }
 
   /* =====================================================================
-     ROW 2: TABS BAR + COMPACT M3E VIEW/SORT TOOLBAR
+     ROW 2: FULL-WIDTH ADDRESS CAPSULE + COMPACT M3E VIEW/SORT TOOLBAR
      ===================================================================== */
   function renderTopRibbon() {
     const cfg = state.config;
+    const cur = currentPath();
+    const tab = activeTab();
     const inSet = isInSettings();
+    const allCrumbs = buildCrumbs(cur);
+    const pinned = !inSet && cur !== '__PC__' && cur !== '__TRASH__' && !isGDrivePath(cur) && isPinned(cur);
+    const canBack = inSet || Boolean(tab && tab.historyIdx > 0) || (cur !== '__PC__' && cur !== '__SETTINGS__');
+    const canForward = !inSet && Boolean(tab && tab.historyIdx < tab.history.length - 1);
+    const canUp = !inSet && cur !== '__PC__';
     const groupOn = cfg.smart_folder_split || cfg.group_by_date;
     const curView = state.activeViewMode || cfg.view_mode || 'list';
     const curSortBy = state.activeSortBy || cfg.sort_by || 'name';
     const curSortAsc = state.activeSortAsc !== false;
 
     document.getElementById('topRibbon').innerHTML = `
-      <div class="win-tabs">
-        ${state.tabs.map(t => {
-          const isSet = t.path === '__SETTINGS__';
-          const isPc = t.path === '__PC__';
-          const isGd = isGDrivePath(t.path);
-          const ico = isSet ? ICONS.settings : (isGd ? ICONS.gdrive : (isPc ? ICONS.home : ICONS.folder));
-          return `
-            <button class="win-tab sl ${t.id === state.activeTabId ? 'active' : ''} ${isSet ? 'settings-tab' : ''}" data-tab-id="${t.id}" title="${escapeHtml(t.path)}">
-              ${ico}
-              <span class="tab-label">${escapeHtml(baseNameOf(t.path, t))}</span>
-              ${state.tabs.length > 1 ? `<span class="tab-close" data-close-tab="${t.id}">${ICONS.close}</span>` : ''}
-            </button>`;
-        }).join('')}
-        <button class="win-tab-add sl" id="addTabBtn" title="Новая вкладка (Ctrl+T)">${ICONS.plus}</button>
+      <div class="addr-capsule">
+        <button class="tb-icon-btn sl ${canBack ? '' : 'disabled'}" data-act="back" title="Назад (Alt+← / Mouse 4)">${ICONS.back}</button>
+        <button class="tb-icon-btn sl ${canForward ? '' : 'disabled'}" data-act="forward" title="Вперёд (Alt+→ / Mouse 5)">${ICONS.forward}</button>
+        <button class="tb-icon-btn sl ${canUp ? '' : 'disabled'}" data-act="up" title="Вверх (Alt+↑)">${ICONS.up}</button>
+        <span class="cap-sep"></span>
+
+        <div class="breadcrumbs-wrap" id="breadcrumbsWrap" title="${inSet ? 'Раздел настроек' : 'Кликните для ввода пути (Ctrl+L)'}">
+          ${state.editingPath && !inSet ? `
+            <input class="path-edit-input" id="pathEditInput" value="${escapeHtml(cur === '__PC__' || cur === '__TRASH__' ? '' : cur)}" placeholder="Введите путь, например C:\\Users или \\\\server\\share" />
+          ` : `
+            <div class="breadcrumbs" id="breadcrumbsTrack">
+              ${allCrumbs.map((c, idx, arr) => `
+                ${idx > 0 ? '<span class="crumb-sep">›</span>' : ''}
+                <button class="crumb-btn sl ${idx === arr.length - 1 ? 'current' : ''}" data-crumb-path="${escapeHtml(c.path)}">
+                  ${c.isRoot ? (inSet ? ICONS.settings : ICONS.home) : (c.path === '__GDRIVE__/root' ? ICONS.gdrive : (c.path === '__TRASH__' ? ICONS.trash : ''))}
+                  <span>${escapeHtml(c.label)}</span>
+                </button>
+              `).join('')}
+            </div>
+          `}
+        </div>
+
+        <span class="cap-sep"></span>
+        <button class="tb-icon-btn sl" data-act="refresh" title="Обновить (F5)">${ICONS.refresh}</button>
+        ${!inSet && cur !== '__PC__' && cur !== '__TRASH__' && !isGDrivePath(cur) ? `
+          <button class="pin-cur-btn sl ${pinned ? 'pinned' : ''}" data-act="pin-cur" title="${pinned ? 'Открепить из избранного' : 'Закрепить в избранном'}">
+            ${pinned ? ICONS.pinFill : ICONS.pin}
+          </button>` : ''}
       </div>
 
       <div class="ribbon-tools">
@@ -3856,6 +4130,16 @@
         `}
       </div>
     `;
+
+    const track = document.getElementById('breadcrumbsTrack');
+    if (track) {
+      track.scrollLeft = track.scrollWidth;
+      track.onwheel = e => {
+        if (track.scrollWidth <= track.clientWidth) return;
+        e.preventDefault();
+        track.scrollLeft += (e.deltaY || e.deltaX);
+      };
+    }
   }
 
   /* =====================================================================
@@ -4003,7 +4287,7 @@
                     ${iconForSysKey(sf.key).svg}
                     <span class="nr-label">${escapeHtml(sf.label)}</span>
                   </button>`).join('')}
-                ${cfg.show_recycle_bin ? `<button class="nav-row sl" id="openRecycleBtn">${ICONS.trash}<span class="nr-label">Корзина</span></button>` : ''}
+                ${cfg.show_recycle_bin ? `<button class="nav-row sl ${cur === '__TRASH__' ? 'active' : ''}" data-goto="__TRASH__">${ICONS.trash}<span class="nr-label">Корзина</span></button>` : ''}
               </div>
             </div>
 
@@ -4093,7 +4377,7 @@
           </div>
 
           ${cfg.show_recycle_bin ? `
-            <button class="nav-row sl" id="openRecycleBtn">
+            <button class="nav-row sl ${cur === '__TRASH__' ? 'active' : ''}" data-goto="__TRASH__">
               ${ICONS.trash}
               <span class="nr-label">Корзина</span>
             </button>` : ''}
@@ -4248,17 +4532,37 @@
     }
 
     const items = getVisibleEntries();
+    const trashBannerHtml = isInTrash() ? (() => {
+      const allTrash = state.listing?.entries || [];
+      const totalSize = allTrash.reduce((s, e) => s + (e.is_dir ? 0 : (e.size || 0)), 0);
+      return `
+        <div class="trash-banner">
+          <div class="trash-banner-left">
+            <span class="trash-banner-ico">${ICONS.trash}</span>
+            <div>
+              <div class="trash-banner-title">Корзина Windows</div>
+              <div class="trash-banner-sub num">${allTrash.length ? `Элементов: ${allTrash.length}${totalSize > 0 ? ` · ${formatSize(totalSize)}` : ''}` : 'Корзина пуста'}</div>
+            </div>
+          </div>
+          ${allTrash.length ? `
+            <div class="trash-banner-actions">
+              <button class="pill-btn sm tonal sl" id="trashRestoreAllBtn">${ICONS.refresh} Восстановить всё</button>
+              <button class="pill-btn sm danger sl" id="trashEmptyBtn">${ICONS.trash} Очистить корзину</button>
+            </div>` : ''}
+        </div>`;
+    })() : '';
+
     if (!items.length) {
       const qTrim = state.search.trim();
       if (qTrim) {
         const csOn = Boolean(state.config.search_case_sensitive && !isInGDrive());
-        const subOff = !state.config.search_subfolders && cur !== '__PC__' && !isInGDrive();
+        const subOff = !state.config.search_subfolders && cur !== '__PC__' && cur !== '__TRASH__' && !isInGDrive();
         const hint = csOn
           ? 'Включён учёт регистра (Aa) — заглавные и строчные буквы различаются.'
           : (subOff
             ? 'Поиск выполняется только в текущей папке. Можно включить поиск во вложенных папках.'
             : `По запросу «${qTrim}» ничего не найдено.`);
-        return `<div style="padding:64px 20px;text-align:center;color:var(--on-surface-variant)">
+        return `${trashBannerHtml}<div style="padding:64px 20px;text-align:center;color:var(--on-surface-variant)">
           <div style="font-family:var(--font-display);font-size:15px;font-weight:700;color:var(--on-surface);margin-bottom:6px">Совпадений нет</div>
           <div style="font-size:12.5px">${escapeHtml(hint)}</div>
           <div class="search-empty-actions">
@@ -4266,6 +4570,12 @@
             ${subOff ? `<button class="pill-btn sm tonal sl" id="emptyEnableSubBtn">Искать во вложенных папках</button>` : ''}
             <button class="pill-btn sm sl" id="emptyClearSearchBtn">Очистить поиск</button>
           </div>
+        </div>`;
+      }
+      if (isInTrash()) {
+        return `${trashBannerHtml}<div style="padding:56px 20px;text-align:center;color:var(--on-surface-variant)">
+          <div style="font-family:var(--font-display);font-size:15px;font-weight:700;color:var(--on-surface);margin-bottom:5px">Корзина пуста</div>
+          <div style="font-size:12.5px">Удалённые файлы и папки будут отображаться здесь — их можно восстановить или удалить навсегда.</div>
         </div>`;
       }
       return `<div style="padding:64px 20px;text-align:center;color:var(--on-surface-variant)">
@@ -4287,7 +4597,7 @@
           const sel = state.selected.has(item.path);
           const isCut = state.cutPaths.has(item.path);
           const visual = cfg.show_thumbnails && !isGDrivePath(item.path) && item.kind === 'image' && item.size < 12 * 1024 * 1024
-            ? `<img src="${localFileUrl(item.path)}" loading="lazy" alt="">`
+            ? `<img src="${localFileUrl(item.path)}" loading="lazy" draggable="false" alt="">`
             : ic.svg;
           return `
             <div class="file-tile sl ${sel ? 'selected' : ''} ${isCut ? 'cut' : ''}" data-entry-path="${escapeHtml(item.path)}">
@@ -4323,7 +4633,9 @@
         const nSel = idx < list.length - 1 && state.selected.has(list[idx + 1].path);
         const selPos = sel ? (pSel && nSel ? 'sel-mid' : (!pSel && nSel ? 'sel-top' : (pSel && !nSel ? 'sel-bot' : ''))) : '';
         let searchLoc = '';
-        if (isDeepSearch && item.path) {
+        if (isTrashPath(item.path) && item.original_parent) {
+          searchLoc = item.original_parent;
+        } else if (isDeepSearch && item.path) {
           const par = parentOf(item.path);
           if (par && par.toLowerCase() !== curLower) {
             if (cur !== '__PC__' && par.toLowerCase().startsWith(curLower)) {
@@ -4379,10 +4691,11 @@
       if (dirs.length) groups.push({ key: 'grp-dirs', label: 'Папки', items: dirs });
       if (files.length) groups.push({ key: 'grp-files', label: 'Файлы', items: files });
     } else {
-      return `${colsHead}${renderBlock(items)}`;
+      return `${trashBannerHtml}${colsHead}${renderBlock(items)}`;
     }
 
     return `
+      ${trashBannerHtml}
       ${colsHead}
       ${groups.map(g => {
         const col = state.collapsedGroups.has(g.key);
@@ -4405,6 +4718,24 @@
     if (currentPath() === '__PC__' && !searching) return '';
     const entries = getVisibleEntries();
     const selEntries = entries.filter(e => state.selected.has(e.path));
+
+    if (isInTrash()) {
+      if (selEntries.length > 0) {
+        const totalBytes = selEntries.reduce((s, x) => s + (x.is_dir ? 0 : x.size), 0);
+        return `
+          <div class="floating-dock selection-mode">
+            <div class="dock-sel-meta num">
+              <span>${selEntries.length}</span>
+              ${totalBytes > 0 ? `<span class="dock-sel-size">${formatSize(totalBytes)}</span>` : ''}
+            </div>
+            <div class="dock-sep"></div>
+            <button class="pill-btn sm primary sl" data-act="trash-restore">${ICONS.refresh} Восстановить</button>
+            <button class="pill-btn sm danger sl" data-act="trash-purge">${ICONS.trash} Удалить навсегда</button>
+            <button class="pill-btn icon sm sl" data-act="clear-sel" title="Снять выделение">${ICONS.close}</button>
+          </div>`;
+      }
+      return '';
+    }
 
     if (isInGDrive()) {
       if (selEntries.length > 0) {
@@ -4475,11 +4806,11 @@
             </div>
             <button class="pill-btn icon sm sl" data-rmode="hidden" title="Скрыть">${ICONS.close}</button>
           </div>
-          <div style="flex:1;overflow-y:auto;padding:8px;display:flex;flex-direction:column;gap:3px">
-            ${list.slice(0, 200).map(c => {
+          <div class="dual-list">
+            ${list.slice(0, 500).map(c => {
               const ic = iconForEntry(c);
               return `
-                <div class="compact-item sl" style="background:var(--surface-container)" data-dual-open="${escapeHtml(c.path)}" data-dual-isdir="${c.is_dir ? '1' : '0'}">
+                <div class="compact-item sl" data-dual-open="${escapeHtml(c.path)}" data-dual-isdir="${c.is_dir ? '1' : '0'}">
                   <div class="f-icon-box ${ic.cls}">${ic.svg}</div>
                   <span class="c-name">${escapeHtml(c.name)}</span>
                   <span class="c-size num">${c.is_dir ? '' : formatSize(c.size)}</span>
@@ -4502,6 +4833,34 @@
     }
 
     const prev = state.previewData;
+    if (prev && prev.mode === 'trash') {
+      const ic = iconForEntry({ is_dir: prev.is_dir, kind: 'doc', ext: prev.ext });
+      return `
+        <aside class="right-pane" id="rightPane">
+          <div class="preview-head">
+            <div class="f-icon-box ${ic.cls}">${prev.is_dir ? ICONS.folder : ic.svg}</div>
+            <div class="preview-title-wrap">
+              <div class="preview-title" title="${escapeHtml(prev.name)}">${escapeHtml(prev.name)}</div>
+              <div class="preview-sub num">${prev.is_dir ? 'Удалённая папка' : formatSize(prev.size)}</div>
+            </div>
+            <button class="pill-btn icon sm sl" data-rmode="hidden" title="Скрыть">${ICONS.close}</button>
+          </div>
+          <div class="preview-meta-row num">
+            <span class="meta-pill">Корзина</span>
+            ${prev.ext ? `<span class="meta-pill">${escapeHtml(prev.ext.toUpperCase())}</span>` : ''}
+            ${prev.modified_str ? `<span class="meta-pill">Удалён: ${escapeHtml(prev.modified_str)}</span>` : ''}
+          </div>
+          <div class="preview-folder-box">
+            <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;color:var(--on-surface-variant)">Исходное расположение</div>
+            <div style="font-size:12px;color:var(--on-surface);word-break:break-all;font-family:var(--font-mono);background:var(--surface-container);padding:10px 12px;border-radius:12px;user-select:text">${escapeHtml(prev.original_parent || 'Неизвестно')}</div>
+          </div>
+          <div class="preview-actions">
+            <button class="pill-btn sm primary sl" style="flex:1;justify-content:center" data-act="trash-restore-prev">${ICONS.refresh} Восстановить</button>
+            <button class="pill-btn icon sm danger sl" data-act="trash-purge-prev" title="Удалить навсегда">${ICONS.trash}</button>
+          </div>
+        </aside>`;
+    }
+
     if (prev && prev.mode === 'cloud') {
       const ic = iconForEntry({ is_dir: prev.is_dir, kind: 'doc', ext: prev.ext });
       return `
@@ -4550,7 +4909,7 @@
           </div>
           ${prev.mode === 'image' ? `
             <div class="preview-folder-box">
-              <div class="preview-img-box"><img src="${localFileUrl(prev.path)}" alt=""></div>
+              <div class="preview-img-box"><img src="${localFileUrl(prev.path)}" draggable="false" alt=""></div>
             </div>
           ` : prev.mode === 'text' ? `
             <div class="preview-code-wrap">${highlightCode(prev.content, prev.ext)}</div>
@@ -4720,9 +5079,14 @@
 
     const rightText = cur === '__PC__'
       ? `${state.drives.length} дисков · ${allCloudDrives(false).length + (state.gdriveStatus?.connected ? 1 : 0)} облаков`
-      : (state.listing?.drive_free_bytes != null
-          ? `${formatSize(state.listing.drive_free_bytes)} свободно на ${escapeHtml(state.listing.drive_letter)}`
-          : '');
+      : cur === '__TRASH__'
+        ? (() => {
+            const trashBytes = (state.listing?.entries || []).reduce((acc, e) => acc + (e.size || 0), 0);
+            return total > 0 ? `В Корзине: ${formatSize(trashBytes)}` : 'Корзина пуста';
+          })()
+        : (state.listing?.drive_free_bytes != null
+            ? `${formatSize(state.listing.drive_free_bytes)} свободно на ${escapeHtml(state.listing.drive_letter)}`
+            : '');
 
     document.getElementById('winStatusbar').innerHTML = `
       <div class="status-left num">
@@ -4766,6 +5130,8 @@
         else if (a === 'props-focus') openPropertiesDialog(state.previewPath || currentPath());
         else if (a === 'gd-dl-prev' && state.previewData) downloadGDriveEntry(state.previewData, null);
         else if (a === 'gd-web-prev' && state.previewData?.web_view_link) rika('open_url', { url: state.previewData.web_view_link });
+        else if (a === 'trash-restore-prev' && state.previewData) doTrashRestore([state.previewData.path]);
+        else if (a === 'trash-purge-prev' && state.previewData) doTrashPurge([state.previewData.path]);
         else if (a === 'dual-copy' || a === 'dual-move') {
           const sources = [...state.selected];
           if (!sources.length) { showToast('Выберите файлы в левой панели'); return; }
@@ -5218,6 +5584,8 @@
         e.stopPropagation();
         const a = el.dataset.act;
         if (a === 'new-folder') openNewFolderModal(currentPath());
+        else if (a === 'trash-restore') doTrashRestore();
+        else if (a === 'trash-purge') doTrashPurge();
         else if (a === 'gd-upload') doGDrivePickAndUpload();
         else if (a === 'gd-download-sel') {
           const selFiles = entries.filter(x => state.selected.has(x.path) && !x.is_dir);
@@ -5244,6 +5612,11 @@
     const vp = document.getElementById('fileViewport');
     if (!vp) return;
 
+    const btnTrashAll = vp.querySelector('#trashRestoreAllBtn');
+    if (btnTrashAll) btnTrashAll.onclick = () => doTrashRestore((state.listing?.entries || []).map(e => e.path));
+    const btnTrashEmpty = vp.querySelector('#trashEmptyBtn');
+    if (btnTrashEmpty) btnTrashEmpty.onclick = () => doTrashEmpty();
+
     const btnDisCase = vp.querySelector('#emptyDisableCaseBtn');
     if (btnDisCase) btnDisCase.onclick = () => {
       state.config.search_case_sensitive = false;
@@ -5261,15 +5634,7 @@
     };
     const btnClr = vp.querySelector('#emptyClearSearchBtn');
     if (btnClr) btnClr.onclick = () => {
-      clearTimeout(subSearchTimer);
-      state.search = '';
-      state.subSearchResults = null;
-      state.subSearchLoading = false;
-      const si = document.getElementById('rikaSearchInput');
-      const sc = document.getElementById('searchClearBtn');
-      if (si) si.value = '';
-      if (sc) sc.classList.remove('visible');
-      updateFileListOnly();
+      collapseTopSearch(true);
     };
     const entries = getVisibleEntries();
 
@@ -5322,11 +5687,15 @@
       const p = el.dataset.entryPath;
       const entry = entries.find(x => x.path === p);
       el.onmousedown = e => {
-        if (e.button !== 0 || e.target.closest('input') || state.renamingPath) return;
+        if (e.button !== 0 || e.target.closest('input') || state.renamingPath || isInTrash()) return;
+        e.preventDefault();
         const sx = e.clientX, sy = e.clientY;
         const dragPaths = state.selected.has(p) ? [...state.selected] : [p];
         const dragEntries = entries.filter(x => dragPaths.includes(x.path));
+        const localDragPaths = !isInGDrive() ? dragPaths.filter(dp => dp && !dp.startsWith('__')) : [];
         let dragging = false;
+        let externalArmed = false;
+        let nativeDragStarted = false;
         let lastTargetEl = null;
         const ghost = document.getElementById('dragGhost');
 
@@ -5334,17 +5703,50 @@
           if (lastTargetEl) { lastTargetEl.classList.remove('drop-target'); lastTargetEl = null; }
         };
 
-        const cleanupDrag = () => {
+        const cleanupDrag = (disarmExternal = true) => {
           window.removeEventListener('mousemove', onMove);
           window.removeEventListener('mouseup', onUp);
           window.removeEventListener('blur', onCancel);
           window.removeEventListener('keydown', onEscKey);
+          document.removeEventListener('mouseleave', onDocLeave);
+          window.__rikaOnNativeDragStart = null;
           clearHighlight();
           ghost.classList.remove('show');
+          if (disarmExternal && externalArmed) {
+            externalArmed = false;
+            rika('drag_disarm_external').catch(() => {});
+          }
+        };
+
+        const handleNativeTakeover = () => {
+          nativeDragStarted = true;
+          externalArmed = false;
+          cleanupDrag(false);
+          dragging = false;
+          suppressNextClick = true;
+        };
+
+        const startNativeOsDrag = () => {
+          if (nativeDragStarted || !localDragPaths.length) return;
+          handleNativeTakeover();
+          rika('start_native_drag', { paths: localDragPaths }).catch(() => {
+            setTimeout(() => { suppressNextClick = false; }, 60);
+          });
+        };
+
+        window.__rikaOnNativeDragStart = () => {
+          handleNativeTakeover();
+        };
+        window.__rikaOnNativeDragEnd = (res) => {
+          setTimeout(() => { suppressNextClick = false; }, 60);
+          if (res && res.dropped && res.effect === 'move') {
+            state.selected.clear();
+            refreshCurrentDir(true);
+          }
         };
 
         const onCancel = () => {
-          cleanupDrag();
+          cleanupDrag(true);
           dragging = false;
           setTimeout(() => { suppressNextClick = false; }, 40);
         };
@@ -5353,6 +5755,13 @@
           if (ke.key === 'Escape') {
             ke.preventDefault();
             onCancel();
+          }
+        };
+
+        const onDocLeave = (le) => {
+          if (!dragging || nativeDragStarted) return;
+          if ((le.buttons & 1) === 1 && localDragPaths.length) {
+            startNativeOsDrag();
           }
         };
 
@@ -5399,6 +5808,26 @@
           if (!dragging && dist < 8) return;
           dragging = true;
           suppressNextClick = true;
+
+          // Arm Win32 WindowFromPoint watcher ONCE so dragging onto ANY overlapping window
+          // (like Telegram floating over Rika) or Windows Taskbar hands off to SHDoDragDrop in <=16ms!
+          if (!externalArmed && !nativeDragStarted && localDragPaths.length) {
+            externalArmed = true;
+            rika('drag_arm_external', { paths: localDragPaths }).catch(() => {});
+          }
+
+          // Edge fallback in case cursor jumps straight past outer border
+          const edge = 4;
+          if (
+            !nativeDragStarted &&
+            localDragPaths.length &&
+            (mv.buttons & 1) === 1 &&
+            (mv.clientX <= edge || mv.clientY <= edge || mv.clientX >= window.innerWidth - edge || mv.clientY >= window.innerHeight - edge)
+          ) {
+            startNativeOsDrag();
+            return;
+          }
+
           clearHighlight();
           const tgt = resolveDropTarget(mv.clientX, mv.clientY);
           if (tgt) {
@@ -5498,6 +5927,7 @@
         window.addEventListener('mouseup', onUp);
         window.addEventListener('blur', onCancel);
         window.addEventListener('keydown', onEscKey);
+        document.addEventListener('mouseleave', onDocLeave);
       };
 
       el.onclick = e => {
@@ -5538,7 +5968,7 @@
       };
     });
 
-    // Empty viewport context menu & zoom-safe marquee selection
+    // Empty viewport context menu & content-space marquee selection with 60fps edge auto-scroll!
     vp.oncontextmenu = e => {
       if (e.target.closest('[data-entry-path]') || e.target.closest('[data-drive-open]')) return;
       e.preventDefault();
@@ -5548,43 +5978,139 @@
       if (e.button !== 0 || e.target.closest('[data-entry-path]') || e.target.closest('[data-drive-open]') || e.target.closest('button') || e.target.closest('input')) return;
       hideContextMenu();
       const sx = e.clientX, sy = e.clientY;
+      let curX = sx, curY = sy;
       const rect = document.getElementById('marqueeRect');
       const rectScale = getRectScaleFactor();
+      const scaleBox = (raw) => rectScale === 1
+        ? { left: raw.left, right: raw.right, top: raw.top, bottom: raw.bottom }
+        : { left: raw.left * rectScale, right: raw.right * rectScale, top: raw.top * rectScale, bottom: raw.bottom * rectScale };
+
+      const vpRect = scaleBox(vp.getBoundingClientRect());
+      const scrollScale = vp.clientHeight > 0 ? (vpRect.bottom - vpRect.top) / vp.clientHeight : 1;
+
+      // Anchor in content space (moves WITH scrollTop/scrollLeft so off-screen items stay selected!)
+      const startContentX = (sx - vpRect.left) + vp.scrollLeft * scrollScale;
+      const startContentY = (sy - vpRect.top)  + vp.scrollTop  * scrollScale;
+
+      // Snapshot all item hitboxes ONCE in content space (120fps zero-reflow hit testing!)
+      const itemBoxes = [...vp.querySelectorAll('[data-entry-path]')].map(ie => {
+        const b = scaleBox(ie.getBoundingClientRect());
+        return {
+          el: ie,
+          path: ie.dataset.entryPath,
+          left:   (b.left   - vpRect.left) + vp.scrollLeft * scrollScale,
+          right:  (b.right  - vpRect.left) + vp.scrollLeft * scrollScale,
+          top:    (b.top    - vpRect.top)  + vp.scrollTop  * scrollScale,
+          bottom: (b.bottom - vpRect.top)  + vp.scrollTop  * scrollScale
+        };
+      });
+
+      const additive = e.ctrlKey || e.metaKey || e.shiftKey;
+      const toggleExisting = e.ctrlKey || e.metaKey;
+      const baseSelected = additive ? new Set(state.selected) : null;
+
       let dragged = false;
+      let rafId = 0;
+      let lastSelCount = state.selected.size;
+
+      const updateMarquee = () => {
+        if (!dragged) return;
+        const curContentX = (curX - vpRect.left) + vp.scrollLeft * scrollScale;
+        const curContentY = (curY - vpRect.top)  + vp.scrollTop  * scrollScale;
+
+        const cLeft   = Math.min(startContentX, curContentX);
+        const cRight  = Math.max(startContentX, curContentX);
+        const cTop    = Math.min(startContentY, curContentY);
+        const cBottom = Math.max(startContentY, curContentY);
+
+        // Clip visible marquee overlay neatly to #fileViewport bounds
+        const visLeft   = Math.max(vpRect.left,   Math.min(vpRect.right,  vpRect.left + cLeft   - vp.scrollLeft * scrollScale));
+        const visRight  = Math.max(vpRect.left,   Math.min(vpRect.right,  vpRect.left + cRight  - vp.scrollLeft * scrollScale));
+        const visTop    = Math.max(vpRect.top,    Math.min(vpRect.bottom, vpRect.top  + cTop    - vp.scrollTop  * scrollScale));
+        const visBottom = Math.max(vpRect.top,    Math.min(vpRect.bottom, vpRect.top  + cBottom - vp.scrollTop  * scrollScale));
+
+        rect.style.display = 'block';
+        rect.style.left   = visLeft + 'px';
+        rect.style.top    = visTop + 'px';
+        rect.style.width  = Math.max(0, visRight - visLeft) + 'px';
+        rect.style.height = Math.max(0, visBottom - visTop) + 'px';
+
+        const ns = baseSelected ? new Set(baseSelected) : new Set();
+        for (let i = 0; i < itemBoxes.length; i++) {
+          const b = itemBoxes[i];
+          const hit = !(b.right < cLeft || b.left > cRight || b.bottom < cTop || b.top > cBottom);
+          if (hit) {
+            if (toggleExisting && baseSelected && baseSelected.has(b.path)) ns.delete(b.path);
+            else ns.add(b.path);
+          }
+          b.el.classList.toggle('selected', ns.has(b.path));
+        }
+        state.selected = ns;
+        if (ns.size !== lastSelCount) {
+          lastSelCount = ns.size;
+          renderStatusbar();
+        }
+      };
+
+      const EDGE_ZONE = 56;
+      const autoScrollStep = () => {
+        rafId = 0;
+        if (!dragged) return;
+        let vy = 0;
+        if (curY < vpRect.top + EDGE_ZONE) {
+          const t = Math.min(2.0, (vpRect.top + EDGE_ZONE - curY) / EDGE_ZONE);
+          vy = -(4 + t * t * 14);
+        } else if (curY > vpRect.bottom - EDGE_ZONE) {
+          const t = Math.min(2.0, (curY - (vpRect.bottom - EDGE_ZONE)) / EDGE_ZONE);
+          vy = 4 + t * t * 14;
+        }
+        if (vy !== 0) {
+          const prev = vp.scrollTop;
+          vp.scrollTop += vy;
+          if (vp.scrollTop !== prev) {
+            updateMarquee();
+          }
+          rafId = requestAnimationFrame(autoScrollStep);
+        }
+      };
+
+      const ensureAutoScroll = () => {
+        if (!dragged || rafId) return;
+        if (curY < vpRect.top + EDGE_ZONE || curY > vpRect.bottom - EDGE_ZONE) {
+          rafId = requestAnimationFrame(autoScrollStep);
+        }
+      };
+
       const onMove = mv => {
-        const dx = mv.clientX - sx, dy = mv.clientY - sy;
+        curX = mv.clientX;
+        curY = mv.clientY;
+        const dx = curX - sx, dy = curY - sy;
         if (!dragged && Math.hypot(dx, dy) < 6) return;
         dragged = true;
-        const x1 = Math.min(sx, mv.clientX), y1 = Math.min(sy, mv.clientY);
-        const w = Math.abs(dx), h = Math.abs(dy);
-        rect.style.display = 'block';
-        rect.style.left = x1 + 'px'; rect.style.top = y1 + 'px';
-        rect.style.width = w + 'px'; rect.style.height = h + 'px';
-        const mb = { left: x1, right: x1 + w, top: y1, bottom: y1 + h };
-        const ns = new Set();
-        vp.querySelectorAll('[data-entry-path]').forEach(ie => {
-          const raw = ie.getBoundingClientRect();
-          const b = rectScale === 1
-            ? raw
-            : { left: raw.left * rectScale, right: raw.right * rectScale, top: raw.top * rectScale, bottom: raw.bottom * rectScale };
-          const hit = !(b.right < mb.left || b.left > mb.right || b.bottom < mb.top || b.top > mb.bottom);
-          ie.classList.toggle('selected', hit);
-          if (hit) ns.add(ie.dataset.entryPath);
-        });
-        state.selected = ns;
+        updateMarquee();
+        ensureAutoScroll();
       };
+
+      const onScroll = () => {
+        if (dragged) updateMarquee();
+      };
+
       const onUp = () => {
+        if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
         window.removeEventListener('mousemove', onMove);
         window.removeEventListener('mouseup', onUp);
         window.removeEventListener('blur', onUp);
+        vp.removeEventListener('scroll', onScroll);
         rect.style.display = 'none';
-        if (!dragged) state.selected.clear();
+        if (!dragged && !additive) state.selected.clear();
         updateFileListOnly();
         loadPreviewForSelection();
       };
+
       window.addEventListener('mousemove', onMove);
       window.addEventListener('mouseup', onUp);
       window.addEventListener('blur', onUp);
+      vp.addEventListener('scroll', onScroll, { passive: true });
     };
   }
 
@@ -5616,11 +6142,12 @@
       el.onclick = async e => {
         e.stopPropagation();
         const a = el.dataset.act;
-        if (a === 'back') goBack();
+        if (a === 'back') { if (isInSettings()) exitSettingsToFiles(); else goBack(); }
         else if (a === 'forward') goForward();
         else if (a === 'up') goUp();
         else if (a === 'refresh') refreshCurrentDir(false);
         else if (a === 'toggle-sidebar') {
+          if (isInSettings()) return;
           state.config.sidebar_collapsed = !state.config.sidebar_collapsed;
           persistConfig();
           render();
@@ -5657,7 +6184,7 @@
       bw.onclick = e => {
         if (e.target.closest('button')) return;
         state.editingPath = true;
-        renderTitlebar();
+        renderTopRibbon();
         bindEvents();
         const pi = document.getElementById('pathEditInput');
         if (pi) { pi.focus(); pi.select(); }
@@ -5673,19 +6200,33 @@
           if (v) navigateTo(v); else render();
         } else if (e.key === 'Escape') {
           state.editingPath = false;
-          render();
+          renderTopRibbon();
+          bindEvents();
         }
       };
-      pi.onblur = () => { state.editingPath = false; renderTitlebar(); bindEvents(); };
+      pi.onblur = () => { state.editingPath = false; renderTopRibbon(); bindEvents(); };
     }
 
-    // Unified Top Search (Incremental DOM Updates — NEVER tears down input or sidebar!)
+    // Unified Collapsible -> Expanding Top Search in Row 1 (NEVER tears down input or sidebar!)
+    const sbox = document.getElementById('topSearchMorph');
     const si = document.getElementById('rikaSearchInput');
     const sclear = document.getElementById('searchClearBtn');
+    if (sbox) {
+      sbox.onclick = e => {
+        if (e.target.closest('button')) return;
+        if (!sbox.classList.contains('open')) {
+          e.stopPropagation();
+          openTopSearch(false);
+        } else if (si && e.target !== si) {
+          si.focus();
+        }
+      };
+    }
     if (si) {
       si.oninput = e => {
         const val = e.target.value;
-        if (sclear) sclear.classList.toggle('visible', Boolean(val));
+        state.searchOpen = true;
+        if (sclear) sclear.title = val ? 'Очистить поиск (Esc)' : 'Свернуть поиск (Esc)';
         if (isInSettings()) {
           state.settingsSearch = val;
           const stBody = document.getElementById('settingsMainBody');
@@ -5727,24 +6268,9 @@
             else updateFileListOnly();
           }
         } else if (e.key === 'Escape') {
-          if (isInSettings()) {
-            state.settingsSearch = '';
-            si.value = '';
-            if (sclear) sclear.classList.remove('visible');
-            const stBody = document.getElementById('settingsMainBody');
-            if (stBody) { stBody.innerHTML = renderSettingsMainHtml(); bindSettingsEvents(); }
-            document.querySelectorAll('.st-nav-item').forEach(btn => {
-              btn.classList.toggle('active', btn.dataset.stSec === state.settingsSection);
-            });
-          } else {
-            clearTimeout(subSearchTimer);
-            state.search = '';
-            state.subSearchResults = null;
-            state.subSearchLoading = false;
-            si.value = '';
-            if (sclear) sclear.classList.remove('visible');
-            updateFileListOnly();
-          }
+          e.preventDefault();
+          e.stopPropagation();
+          collapseTopSearch(true);
         }
       };
     }
@@ -5762,22 +6288,27 @@
     };
     if (sclear) sclear.onclick = e => {
       e.preventDefault(); e.stopPropagation();
-      if (si) si.value = '';
-      sclear.classList.remove('visible');
-      if (isInSettings()) {
-        state.settingsSearch = '';
-        const stBody = document.getElementById('settingsMainBody');
-        if (stBody) { stBody.innerHTML = renderSettingsMainHtml(); bindSettingsEvents(); }
-        document.querySelectorAll('.st-nav-item').forEach(btn => {
-          btn.classList.toggle('active', btn.dataset.stSec === state.settingsSection);
-        });
+      if (hasActiveSearchQuery()) {
+        if (si) si.value = '';
+        sclear.title = 'Свернуть поиск (Esc)';
+        if (isInSettings()) {
+          state.settingsSearch = '';
+          const stBody = document.getElementById('settingsMainBody');
+          if (stBody) { stBody.innerHTML = renderSettingsMainHtml(); bindSettingsEvents(); }
+          document.querySelectorAll('.st-nav-item').forEach(btn => {
+            btn.classList.toggle('active', btn.dataset.stSec === state.settingsSection);
+          });
+        } else {
+          clearTimeout(subSearchTimer);
+          state.search = '';
+          state.subSearchResults = null;
+          state.subSearchLoading = false;
+          updateFileListOnly();
+        }
+        si?.focus();
       } else {
-        state.search = '';
-        state.subSearchResults = null;
-        state.subSearchLoading = false;
-        updateFileListOnly();
+        collapseTopSearch(false);
       }
-      si?.focus();
     };
     const sscope = document.getElementById('searchScopeBtn');
     if (sscope) sscope.onclick = e => {
@@ -5841,8 +6372,6 @@
 
     // Sidebar controls
     bindSidebarFooterEvents();
-    const recBtn = document.getElementById('openRecycleBtn');
-    if (recBtn) recBtn.onclick = () => rika('open_recycle_bin').catch(e => showToast(e.message));
 
     const togNet = document.getElementById('toggleNetworkBtn');
     if (togNet) togNet.onclick = () => { state.sidebarNetworkOpen = !state.sidebarNetworkOpen; render(); };
@@ -5932,7 +6461,20 @@
       renderTopRibbon();
       bindEvents();
     }
+    if (state.searchOpen && !e.target.closest('#topSearchMorph') && !hasActiveSearchQuery()) {
+      collapseTopSearch(false);
+    }
   });
+  window.addEventListener('resize', () => {
+    const track = document.getElementById('breadcrumbsTrack');
+    if (track) track.scrollLeft = track.scrollWidth;
+  });
+
+  // Prevent Chromium/WebView2 HTML5 dragstart on images/links from hijacking real file drags!
+  document.addEventListener('dragstart', e => {
+    if (!e.target.closest('input, textarea')) e.preventDefault();
+  }, true);
+
   document.addEventListener('contextmenu', e => {
     if (!e.target.closest('#fileViewport')) e.preventDefault();
   });
@@ -5995,8 +6537,7 @@
     const k = e.key.toLowerCase();
     if ((e.ctrlKey || e.metaKey) && k === 'f') {
       e.preventDefault();
-      const si = document.getElementById('rikaSearchInput');
-      if (si) { si.focus(); si.select(); }
+      openTopSearch(true);
       return;
     }
     if ((e.ctrlKey || e.metaKey) && e.key === ',') {
@@ -6023,7 +6564,7 @@
     else if ((e.ctrlKey || e.metaKey) && k === 'l' && !isInSettings()) {
       e.preventDefault();
       state.editingPath = true;
-      renderTitlebar(); bindEvents();
+      renderTopRibbon(); bindEvents();
       const pi = document.getElementById('pathEditInput');
       if (pi) { pi.focus(); pi.select(); }
     }
