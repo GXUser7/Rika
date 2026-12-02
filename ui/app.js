@@ -427,10 +427,10 @@
     defaultFmStatus: { is_default: false, registered_command: null, current_exe: '', needs_path_update: false },
 
     // GitHub Releases Auto-Updater live state
-    appVersion: '1.2.0',
+    appVersion: '1.2.1',
     updater: {
       status: 'idle',
-      current_version: '1.2.0',
+      current_version: '1.2.1',
       latest_version: null,
       release_notes: '',
       release_url: 'https://github.com/GXUser7/Rika/releases',
@@ -1734,6 +1734,7 @@
 
   async function doClipboardPaste() {
     const target = currentPath();
+    if (isTrashPath(target)) { showToast('Вставка в Корзину недоступна — перетащите файл или нажмите Delete'); return; }
     if (target === '__PC__' || target === '__SETTINGS__') { showToast('Откройте папку или диск для вставки'); return; }
     try {
       const clip = await rika('clipboard_get_files');
@@ -1750,13 +1751,16 @@
         return;
       }
       const res = await rika('copy_or_move', { sources: clip.paths, target_dir: target, is_move: clip.is_cut });
+      const created = Array.isArray(res?.created) ? res.created : [];
       if (clip.is_cut) {
         state.cutPaths.clear();
         state.clipboardCount = 0;
         state.clipboardIsCut = false;
+        rika('clipboard_clear').catch(() => {});
       }
-      state.selected = new Set(res.created || []);
-      showToast(clip.is_cut ? `Перемещено: ${res.created.length}` : `Вставлено: ${res.created.length}`);
+      state.selected = new Set(created);
+      if (created.length) state.lastSelectedPath = created[created.length - 1];
+      showToast(clip.is_cut ? `Перемещено: ${created.length}` : `Вставлено: ${created.length}`);
       await refreshCurrentDir(true);
     } catch (err) {
       showToast(err.message);
@@ -3240,7 +3244,7 @@
     const cfg = state.config;
     const u = state.updater || {};
     const status = u.status || 'idle';
-    const curVer = u.current_version || state.appVersion || '1.2.0';
+    const curVer = u.current_version || state.appVersion || '1.2.1';
     const latVer = u.latest_version || '';
     const pct = Math.max(0, Math.min(100, Math.round(Number(u.percent) || 0)));
 
@@ -6016,13 +6020,24 @@
       inp.onblur = () => finish(true);
     });
 
+    // Blur any previously focused input/button when interacting with the file list so keyboard hotkeys
+    // (Ctrl+C/X/V, Delete, F2, Space, Enter, Arrows) never stay trapped in #searchInput or a toolbar button.
+    const blurFocusedControl = () => {
+      const ae = document.activeElement;
+      if (ae && ae !== document.body && typeof ae.blur === 'function') {
+        ae.blur();
+      }
+    };
+
     // File Entries + Internal Pointer Drag & Drop (cloud move + self-drop guard + blur/Esc cleanup!)
     let suppressNextClick = false;
     vp.querySelectorAll('[data-entry-path]').forEach(el => {
       const p = el.dataset.entryPath;
       const entry = entries.find(x => x.path === p);
       el.onmousedown = e => {
-        if (e.button !== 0 || e.target.closest('input') || state.renamingPath || isInTrash()) return;
+        if (e.button !== 0 || e.target.closest('input') || state.renamingPath) return;
+        blurFocusedControl();
+        if (isInTrash()) return;
         e.preventDefault();
         const sx = e.clientX, sy = e.clientY;
         const dragPaths = state.selected.has(p) ? [...state.selected] : [p];
@@ -6329,6 +6344,7 @@
     };
     vp.onmousedown = e => {
       if (e.button !== 0 || e.target.closest('[data-entry-path]') || e.target.closest('[data-drive-open]') || e.target.closest('button') || e.target.closest('input')) return;
+      blurFocusedControl();
       hideContextMenu();
       const sx = e.clientX, sy = e.clientY;
       let curX = sx, curY = sy;
@@ -7080,98 +7096,264 @@
     }
   }, true);
 
-  document.addEventListener('keydown', e => {
-    if (e.key === 'BrowserBack') {
+  function isEditableTarget(target) {
+    if (!target || target.nodeType !== 1) return false;
+    const tag = target.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) return true;
+    return Boolean(target.closest && target.closest('input, textarea, select, [contenteditable="true"]'));
+  }
+
+  function hasPreviewOrModalTextSelection() {
+    const sel = window.getSelection && window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.toString().length) return false;
+    const node = sel.anchorNode;
+    const el = node && (node.nodeType === 1 ? node : node.parentElement);
+    return Boolean(el && el.closest && el.closest('#rightPane, .preview-body, .rika-modal'));
+  }
+
+  function switchToTabIndex(idx) {
+    if (!state.tabs.length) return;
+    const wrapped = ((idx % state.tabs.length) + state.tabs.length) % state.tabs.length;
+    const targetTab = state.tabs[wrapped];
+    if (!targetTab || targetTab.id === state.activeTabId) return;
+    state.activeTabId = targetTab.id;
+    state.selected.clear();
+    state.lastSelectedPath = null;
+    refreshCurrentDir(false);
+  }
+
+  function moveFileSelectionByKeyboard(delta, extendRange, jumpEdge) {
+    const entries = getVisibleEntries();
+    if (!entries.length) return;
+    let curIdx = -1;
+    if (state.lastSelectedPath) {
+      curIdx = entries.findIndex(x => x.path === state.lastSelectedPath);
+    }
+    if (curIdx < 0 && state.selected.size > 0) {
+      const firstSel = [...state.selected][state.selected.size - 1];
+      curIdx = entries.findIndex(x => x.path === firstSel);
+    }
+
+    let nextIdx;
+    if (jumpEdge === 'start') nextIdx = 0;
+    else if (jumpEdge === 'end') nextIdx = entries.length - 1;
+    else if (curIdx < 0) nextIdx = delta >= 0 ? 0 : entries.length - 1;
+    else nextIdx = Math.max(0, Math.min(entries.length - 1, curIdx + delta));
+
+    const nextPath = entries[nextIdx].path;
+    if (extendRange && curIdx >= 0) {
+      const lo = Math.min(curIdx, nextIdx);
+      const hi = Math.max(curIdx, nextIdx);
+      for (let i = lo; i <= hi; i++) state.selected.add(entries[i].path);
+    } else {
+      state.selected = new Set([nextPath]);
+    }
+    state.lastSelectedPath = nextPath;
+    updateFileListOnly();
+    if (state.config.right_mode === 'preview') loadPreviewForSelection();
+
+    const vp = document.getElementById('fileViewport');
+    if (vp) {
+      for (const node of vp.querySelectorAll('[data-entry-path]')) {
+        if (node.dataset.entryPath === nextPath) {
+          node.scrollIntoView({ block: 'nearest' });
+          break;
+        }
+      }
+    }
+  }
+
+  // Layout-independent capture-phase keyboard shortcuts (matches physical e.code so Ctrl+C/X/V/A/F/L/T/W/N/R/,
+  // work identically on Russian ЙЦУКЕН, English QWERTY, and CapsLock layouts!).
+  window.addEventListener('keydown', e => {
+    const code = e.code || '';
+    const key = e.key || '';
+    const k = key.toLowerCase();
+    const mod = (e.ctrlKey || e.metaKey) && !e.altKey;
+    const altOnly = e.altKey && !e.ctrlKey && !e.metaKey;
+    const noMod = !e.ctrlKey && !e.metaKey && !e.altKey;
+
+    if (key === 'BrowserBack') {
       e.preventDefault();
       handleSideNav('back');
       return;
     }
-    if (e.key === 'BrowserForward') {
+    if (key === 'BrowserForward') {
       e.preventDefault();
       handleSideNav('forward');
       return;
     }
-    if (document.getElementById('modalBackdrop').classList.contains('open')) {
-      if (e.key === 'Escape') closeModal();
+
+    const modalOpen = document.getElementById('modalBackdrop')?.classList.contains('open');
+    if (modalOpen) {
+      if (key === 'Escape') {
+        e.preventDefault();
+        closeModal();
+      }
       return;
     }
 
-    const k = e.key.toLowerCase();
-    if ((e.ctrlKey || e.metaKey) && k === 'f') {
+    // Global shortcuts that work regardless of active input focus
+    if ((mod && !e.shiftKey && (code === 'KeyF' || k === 'f')) || (noMod && !e.shiftKey && (code === 'F3' || key === 'F3'))) {
       e.preventDefault();
       openTopSearch(true);
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && e.key === ',') {
+    if (mod && !e.shiftKey && (code === 'Comma' || key === ',')) {
       e.preventDefault();
       openSettingsTab('appearance');
       return;
     }
-    if (e.key === 'F5') {
+    if ((noMod && !e.shiftKey && (code === 'F5' || key === 'F5')) || (mod && !e.shiftKey && (code === 'KeyR' || k === 'r'))) {
       e.preventDefault();
       refreshCurrentDir(false);
       return;
     }
-
-    if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT') return;
-
-    if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); goBack(); }
-    else if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); goForward(); }
-    else if (e.altKey && e.key === 'ArrowUp' && !isInSettings()) { e.preventDefault(); goUp(); }
-    else if (e.altKey && e.key === 'Enter' && !isInSettings()) {
-      e.preventDefault();
-      const sel = [...state.selected];
-      openPropertiesDialog(sel.length === 1 ? sel[0] : currentPath());
-    }
-    else if ((e.ctrlKey || e.metaKey) && k === 'l' && !isInSettings()) {
+    if (mod && !e.shiftKey && (code === 'KeyL' || k === 'l') && !isInSettings()) {
       e.preventDefault();
       state.editingPath = true;
       renderTopRibbon(); bindEvents();
       const pi = document.getElementById('pathEditInput');
       if (pi) { pi.focus(); pi.select(); }
+      return;
     }
-    else if ((e.ctrlKey || e.metaKey) && k === 't') {
+    if (altOnly && !e.shiftKey && (code === 'KeyD' || k === 'd') && !isInSettings()) {
+      e.preventDefault();
+      state.editingPath = true;
+      renderTopRibbon(); bindEvents();
+      const pi = document.getElementById('pathEditInput');
+      if (pi) { pi.focus(); pi.select(); }
+      return;
+    }
+    if (mod && !e.shiftKey && (code === 'KeyT' || k === 't')) {
       e.preventDefault();
       openInNewTab();
+      return;
     }
-    else if ((e.ctrlKey || e.metaKey) && k === 'w') {
+    if (mod && !e.shiftKey && (code === 'KeyW' || k === 'w' || code === 'F4' || key === 'F4')) {
       e.preventDefault();
       if (state.activeTabId) closeTab(state.activeTabId);
+      return;
     }
-    else if (!isInSettings() && (e.ctrlKey || e.metaKey) && k === 'a') {
+    if (mod && (code === 'Tab' || key === 'Tab') && state.tabs.length > 1) {
       e.preventDefault();
-      state.selected = new Set(getVisibleEntries().map(x => x.path));
+      const idx = state.tabs.findIndex(t => t.id === state.activeTabId);
+      switchToTabIndex((idx < 0 ? 0 : idx) + (e.shiftKey ? -1 : 1));
+      return;
+    }
+    if (mod && !e.shiftKey && /^Digit[1-9]$/.test(code)) {
+      const tabIdx = Number(code.slice(5)) - 1;
+      if (tabIdx < state.tabs.length) {
+        e.preventDefault();
+        switchToTabIndex(tabIdx);
+      }
+      return;
+    }
+
+    // Do not hijack typing, copy/cut/paste, arrows, Space or Backspace inside inputs/textareas/selects
+    if (isEditableTarget(e.target)) return;
+
+    if (altOnly && (code === 'ArrowLeft' || key === 'ArrowLeft')) { e.preventDefault(); goBack(); }
+    else if (altOnly && (code === 'ArrowRight' || key === 'ArrowRight')) { e.preventDefault(); goForward(); }
+    else if (altOnly && (code === 'ArrowUp' || key === 'ArrowUp') && !isInSettings()) { e.preventDefault(); goUp(); }
+    else if (altOnly && (code === 'Enter' || key === 'Enter') && !isInSettings()) {
+      e.preventDefault();
+      const sel = [...state.selected];
+      openPropertiesDialog(sel.length === 1 ? sel[0] : currentPath());
+    }
+    else if (!isInSettings() && mod && !e.shiftKey && (code === 'KeyA' || k === 'a')) {
+      e.preventDefault();
+      const vis = getVisibleEntries();
+      state.selected = new Set(vis.map(x => x.path));
+      if (vis.length) state.lastSelectedPath = vis[vis.length - 1].path;
       updateFileListOnly();
     }
-    else if (!isInSettings() && !state.search.trim() && (e.ctrlKey || e.metaKey) && e.shiftKey && k === 'n') {
-      e.preventDefault(); openNewFolderModal(currentPath());
+    else if (!isInSettings() && !isInTrash() && !state.search.trim() && mod && e.shiftKey && (code === 'KeyN' || k === 'n')) {
+      e.preventDefault();
+      openNewFolderModal(currentPath());
     }
-    else if (!isInSettings() && (e.ctrlKey || e.metaKey) && k === 'c') { e.preventDefault(); doClipboardCopy(false); }
-    else if (!isInSettings() && (e.ctrlKey || e.metaKey) && k === 'x') { e.preventDefault(); doClipboardCopy(true); }
-    else if (!isInSettings() && (e.ctrlKey || e.metaKey) && k === 'v') { e.preventDefault(); doClipboardPaste(); }
-    else if (!isInSettings() && e.key === 'Delete') { e.preventDefault(); doDelete(); }
-    else if (!isInSettings() && e.key === 'F2') { e.preventDefault(); startRename(); }
-    else if (!isInSettings() && e.key === 'Backspace') { e.preventDefault(); goBack(); }
-    else if (!isInSettings() && e.key === 'Enter' && state.selected.size === 1) {
+    else if (!isInSettings() && mod && e.shiftKey && (code === 'KeyC' || k === 'c')) {
+      const sel = [...state.selected];
+      const text = sel.length ? sel.join('\r\n') : (currentPath() !== '__PC__' ? currentPath() : '');
+      if (text) {
+        e.preventDefault();
+        rika('clipboard_set_text', { text })
+          .then(() => showToast(sel.length > 1 ? `Скопировано путей: ${sel.length}` : 'Путь скопирован'))
+          .catch(err => showToast(err.message));
+      }
+    }
+    else if (!isInSettings() && ((mod && !e.shiftKey && (code === 'KeyC' || k === 'c' || code === 'Insert' || key === 'Insert')))) {
+      if (hasPreviewOrModalTextSelection()) return;
+      e.preventDefault();
+      doClipboardCopy(false);
+    }
+    else if (!isInSettings() && mod && !e.shiftKey && (code === 'KeyX' || k === 'x')) {
+      e.preventDefault();
+      doClipboardCopy(true);
+    }
+    else if (!isInSettings() && ((mod && !e.shiftKey && (code === 'KeyV' || k === 'v')) || (noMod && e.shiftKey && (code === 'Insert' || key === 'Insert')))) {
+      e.preventDefault();
+      doClipboardPaste();
+    }
+    else if (!isInSettings() && noMod && (code === 'Delete' || key === 'Delete')) {
+      e.preventDefault();
+      doDelete();
+    }
+    else if (!isInSettings() && noMod && !e.shiftKey && (code === 'F2' || key === 'F2')) {
+      e.preventDefault();
+      startRename();
+    }
+    else if (!isInSettings() && noMod && !e.shiftKey && (code === 'Backspace' || key === 'Backspace')) {
+      e.preventDefault();
+      goBack();
+    }
+    else if (!isInSettings() && noMod && (code === 'ArrowDown' || key === 'ArrowDown')) {
+      e.preventDefault();
+      moveFileSelectionByKeyboard(1, e.shiftKey, null);
+    }
+    else if (!isInSettings() && noMod && (code === 'ArrowUp' || key === 'ArrowUp')) {
+      e.preventDefault();
+      moveFileSelectionByKeyboard(-1, e.shiftKey, null);
+    }
+    else if (!isInSettings() && noMod && (code === 'Home' || key === 'Home')) {
+      e.preventDefault();
+      moveFileSelectionByKeyboard(0, e.shiftKey, 'start');
+    }
+    else if (!isInSettings() && noMod && (code === 'End' || key === 'End')) {
+      e.preventDefault();
+      moveFileSelectionByKeyboard(0, e.shiftKey, 'end');
+    }
+    else if (!isInSettings() && noMod && !e.shiftKey && (code === 'Enter' || key === 'Enter') && state.selected.size === 1) {
+      if (e.target && e.target.closest && e.target.closest('button, a')) return;
       e.preventDefault();
       const p = [...state.selected][0];
       const entry = getVisibleEntries().find(x => x.path === p);
       openEntry(entry);
     }
-    else if (!isInSettings() && e.key === ' ') {
+    else if (!isInSettings() && noMod && !e.shiftKey && (code === 'Space' || key === ' ')) {
+      if (e.target && e.target.closest && e.target.closest('button, a')) return;
       e.preventDefault();
       state.config.right_mode = state.config.right_mode === 'preview' ? 'hidden' : 'preview';
       persistConfig();
       render();
       if (state.config.right_mode === 'preview') loadPreviewForSelection();
     }
-    else if (e.key === 'Escape') {
+    else if (key === 'Escape') {
+      e.preventDefault();
       hideContextMenu();
       state.sortMenuOpen = false;
-      state.selected.clear();
-      render();
+      if (state.editingPath) {
+        state.editingPath = false;
+        renderTopRibbon(); bindEvents();
+      } else if (state.search) {
+        collapseTopSearch(true);
+      } else {
+        state.selected.clear();
+        state.lastSelectedPath = null;
+        render();
+      }
     }
-  });
+  }, true);
 
   /* =====================================================================
      FAST BOOTSTRAP (ASYNC NETWORK & CLOUD AFTER FIRST PAINT!)

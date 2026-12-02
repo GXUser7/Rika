@@ -981,11 +981,49 @@ pub fn pick_background_photo() -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
+static CLIPBOARD_OWNER_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+pub fn set_clipboard_owner_hwnd(hwnd: isize) {
+    CLIPBOARD_OWNER_HWND.store(hwnd, std::sync::atomic::Ordering::Relaxed);
+}
+
+unsafe fn open_clipboard_with_retry() -> bool {
+    let raw = CLIPBOARD_OWNER_HWND.load(std::sync::atomic::Ordering::Relaxed);
+    let owner = if raw != 0 {
+        raw as windows_sys::Win32::Foundation::HWND
+    } else {
+        std::ptr::null_mut()
+    };
+    for attempt in 0..12 {
+        if unsafe { OpenClipboard(owner) } != 0 {
+            return true;
+        }
+        if !owner.is_null() && unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+            return true;
+        }
+        if attempt + 1 < 12 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    false
+}
+
+pub fn clipboard_clear() -> Result<(), String> {
+    unsafe {
+        if !open_clipboard_with_retry() {
+            return Err("Буфер обмена Windows занят".into());
+        }
+        EmptyClipboard();
+        CloseClipboard();
+    }
+    Ok(())
+}
+
 pub fn clipboard_set_text(text: &str) -> Result<(), String> {
     let wide = to_wide_null(text);
     let byte_len = wide.len() * 2;
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
+        if !open_clipboard_with_retry() {
             return Err("Буфер обмена занят".into());
         }
         EmptyClipboard();
@@ -1029,7 +1067,7 @@ pub fn clipboard_set_files(paths: &[String], is_cut: bool) -> Result<(), String>
     let total_bytes = hdr_size + wide_list.len() * 2;
 
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
+        if !open_clipboard_with_retry() {
             return Err("Буфер обмена Windows занят".into());
         }
         EmptyClipboard();
@@ -1099,7 +1137,7 @@ pub fn clipboard_get_files() -> Result<ClipboardFiles, String> {
                 is_cut: false,
             });
         }
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
+        if !open_clipboard_with_retry() {
             return Err("Буфер обмена занят".into());
         }
 

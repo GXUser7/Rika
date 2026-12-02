@@ -1223,6 +1223,7 @@ fn dispatch_rpc(req: RpcIncoming, proxy: EventLoopProxy<UserEvent>, state: Share
             }
             "clipboard_get_files" => win_shell::clipboard_get_files()
                 .and_then(|c| serde_json::to_value(c).map_err(|e| e.to_string())),
+            "clipboard_clear" => win_shell::clipboard_clear().map(|_| json!(null)),
             "pick_bg_photo" => Ok(json!({ "path": win_shell::pick_background_photo() })),
 
             // Google Drive IPC (DPAPI encrypted, returns sanitized GDrivePublicStatus only)
@@ -1482,6 +1483,11 @@ fn main() -> wry::Result<()> {
     let _ = taskbar_icon;
 
     let window = win_builder.build(&event_loop).expect("Failed to create window");
+    #[cfg(target_os = "windows")]
+    {
+        use tao::platform::windows::WindowExtWindows;
+        win_shell::set_clipboard_owner_hwnd(window.hwnd());
+    }
 
     let wv_data_dir = dirs::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)
@@ -1499,8 +1505,14 @@ fn main() -> wry::Result<()> {
     let drag_watch_gen = Arc::new(AtomicU64::new(0));
     let dnd_self_flag = Arc::clone(&native_drag_active);
 
-    let webview = WebViewBuilder::with_web_context(&mut web_context)
-        .with_background_color((20, 19, 26, 255))
+    let mut webview_builder = WebViewBuilder::with_web_context(&mut web_context)
+        .with_background_color((20, 19, 26, 255));
+    #[cfg(target_os = "windows")]
+    {
+        use wry::WebViewBuilderExtWindows;
+        webview_builder = webview_builder.with_browser_accelerator_keys(false);
+    }
+    let webview = webview_builder
         .with_custom_protocol("rika".into(), move |_id, request| {
             handle_custom_protocol(request, &proto_cfg, &proto_dirs)
         })

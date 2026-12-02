@@ -932,65 +932,77 @@ impl UpdaterManager {
         let staged_dll = find_file_in_staged(&staged_dir, "WebView2Loader.dll");
 
         let pid = std::process::id();
-        let cur_exe_s = current_exe.to_string_lossy();
-        let bak_exe_s = format!("{cur_exe_s}.bak");
-        let staged_exe_s = staged_exe.to_string_lossy();
-        let dll_copy_cmd = if let Some(dll) = staged_dll {
-            let dst_dll = app_dir.join("WebView2Loader.dll");
-            format!(
-                "copy /Y \"{}\" \"{}\" >nul\r\n",
-                dll.to_string_lossy(),
-                dst_dll.to_string_lossy()
-            )
-        } else {
-            String::new()
-        };
+        let mut bak_exe = current_exe.as_os_str().to_os_string();
+        bak_exe.push(".bak");
+        let dst_dll = app_dir.join("WebView2Loader.dll");
 
         let script_path = updates_dir().join("apply_update.cmd");
-        let script = format!(
-            "@echo off\r\n\
-             setlocal\r\n\
-             set \"PID={pid}\"\r\n\
-             set \"CUR={cur_exe_s}\"\r\n\
-             set \"BAK={bak_exe_s}\"\r\n\
-             set \"NEW={staged_exe_s}\"\r\n\
-             set /a TRIES=0\r\n\
-             :waitloop\r\n\
-             tasklist /FI \"PID eq %PID%\" /NH 2>nul | findstr /C:\"%PID%\" >nul\r\n\
-             if errorlevel 1 goto apply\r\n\
-             set /a TRIES+=1\r\n\
-             if %TRIES% GEQ 30 goto apply\r\n\
-             timeout /t 1 /nobreak >nul\r\n\
-             goto waitloop\r\n\
-             :apply\r\n\
-             if exist \"%BAK%\" del /F /Q \"%BAK%\" >nul 2>&1\r\n\
-             move /Y \"%CUR%\" \"%BAK%\" >nul 2>&1\r\n\
-             copy /Y \"%NEW%\" \"%CUR%\" >nul\r\n\
-             if errorlevel 1 (\r\n\
-               if exist \"%BAK%\" move /Y \"%BAK%\" \"%CUR%\" >nul 2>&1\r\n\
-               exit /b 1\r\n\
-             )\r\n\
-             {dll_copy_cmd}\
-             if exist \"%SystemRoot%\\System32\\ie4uinit.exe\" \"%SystemRoot%\\System32\\ie4uinit.exe\" -show >nul 2>&1\r\n\
-             start \"\" \"%CUR%\"\r\n\
-             timeout /t 2 /nobreak >nul\r\n\
-             if exist \"%BAK%\" del /F /Q \"%BAK%\" >nul 2>&1\r\n\
-             rmdir /S /Q \"{staged}\" >nul 2>&1\r\n\
-             del /F /Q \"%~f0\" >nul 2>&1\r\n",
-            staged = staged_dir.to_string_lossy()
-        );
+        let script = build_apply_update_script();
 
         fs::write(&script_path, script.as_bytes())
             .map_err(|e| format!("Не удалось записать скрипт обновления: {e}"))?;
 
-        Command::new("cmd.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["/C", &script_path.to_string_lossy()])
-            .spawn()
+        let cmd_exe = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
+        let mut cmd = Command::new(cmd_exe);
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .arg("/C")
+            .arg(&script_path)
+            .env("RIKA_UPD_PID", pid.to_string())
+            .env("RIKA_UPD_CUR", &current_exe)
+            .env("RIKA_UPD_BAK", &bak_exe)
+            .env("RIKA_UPD_NEW", &staged_exe)
+            .env("RIKA_UPD_STAGED", &staged_dir);
+        if let Some(dll) = staged_dll {
+            cmd.env("RIKA_UPD_DLL_SRC", dll)
+                .env("RIKA_UPD_DLL_DST", &dst_dll);
+        } else {
+            cmd.env_remove("RIKA_UPD_DLL_SRC")
+                .env_remove("RIKA_UPD_DLL_DST");
+        }
+        cmd.spawn()
             .map_err(|e| format!("Не удалось запустить скрипт обновления: {e}"))?;
 
         Ok(true)
     }
+}
+
+/// Pure-ASCII batch script so `cmd.exe` never corrupts Cyrillic/Unicode paths
+/// regardless of OEM codepage (CP866/CP1251/etc.) and never breaks re-opening
+/// the batch file when `%LOCALAPPDATA%` itself contains Cyrillic characters.
+/// All paths arrive as native UTF-16 Windows environment variables (`RIKA_UPD_*`).
+fn build_apply_update_script() -> &'static str {
+    concat!(
+        "@echo off\r\n",
+        "setlocal EnableExtensions\r\n",
+        "set /a TRIES=0\r\n",
+        ":waitloop\r\n",
+        "\"%SystemRoot%\\System32\\tasklist.exe\" /FI \"PID eq %RIKA_UPD_PID%\" /FO CSV /NH 2>nul | \"%SystemRoot%\\System32\\findstr.exe\" /C:\"\\\"%RIKA_UPD_PID%\\\"\" >nul\r\n",
+        "if errorlevel 1 goto apply\r\n",
+        "set /a TRIES+=1\r\n",
+        "if %TRIES% GEQ 30 goto apply\r\n",
+        "\"%SystemRoot%\\System32\\ping.exe\" -n 2 127.0.0.1 >nul\r\n",
+        "goto waitloop\r\n",
+        ":apply\r\n",
+        "set /a SWAP_TRIES=0\r\n",
+        ":swaploop\r\n",
+        "if exist \"%RIKA_UPD_BAK%\" del /F /Q \"%RIKA_UPD_BAK%\" >nul 2>&1\r\n",
+        "move /Y \"%RIKA_UPD_CUR%\" \"%RIKA_UPD_BAK%\" >nul 2>&1\r\n",
+        "copy /Y \"%RIKA_UPD_NEW%\" \"%RIKA_UPD_CUR%\" >nul 2>&1\r\n",
+        "if not errorlevel 1 goto swapped\r\n",
+        "if exist \"%RIKA_UPD_BAK%\" if not exist \"%RIKA_UPD_CUR%\" move /Y \"%RIKA_UPD_BAK%\" \"%RIKA_UPD_CUR%\" >nul 2>&1\r\n",
+        "set /a SWAP_TRIES+=1\r\n",
+        "if %SWAP_TRIES% GEQ 10 exit /b 1\r\n",
+        "\"%SystemRoot%\\System32\\ping.exe\" -n 2 127.0.0.1 >nul\r\n",
+        "goto swaploop\r\n",
+        ":swapped\r\n",
+        "if defined RIKA_UPD_DLL_SRC copy /Y \"%RIKA_UPD_DLL_SRC%\" \"%RIKA_UPD_DLL_DST%\" >nul 2>&1\r\n",
+        "if not defined RIKA_UPD_NO_LAUNCH if exist \"%SystemRoot%\\System32\\ie4uinit.exe\" \"%SystemRoot%\\System32\\ie4uinit.exe\" -show >nul 2>&1\r\n",
+        "if not defined RIKA_UPD_NO_LAUNCH start \"\" \"%RIKA_UPD_CUR%\"\r\n",
+        "if not defined RIKA_UPD_NO_LAUNCH \"%SystemRoot%\\System32\\ping.exe\" -n 3 127.0.0.1 >nul\r\n",
+        "if exist \"%RIKA_UPD_BAK%\" del /F /Q \"%RIKA_UPD_BAK%\" >nul 2>&1\r\n",
+        "rmdir /S /Q \"%RIKA_UPD_STAGED%\" >nul 2>&1\r\n",
+        "(goto) 2>nul & del /F /Q \"%~f0\" >nul 2>&1\r\n",
+    )
 }
 
 fn find_file_in_staged(staged_dir: &Path, target_name: &str) -> Option<PathBuf> {
@@ -1113,5 +1125,54 @@ mod tests {
             parse_sha256_for_asset(single, "rika.zip").as_deref(),
             Some("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")
         );
+    }
+
+    #[test]
+    fn test_apply_update_script_handles_cyrillic_and_special_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "rika_upd_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        ));
+        let app_dir = base.join("Новая папка & тест (100%)");
+        let staged_dir = base.join("обновления").join("staged");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&staged_dir).unwrap();
+
+        let cur_exe = app_dir.join("rika.exe");
+        let bak_exe = app_dir.join("rika.exe.bak");
+        let staged_exe = staged_dir.join("rika.exe");
+        let script_path = base.join("обновления").join("apply_update.cmd");
+
+        fs::write(&cur_exe, b"old-rika-1.1.0").unwrap();
+        fs::write(&staged_exe, b"new-rika-1.2.1").unwrap();
+        let script = build_apply_update_script();
+        assert!(script.is_ascii(), "apply_update.cmd must be pure ASCII");
+        fs::write(&script_path, script.as_bytes()).unwrap();
+
+        let cmd_exe = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
+        let status = Command::new(cmd_exe)
+            .creation_flags(CREATE_NO_WINDOW)
+            .arg("/C")
+            .arg(&script_path)
+            .env("RIKA_UPD_PID", "99999999")
+            .env("RIKA_UPD_CUR", &cur_exe)
+            .env("RIKA_UPD_BAK", &bak_exe)
+            .env("RIKA_UPD_NEW", &staged_exe)
+            .env("RIKA_UPD_STAGED", &staged_dir)
+            .env("RIKA_UPD_NO_LAUNCH", "1")
+            .status()
+            .expect("spawn cmd.exe for apply_update.cmd");
+
+        assert!(status.success(), "apply_update.cmd exited with {status:?}");
+        assert_eq!(fs::read(&cur_exe).unwrap(), b"new-rika-1.2.1");
+        assert!(!bak_exe.exists(), "backup file should be deleted");
+        assert!(!staged_dir.exists(), "staged dir should be removed");
+        assert!(!script_path.exists(), "apply_update.cmd should self-delete");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
