@@ -234,6 +234,437 @@ pub fn open_in_terminal(dir_path: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct QuickCommandResult {
+    pub launched: bool,
+    pub label: String,
+    pub cwd: String,
+}
+
+const CREATE_NEW_CONSOLE: u32 = 0x00000010;
+
+fn resolve_working_dir(dir_path: &str) -> PathBuf {
+    let trimmed = dir_path.trim();
+    if !trimmed.is_empty() && !trimmed.starts_with("__") {
+        let p = Path::new(trimmed);
+        if p.is_dir() {
+            return p.to_path_buf();
+        }
+        if let Some(parent) = p.parent()
+            && parent.is_dir()
+        {
+            return parent.to_path_buf();
+        }
+    }
+    dirs::home_dir()
+        .filter(|d| d.is_dir())
+        .unwrap_or_else(|| PathBuf::from(r"C:\"))
+}
+
+fn find_system_or_path_exe(name: &str, extra_candidates: &[String]) -> Option<PathBuf> {
+    for c in extra_candidates {
+        let p = PathBuf::from(c);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    for base in [
+        format!(r"{windir}\System32\{name}"),
+        format!(r"{windir}\System32\WindowsPowerShell\v1.0\{name}"),
+        format!(r"{windir}\{name}"),
+    ] {
+        let p = PathBuf::from(base);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    crate::archive::find_in_path(name)
+}
+
+fn shell_execute_in_dir(file: &str, params: Option<&str>, cwd: &Path) -> Result<(), String> {
+    let _com = ComGuard::init_sta();
+    let verb = to_wide_null("open");
+    let file_w = to_wide_null(file);
+    let params_w = params.map(to_wide_null);
+    let dir_w = to_wide_null(&cwd.to_string_lossy());
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file_w.as_ptr(),
+            params_w
+                .as_ref()
+                .map(|v| v.as_ptr())
+                .unwrap_or(std::ptr::null()),
+            dir_w.as_ptr(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (res as isize) <= 32 {
+        return Err(format!("Не удалось запустить «{file}» (код {})", res as isize));
+    }
+    Ok(())
+}
+
+/// Splits a quick command input into `(lowercase_head, optional_trimmed_rest)`.
+pub fn parse_quick_command_input(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\n') || trimmed.contains('\r')
+    {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('>') {
+        let r = rest.trim();
+        if r.is_empty() {
+            return None;
+        }
+        return Some((">".to_string(), r.to_string()));
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let head = parts.next()?.trim().to_ascii_lowercase();
+    let rest = parts.next().map(|s| s.trim().to_string()).unwrap_or_default();
+    if head.is_empty() {
+        None
+    } else {
+        Some((head, rest))
+    }
+}
+
+/// Launches recognized Windows quick commands (`cmd`, `powershell`, `pwsh`, `wt`, `wsl`, `bash`,
+/// `code`, `cursor`, `explorer`, `notepad`, `calc`, `mspaint`, `taskmgr`, `regedit`, `.msc`/`.cpl`,
+/// or explicit `> <shell command>`) in the current directory if the target executable exists.
+/// Returns `Ok(QuickCommandResult { launched: false, .. })` when input is not a recognized/installed command.
+pub fn run_quick_command(raw_command: &str, dir_path: &str) -> Result<QuickCommandResult, String> {
+    let Some((head, rest)) = parse_quick_command_input(raw_command) else {
+        return Ok(QuickCommandResult {
+            launched: false,
+            label: String::new(),
+            cwd: String::new(),
+        });
+    };
+
+    let working = resolve_working_dir(dir_path);
+    let cwd_str = working.to_string_lossy().into_owned();
+    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let prog = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+    let prog86 =
+        std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into());
+
+    // Explicit `> <command>` -> open interactive cmd.exe /K in current folder
+    if head == ">" {
+        let cmd_exe = find_system_or_path_exe("cmd.exe", &[])
+            .ok_or_else(|| "Командная строка cmd.exe не найдена".to_string())?;
+        Command::new(cmd_exe)
+            .arg("/K")
+            .raw_arg(&rest)
+            .current_dir(&working)
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn()
+            .map_err(|e| format!("Не удалось запустить команду: {e}"))?;
+        return Ok(QuickCommandResult {
+            launched: true,
+            label: format!("cmd: {rest}"),
+            cwd: cwd_str,
+        });
+    }
+
+    match head.as_str() {
+        "cmd" | "cmd.exe" => {
+            let Some(exe) = find_system_or_path_exe("cmd.exe", &[]) else {
+                return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
+            };
+            let mut cmd = Command::new(exe);
+            cmd.current_dir(&working).creation_flags(CREATE_NEW_CONSOLE);
+            if !rest.is_empty() {
+                cmd.raw_arg(&rest);
+            }
+            cmd.spawn()
+                .map_err(|e| format!("Не удалось запустить cmd: {e}"))?;
+            Ok(QuickCommandResult {
+                launched: true,
+                label: "Командная строка (cmd)".into(),
+                cwd: cwd_str,
+            })
+        }
+        "powershell" | "powershell.exe" | "ps" => {
+            if !rest.is_empty() && head == "ps" {
+                return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
+            }
+            let Some(exe) = find_system_or_path_exe("powershell.exe", &[]) else {
+                return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
+            };
+            let mut cmd = Command::new(exe);
+            cmd.arg("-NoExit")
+                .current_dir(&working)
+                .creation_flags(CREATE_NEW_CONSOLE);
+            if !rest.is_empty() {
+                cmd.arg("-Command").arg(&rest);
+            }
+            cmd.spawn()
+                .map_err(|e| format!("Не удалось запустить PowerShell: {e}"))?;
+            Ok(QuickCommandResult {
+                launched: true,
+                label: "Windows PowerShell".into(),
+                cwd: cwd_str,
+            })
+        }
+        "pwsh" | "pwsh.exe" => {
+            let Some(exe) = find_system_or_path_exe(
+                "pwsh.exe",
+                &[
+                    format!(r"{prog}\PowerShell\7\pwsh.exe"),
+                    format!(r"{prog}\PowerShell\7-preview\pwsh.exe"),
+                ],
+            ) else {
+                return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
+            };
+            let mut cmd = Command::new(exe);
+            cmd.arg("-NoExit")
+                .current_dir(&working)
+                .creation_flags(CREATE_NEW_CONSOLE);
+            if !rest.is_empty() {
+                cmd.arg("-Command").arg(&rest);
+            }
+            cmd.spawn()
+                .map_err(|e| format!("Не удалось запустить PowerShell 7: {e}"))?;
+            Ok(QuickCommandResult {
+                launched: true,
+                label: "PowerShell 7 (pwsh)".into(),
+                cwd: cwd_str,
+            })
+        }
+        "wt" | "wt.exe" | "terminal" => {
+            if !rest.is_empty() && head == "terminal" {
+                return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
+            }
+            let wt_arg = if cwd_str.ends_with('\\') {
+                format!("{cwd_str}.")
+            } else {
+                cwd_str.clone()
+            };
+            let wt_exe = find_system_or_path_exe(
+                "wt.exe",
+                &[format!(r"{local_app}\Microsoft\WindowsApps\wt.exe")],
+            );
+            if let Some(exe) = wt_exe {
+                let mut cmd = Command::new(exe);
+                cmd.arg("-d").arg(&wt_arg);
+                if !rest.is_empty() {
+                    cmd.raw_arg(&rest);
+                }
+                cmd.spawn()
+                    .map_err(|e| format!("Не удалось запустить Windows Terminal: {e}"))?;
+                return Ok(QuickCommandResult {
+                    launched: true,
+                    label: "Windows Terminal".into(),
+                    cwd: cwd_str,
+                });
+            }
+            if head == "terminal" {
+                open_in_terminal(&cwd_str)?;
+                return Ok(QuickCommandResult {
+                    launched: true,
+                    label: "Терминал".into(),
+                    cwd: cwd_str,
+                });
+            }
+            Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str })
+        }
+        "wsl" | "wsl.exe" => {
+            let Some(exe) = find_system_or_path_exe("wsl.exe", &[]) else {
+                return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
+            };
+            let mut cmd = Command::new(exe);
+            cmd.arg("--cd")
+                .arg(&working)
+                .creation_flags(CREATE_NEW_CONSOLE);
+            if !rest.is_empty() {
+                cmd.raw_arg(&rest);
+            }
+            cmd.spawn()
+                .map_err(|e| format!("Не удалось запустить WSL: {e}"))?;
+            Ok(QuickCommandResult {
+                launched: true,
+                label: "WSL".into(),
+                cwd: cwd_str,
+            })
+        }
+        "bash" | "bash.exe" | "git-bash" => {
+            if !rest.is_empty() {
+                return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
+            }
+            for gb in [
+                format!(r"{prog}\Git\git-bash.exe"),
+                format!(r"{prog86}\Git\git-bash.exe"),
+                format!(r"{local_app}\Programs\Git\git-bash.exe"),
+            ] {
+                if Path::new(&gb).is_file() {
+                    Command::new(&gb)
+                        .arg(format!("--cd={cwd_str}"))
+                        .spawn()
+                        .map_err(|e| format!("Не удалось запустить Git Bash: {e}"))?;
+                    return Ok(QuickCommandResult {
+                        launched: true,
+                        label: "Git Bash".into(),
+                        cwd: cwd_str,
+                    });
+                }
+            }
+            if let Some(exe) = find_system_or_path_exe(
+                "bash.exe",
+                &[format!(r"{prog}\Git\bin\bash.exe")],
+            ) {
+                Command::new(exe)
+                    .current_dir(&working)
+                    .creation_flags(CREATE_NEW_CONSOLE)
+                    .spawn()
+                    .map_err(|e| format!("Не удалось запустить Bash: {e}"))?;
+                return Ok(QuickCommandResult {
+                    launched: true,
+                    label: "Bash".into(),
+                    cwd: cwd_str,
+                });
+            }
+            Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str })
+        }
+        "code" => {
+            if !rest.is_empty() && rest != "." {
+                return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
+            }
+            let Some(exe) = find_system_or_path_exe(
+                "Code.exe",
+                &[
+                    format!(r"{local_app}\Programs\Microsoft VS Code\Code.exe"),
+                    format!(r"{prog}\Microsoft VS Code\Code.exe"),
+                ],
+            ) else {
+                return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
+            };
+            Command::new(exe)
+                .arg(&working)
+                .spawn()
+                .map_err(|e| format!("Не удалось запустить VS Code: {e}"))?;
+            Ok(QuickCommandResult {
+                launched: true,
+                label: "VS Code".into(),
+                cwd: cwd_str,
+            })
+        }
+        "cursor" => {
+            if !rest.is_empty() && rest != "." {
+                return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
+            }
+            let Some(exe) = find_system_or_path_exe(
+                "Cursor.exe",
+                &[format!(r"{local_app}\Programs\cursor\Cursor.exe")],
+            ) else {
+                return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
+            };
+            Command::new(exe)
+                .arg(&working)
+                .spawn()
+                .map_err(|e| format!("Не удалось запустить Cursor: {e}"))?;
+            Ok(QuickCommandResult {
+                launched: true,
+                label: "Cursor".into(),
+                cwd: cwd_str,
+            })
+        }
+        "explorer" | "explorer.exe" => {
+            if !rest.is_empty() && rest != "." {
+                return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
+            }
+            Command::new("explorer.exe")
+                .arg(&working)
+                .spawn()
+                .map_err(|e| format!("Не удалось открыть Проводник Windows: {e}"))?;
+            Ok(QuickCommandResult {
+                launched: true,
+                label: "Проводник Windows".into(),
+                cwd: cwd_str,
+            })
+        }
+        "notepad++" => {
+            if !rest.is_empty() {
+                return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
+            }
+            let Some(exe) = find_system_or_path_exe(
+                "notepad++.exe",
+                &[
+                    format!(r"{prog}\Notepad++\notepad++.exe"),
+                    format!(r"{prog86}\Notepad++\notepad++.exe"),
+                ],
+            ) else {
+                return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
+            };
+            Command::new(exe)
+                .current_dir(&working)
+                .spawn()
+                .map_err(|e| format!("Не удалось запустить Notepad++: {e}"))?;
+            Ok(QuickCommandResult {
+                launched: true,
+                label: "Notepad++".into(),
+                cwd: cwd_str,
+            })
+        }
+        // Standard Windows desktop & admin utilities (launched via ShellExecuteW so UAC works cleanly)
+        "notepad" | "notepad.exe"
+        | "calc" | "calc.exe"
+        | "mspaint" | "mspaint.exe"
+        | "taskmgr" | "taskmgr.exe"
+        | "control" | "control.exe"
+        | "regedit" | "regedit.exe"
+        | "msconfig" | "msconfig.exe"
+        | "dxdiag" | "dxdiag.exe"
+        | "winver" | "winver.exe"
+        | "resmon" | "resmon.exe"
+        | "perfmon" | "perfmon.exe"
+        | "mstsc" | "mstsc.exe"
+        | "snippingtool" | "snippingtool.exe"
+        | "charmap" | "charmap.exe" => {
+            if !rest.is_empty() {
+                return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
+            }
+            let exe_name = if head.ends_with(".exe") {
+                head.clone()
+            } else {
+                format!("{head}.exe")
+            };
+            let Some(exe_path) = find_system_or_path_exe(&exe_name, &[]) else {
+                return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
+            };
+            shell_execute_in_dir(&exe_path.to_string_lossy(), None, &working)?;
+            Ok(QuickCommandResult {
+                launched: true,
+                label: head,
+                cwd: cwd_str,
+            })
+        }
+        "services.msc" | "devmgmt.msc" | "diskmgmt.msc" | "eventvwr.msc" | "gpedit.msc"
+        | "taskschd.msc" | "appwiz.cpl" | "ncpa.cpl" | "sysdm.cpl" | "firewall.cpl"
+        | "timedate.cpl" | "intl.cpl" => {
+            if !rest.is_empty() {
+                return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
+            }
+            let Some(file_path) = find_system_or_path_exe(&head, &[]) else {
+                return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
+            };
+            shell_execute_in_dir(&file_path.to_string_lossy(), None, &working)?;
+            Ok(QuickCommandResult {
+                launched: true,
+                label: head,
+                cwd: cwd_str,
+            })
+        }
+        _ => Ok(QuickCommandResult {
+            launched: false,
+            label: String::new(),
+            cwd: cwd_str,
+        }),
+    }
+}
+
 pub fn show_in_explorer(path: &str) -> Result<(), String> {
     if path.is_empty() || path.contains('"') || path.contains('\0') {
         return Err("Некорректный путь для Проводника Windows".into());
@@ -2341,5 +2772,29 @@ mod tests {
 
         let _ = std::fs::remove_file(&tmp);
         assert!(create_hdrop_data_object(&["__TRASH__/1".to_string()]).is_err());
+    }
+
+    #[test]
+    fn test_quick_command_parsing_and_unknown_rejection() {
+        assert_eq!(
+            parse_quick_command_input("  CMD  "),
+            Some(("cmd".to_string(), String::new()))
+        );
+        assert_eq!(
+            parse_quick_command_input("cmd /k dir"),
+            Some(("cmd".to_string(), "/k dir".to_string()))
+        );
+        assert_eq!(
+            parse_quick_command_input("> git status"),
+            Some((">".to_string(), "git status".to_string()))
+        );
+        assert_eq!(parse_quick_command_input(">   "), None);
+        assert_eq!(parse_quick_command_input(""), None);
+
+        // Ordinary search words (even if System32 has find.exe/sort.exe) MUST NOT launch
+        for word in ["find", "sort", "tree", "readme", "photo", "shutdown"] {
+            let res = run_quick_command(word, r"C:\").unwrap();
+            assert!(!res.launched, "search word `{word}` must not launch as quick command");
+        }
     }
 }

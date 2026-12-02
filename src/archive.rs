@@ -1,14 +1,242 @@
 use crate::fs_ops::unique_target_path;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use walkdir::WalkDir;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+const ARCHIVE_BUF_SIZE: usize = 256 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct ArchiveProgress {
+    pub percent: Option<u8>,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub current_name: String,
+}
+
+fn percent_from_bytes(done: u64, total: u64) -> u8 {
+    if total == 0 {
+        return 100;
+    }
+    ((done.saturating_mul(100)) / total).min(100) as u8
+}
+
+fn measure_archive_sources_bytes(sources: &[String]) -> u64 {
+    let mut total = 0u64;
+    for s in sources {
+        let p = Path::new(s);
+        let Ok(meta) = fs::symlink_metadata(p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_file() {
+            total = total.saturating_add(meta.len().max(1));
+        } else if meta.is_dir() {
+            for entry in WalkDir::new(p)
+                .follow_links(false)
+                .into_iter()
+                .filter_map(Result::ok)
+            {
+                if entry.file_type().is_file() {
+                    let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    total = total.saturating_add(sz.max(1));
+                }
+            }
+        }
+    }
+    total.max(1)
+}
+
+fn copy_stream_with_progress<R: Read + ?Sized, W: Write + ?Sized>(
+    reader: &mut R,
+    writer: &mut W,
+    done_bytes: &mut u64,
+    total_bytes: u64,
+    name: &str,
+    on_progress: &mut dyn FnMut(ArchiveProgress),
+) -> io::Result<()> {
+    let mut buf = vec![0u8; ARCHIVE_BUF_SIZE];
+    let mut copied = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+        copied = copied.saturating_add(n as u64);
+        *done_bytes = done_bytes.saturating_add(n as u64);
+        on_progress(ArchiveProgress {
+            percent: Some(percent_from_bytes(*done_bytes, total_bytes)),
+            done_bytes: *done_bytes,
+            total_bytes,
+            current_name: name.to_string(),
+        });
+    }
+    if copied == 0 {
+        *done_bytes = done_bytes.saturating_add(1);
+        on_progress(ArchiveProgress {
+            percent: Some(percent_from_bytes(*done_bytes, total_bytes)),
+            done_bytes: *done_bytes,
+            total_bytes,
+            current_name: name.to_string(),
+        });
+    }
+    Ok(())
+}
+
+struct ProgressReader<'a, R: Read> {
+    inner: R,
+    done_bytes: &'a mut u64,
+    total_bytes: u64,
+    name: String,
+    had_bytes: bool,
+    on_progress: &'a mut dyn FnMut(ArchiveProgress),
+}
+
+impl<R: Read> Read for ProgressReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.had_bytes = true;
+            *self.done_bytes = self.done_bytes.saturating_add(n as u64);
+            (self.on_progress)(ArchiveProgress {
+                percent: Some(percent_from_bytes(*self.done_bytes, self.total_bytes)),
+                done_bytes: *self.done_bytes,
+                total_bytes: self.total_bytes,
+                current_name: self.name.clone(),
+            });
+        } else if !self.had_bytes {
+            self.had_bytes = true;
+            *self.done_bytes = self.done_bytes.saturating_add(1);
+            (self.on_progress)(ArchiveProgress {
+                percent: Some(percent_from_bytes(*self.done_bytes, self.total_bytes)),
+                done_bytes: *self.done_bytes,
+                total_bytes: self.total_bytes,
+                current_name: self.name.clone(),
+            });
+        }
+        Ok(n)
+    }
+}
+
+/// Parses the latest `NN%` progress value (0..=100) from 7-Zip `-bsp1` or Rar/UnRAR CLI output.
+pub fn parse_cli_percent(chunk: &str) -> Option<u8> {
+    let bytes = chunk.as_bytes();
+    let mut found: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i > 0 {
+            let mut start = i;
+            while start > 0 && bytes[start - 1].is_ascii_digit() {
+                start -= 1;
+            }
+            if start < i
+                && let Ok(val) = chunk[start..i].parse::<u32>()
+                && val <= 100
+            {
+                found = Some(val as u8);
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+fn run_cli_with_progress(
+    cmd: &mut Command,
+    fallback_name: &str,
+    on_progress: &mut dyn FnMut(ArchiveProgress),
+) -> Result<(bool, String, String), String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Не удалось запустить архиватор: {e}"))?;
+
+    let stderr_handle = child.stderr.take().map(|mut err_pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err_pipe.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+
+    let mut stdout_acc = String::new();
+    let mut last_pct: Option<u8> = None;
+    if let Some(mut out_pipe) = child.stdout.take() {
+        let mut raw = [0u8; 512];
+        let mut line_buf = Vec::<u8>::with_capacity(256);
+        loop {
+            match out_pipe.read(&mut raw) {
+                Ok(0) => break,
+                Ok(n) => {
+                    for &b in &raw[..n] {
+                        if b == b'\r' || b == b'\n' || b == 0x08 {
+                            if !line_buf.is_empty() {
+                                let seg = String::from_utf8_lossy(&line_buf);
+                                if let Some(pct) = parse_cli_percent(&seg) {
+                                    if last_pct != Some(pct) {
+                                        last_pct = Some(pct);
+                                        on_progress(ArchiveProgress {
+                                            percent: Some(pct),
+                                            done_bytes: 0,
+                                            total_bytes: 0,
+                                            current_name: fallback_name.to_string(),
+                                        });
+                                    }
+                                } else if stdout_acc.len() < 4096 {
+                                    let trimmed = seg.trim();
+                                    if !trimmed.is_empty() {
+                                        if !stdout_acc.is_empty() {
+                                            stdout_acc.push('\n');
+                                        }
+                                        stdout_acc.push_str(trimmed);
+                                    }
+                                }
+                                line_buf.clear();
+                            }
+                        } else {
+                            line_buf.push(b);
+                        }
+                    }
+                    // Also check partial buffer for immediate `NN%` updates without trailing CR
+                    if !line_buf.is_empty() {
+                        let seg = String::from_utf8_lossy(&line_buf);
+                        if let Some(pct) = parse_cli_percent(&seg)
+                            && last_pct != Some(pct)
+                        {
+                            last_pct = Some(pct);
+                            on_progress(ArchiveProgress {
+                                percent: Some(pct),
+                                done_bytes: 0,
+                                total_bytes: 0,
+                                current_name: fallback_name.to_string(),
+                            });
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("Ошибка ожидания архиватора: {e}"))?;
+    let stderr_str = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    Ok((status.success(), stdout_acc, stderr_str))
+}
 
 /// Safe PATH scanner that NEVER executes `where.exe` and explicitly skips empty / `.` entries
 /// to prevent CWD binary hijacking.
@@ -154,10 +382,29 @@ fn verify_parent_within(dest_canon: &Path, target: &Path) -> Result<(), String> 
 }
 
 pub fn extract_zip_safe(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    extract_zip_safe_with_progress(zip_path, dest_dir, |_| {})
+}
+
+pub fn extract_zip_safe_with_progress<F: FnMut(ArchiveProgress)>(
+    zip_path: &Path,
+    dest_dir: &Path,
+    mut on_progress: F,
+) -> Result<(), String> {
     fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
     let dest_canon = fs::canonicalize(dest_dir).map_err(|e| e.to_string())?;
     let f = File::open(zip_path).map_err(|e| format!("Не удалось открыть ZIP: {e}"))?;
     let mut archive = ZipArchive::new(f).map_err(|e| format!("Битый ZIP архив: {e}"))?;
+
+    let mut total_bytes = 0u64;
+    for i in 0..archive.len() {
+        if let Ok(item) = archive.by_index_raw(i)
+            && !item.is_dir()
+        {
+            total_bytes = total_bytes.saturating_add(item.size().max(1));
+        }
+    }
+    let total_bytes = total_bytes.max(1);
+    let mut done_bytes = 0u64;
 
     for i in 0..archive.len() {
         let mut item = archive.by_index(i).map_err(|e| e.to_string())?;
@@ -175,41 +422,94 @@ pub fn extract_zip_safe(zip_path: &Path, dest_dir: &Path) -> Result<(), String> 
         } else {
             verify_parent_within(&dest_canon, &out_file)?;
             let mut writer = File::create(&out_file).map_err(|e| e.to_string())?;
-            io::copy(&mut item, &mut writer).map_err(|e| e.to_string())?;
+            let display_name = out_file
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| raw_name.clone());
+            copy_stream_with_progress(
+                &mut item,
+                &mut writer,
+                &mut done_bytes,
+                total_bytes,
+                &display_name,
+                &mut on_progress,
+            )
+            .map_err(|e| e.to_string())?;
             let _ = writer.flush();
         }
     }
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn extract_7z_rust_safe(arc_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    extract_7z_rust_safe_with_progress(arc_path, dest_dir, |_| {})
+}
+
+pub fn extract_7z_rust_safe_with_progress<F: FnMut(ArchiveProgress)>(
+    arc_path: &Path,
+    dest_dir: &Path,
+    mut on_progress: F,
+) -> Result<(), String> {
     fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
     let dest_canon = fs::canonicalize(dest_dir).map_err(|e| e.to_string())?;
 
-    sevenz_rust::decompress_file_with_extract_fn(arc_path, &dest_canon, |entry, reader, _| {
-        let raw_name = entry.name();
-        if raw_name.trim_end_matches(['/', '\\']).is_empty() {
-            return Ok(true);
-        }
-        let out_path = safe_extract_target(&dest_canon, raw_name)
-            .map_err(sevenz_rust::Error::other)?;
-        if entry.is_directory() {
-            fs::create_dir_all(&out_path).map_err(sevenz_rust::Error::io)?;
-            let canon_dir = fs::canonicalize(&out_path).map_err(sevenz_rust::Error::io)?;
-            if !canon_dir.starts_with(&dest_canon) {
-                return Err(sevenz_rust::Error::other(
-                    "Отклонена небезопасная папка в 7Z архиве",
-                ));
+    let mut file = File::open(arc_path).map_err(|e| format!("Не удалось открыть 7Z архив: {e}"))?;
+    let len = file
+        .seek(SeekFrom::End(0))
+        .map_err(|e| format!("Не удалось прочитать размер 7Z архива: {e}"))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("Не удалось прочитать 7Z архив: {e}"))?;
+
+    let mut seven = sevenz_rust::SevenZReader::new(file, len, sevenz_rust::Password::empty())
+        .map_err(|e| format!("Не удалось открыть 7Z архив: {e}"))?;
+    let total_bytes: u64 = seven
+        .archive()
+        .files
+        .iter()
+        .filter(|e| !e.is_directory())
+        .map(|e| e.size().max(1))
+        .sum::<u64>()
+        .max(1);
+    let mut done_bytes = 0u64;
+
+    seven
+        .for_each_entries(|entry, reader| {
+            let raw_name = entry.name();
+            if raw_name.trim_end_matches(['/', '\\']).is_empty() {
+                return Ok(true);
             }
-        } else {
-            verify_parent_within(&dest_canon, &out_path).map_err(sevenz_rust::Error::other)?;
-            let mut writer = File::create(&out_path).map_err(sevenz_rust::Error::io)?;
-            io::copy(reader, &mut writer).map_err(sevenz_rust::Error::io)?;
-            let _ = writer.flush();
-        }
-        Ok(true)
-    })
-    .map_err(|e| format!("Не удалось распаковать 7Z архив: {e}"))
+            let out_path = safe_extract_target(&dest_canon, raw_name)
+                .map_err(sevenz_rust::Error::other)?;
+            if entry.is_directory() {
+                fs::create_dir_all(&out_path).map_err(sevenz_rust::Error::io)?;
+                let canon_dir = fs::canonicalize(&out_path).map_err(sevenz_rust::Error::io)?;
+                if !canon_dir.starts_with(&dest_canon) {
+                    return Err(sevenz_rust::Error::other(
+                        "Отклонена небезопасная папка в 7Z архиве",
+                    ));
+                }
+            } else {
+                verify_parent_within(&dest_canon, &out_path).map_err(sevenz_rust::Error::other)?;
+                let mut writer = File::create(&out_path).map_err(sevenz_rust::Error::io)?;
+                let display_name = out_path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| raw_name.to_string());
+                copy_stream_with_progress(
+                    reader,
+                    &mut writer,
+                    &mut done_bytes,
+                    total_bytes,
+                    &display_name,
+                    &mut on_progress,
+                )
+                .map_err(sevenz_rust::Error::io)?;
+                let _ = writer.flush();
+            }
+            Ok(true)
+        })
+        .map_err(|e| format!("Не удалось распаковать 7Z архив: {e}"))
 }
 
 fn archive_base_name(sources: &[String], target_dir: &Path) -> String {
@@ -249,13 +549,24 @@ fn relative_archive_path(src: &Path, entry_path: &Path) -> Option<String> {
     }
 }
 
+#[allow(dead_code)]
 pub fn compress_zip(sources: &[String], target_dir_str: &str) -> Result<String, String> {
+    compress_zip_with_progress(sources, target_dir_str, |_| {})
+}
+
+pub fn compress_zip_with_progress<F: FnMut(ArchiveProgress)>(
+    sources: &[String],
+    target_dir_str: &str,
+    mut on_progress: F,
+) -> Result<String, String> {
     if sources.is_empty() {
         return Err("Не выбраны файлы для архивации".into());
     }
     let target_dir = Path::new(target_dir_str);
     let base = archive_base_name(sources, target_dir);
     let out_path = unique_target_path(target_dir, &format!("{base}.zip"));
+    let total_bytes = measure_archive_sources_bytes(sources);
+    let mut done_bytes = 0u64;
 
     let res = (|| -> Result<(), String> {
         let file = File::create(&out_path).map_err(|e| format!("Не удалось создать ZIP: {e}"))?;
@@ -291,10 +602,22 @@ pub fn compress_zip(sources: &[String], target_dir_str: &str) -> Result<String, 
                         zip.add_directory(dir_name, opts)
                             .map_err(|e| format!("Ошибка ZIP: {e}"))?;
                     } else if ft.is_file() {
+                        let display_name = p
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| rel.clone());
                         zip.start_file(rel, opts)
                             .map_err(|e| format!("Ошибка ZIP: {e}"))?;
                         let mut f = File::open(p).map_err(|e| e.to_string())?;
-                        io::copy(&mut f, &mut zip).map_err(|e| e.to_string())?;
+                        copy_stream_with_progress(
+                            &mut f,
+                            &mut zip,
+                            &mut done_bytes,
+                            total_bytes,
+                            &display_name,
+                            &mut on_progress,
+                        )
+                        .map_err(|e| e.to_string())?;
                     }
                 }
             } else if meta.is_file() {
@@ -302,10 +625,18 @@ pub fn compress_zip(sources: &[String], target_dir_str: &str) -> Result<String, 
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "file".into());
-                zip.start_file(name, opts)
+                zip.start_file(name.clone(), opts)
                     .map_err(|e| format!("Ошибка ZIP: {e}"))?;
                 let mut f = File::open(src).map_err(|e| e.to_string())?;
-                io::copy(&mut f, &mut zip).map_err(|e| e.to_string())?;
+                copy_stream_with_progress(
+                    &mut f,
+                    &mut zip,
+                    &mut done_bytes,
+                    total_bytes,
+                    &name,
+                    &mut on_progress,
+                )
+                .map_err(|e| e.to_string())?;
             }
         }
 
@@ -321,15 +652,25 @@ pub fn compress_zip(sources: &[String], target_dir_str: &str) -> Result<String, 
     Ok(out_path.to_string_lossy().into_owned())
 }
 
+#[allow(dead_code)]
 pub fn compress_7z(sources: &[String], target_dir_str: &str) -> Result<String, String> {
+    compress_7z_with_progress(sources, target_dir_str, |_| {})
+}
+
+pub fn compress_7z_with_progress<F: FnMut(ArchiveProgress)>(
+    sources: &[String],
+    target_dir_str: &str,
+    mut on_progress: F,
+) -> Result<String, String> {
     if sources.is_empty() {
         return Err("Не выбраны файлы для архивации".into());
     }
     let target_dir = Path::new(target_dir_str);
     let base = archive_base_name(sources, target_dir);
-    let out_path = unique_target_path(target_dir, &format!("{base}.7z"));
+    let out_name = format!("{base}.7z");
+    let out_path = unique_target_path(target_dir, &out_name);
 
-    // Prefer native 7z.exe if installed (fastest multithreaded LZMA2)
+    // Prefer native 7z.exe if installed (fastest multithreaded LZMA2, live -bsp1 progress)
     if let Some(sevenz_exe) = find_7zip_exe() {
         let canon_out = canonical_cli_output_path(&out_path)?;
         let mut canon_sources = Vec::with_capacity(sources.len());
@@ -345,20 +686,16 @@ pub fn compress_7z(sources: &[String], target_dir_str: &str) -> Result<String, S
         let mut cmd = Command::new(&sevenz_exe);
         cmd.creation_flags(CREATE_NO_WINDOW)
             .current_dir(target_dir)
-            .args(["a", "-t7z", "-mx=5", "-y", "--"])
+            .args(["a", "-t7z", "-mx=5", "-y", "-bsp1", "--"])
             .arg(&canon_out);
         for s in &canon_sources {
             cmd.arg(s);
         }
-        let output = cmd
-            .output()
-            .map_err(|e| format!("Не удалось запустить 7-Zip: {e}"))?;
-        if output.status.success() {
+        let (ok, stdout, stderr) = run_cli_with_progress(&mut cmd, &out_name, &mut on_progress)?;
+        if ok {
             return Ok(out_path.to_string_lossy().into_owned());
         }
         let _ = fs::remove_file(&out_path);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
         let detail = if !stderr.trim().is_empty() {
             stderr.trim()
         } else {
@@ -372,6 +709,8 @@ pub fn compress_7z(sources: &[String], target_dir_str: &str) -> Result<String, S
     }
 
     // Pure-Rust fallback using sevenz-rust (works when 7-Zip is not installed)
+    let total_bytes = measure_archive_sources_bytes(sources);
+    let mut done_bytes = 0u64;
     let res = (|| -> Result<(), String> {
         let mut writer = sevenz_rust::SevenZWriter::create(&out_path)
             .map_err(|e| format!("Не удалось создать 7Z архив: {e}"))?;
@@ -398,15 +737,27 @@ pub fn compress_7z(sources: &[String], target_dir_str: &str) -> Result<String, S
                     let Some(rel) = relative_archive_path(src, p) else {
                         continue;
                     };
-                    let sz_entry = sevenz_rust::SevenZArchiveEntry::from_path(p, rel);
+                    let sz_entry = sevenz_rust::SevenZArchiveEntry::from_path(p, rel.clone());
                     if ft.is_dir() {
                         writer
                             .push_archive_entry::<File>(sz_entry, None)
                             .map_err(|e| format!("Ошибка 7Z: {e}"))?;
                     } else if ft.is_file() {
                         let f = File::open(p).map_err(|e| e.to_string())?;
+                        let display_name = p
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or(rel);
+                        let pr = ProgressReader {
+                            inner: f,
+                            done_bytes: &mut done_bytes,
+                            total_bytes,
+                            name: display_name,
+                            had_bytes: false,
+                            on_progress: &mut on_progress,
+                        };
                         writer
-                            .push_archive_entry(sz_entry, Some(f))
+                            .push_archive_entry(sz_entry, Some(pr))
                             .map_err(|e| format!("Ошибка 7Z: {e}"))?;
                     }
                 }
@@ -415,10 +766,18 @@ pub fn compress_7z(sources: &[String], target_dir_str: &str) -> Result<String, S
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "file".into());
-                let sz_entry = sevenz_rust::SevenZArchiveEntry::from_path(src, name);
+                let sz_entry = sevenz_rust::SevenZArchiveEntry::from_path(src, name.clone());
                 let f = File::open(src).map_err(|e| e.to_string())?;
+                let pr = ProgressReader {
+                    inner: f,
+                    done_bytes: &mut done_bytes,
+                    total_bytes,
+                    name,
+                    had_bytes: false,
+                    on_progress: &mut on_progress,
+                };
                 writer
-                    .push_archive_entry(sz_entry, Some(f))
+                    .push_archive_entry(sz_entry, Some(pr))
                     .map_err(|e| format!("Ошибка 7Z: {e}"))?;
             }
         }
@@ -436,7 +795,16 @@ pub fn compress_7z(sources: &[String], target_dir_str: &str) -> Result<String, S
     Ok(out_path.to_string_lossy().into_owned())
 }
 
+#[allow(dead_code)]
 pub fn compress_rar(sources: &[String], target_dir_str: &str) -> Result<String, String> {
+    compress_rar_with_progress(sources, target_dir_str, |_| {})
+}
+
+pub fn compress_rar_with_progress<F: FnMut(ArchiveProgress)>(
+    sources: &[String],
+    target_dir_str: &str,
+    mut on_progress: F,
+) -> Result<String, String> {
     if sources.is_empty() {
         return Err("Не выбраны файлы для архивации".into());
     }
@@ -445,7 +813,8 @@ pub fn compress_rar(sources: &[String], target_dir_str: &str) -> Result<String, 
 
     let target_dir = Path::new(target_dir_str);
     let base = archive_base_name(sources, target_dir);
-    let out_path = unique_target_path(target_dir, &format!("{base}.rar"));
+    let out_name = format!("{base}.rar");
+    let out_path = unique_target_path(target_dir, &out_name);
     let canon_out = canonical_cli_output_path(&out_path)?;
 
     let mut canon_sources = Vec::with_capacity(sources.len());
@@ -459,42 +828,57 @@ pub fn compress_rar(sources: &[String], target_dir_str: &str) -> Result<String, 
         return Err("Не найдены файлы для архивации".into());
     }
 
-    let mut cmd = Command::new(&rar_exe);
-    cmd.creation_flags(CREATE_NO_WINDOW)
-        .current_dir(target_dir)
-        .args(["a", "-@", "-ep1", "-r", "-m3", "-idq", "--"])
-        .arg(&canon_out);
+    let is_console_rar = rar_exe
+        .file_name()
+        .map(|n| n.to_string_lossy().eq_ignore_ascii_case("rar.exe"))
+        .unwrap_or(false);
 
+    let mut cmd = Command::new(&rar_exe);
+    cmd.creation_flags(CREATE_NO_WINDOW).current_dir(target_dir);
+    if is_console_rar {
+        cmd.args(["a", "-@", "-ep1", "-r", "-m3", "-idc", "-y", "--"]);
+    } else {
+        on_progress(ArchiveProgress {
+            percent: None,
+            done_bytes: 0,
+            total_bytes: 0,
+            current_name: out_name.clone(),
+        });
+        cmd.args(["a", "-@", "-ep1", "-r", "-m3", "-idq", "-ibck", "-y", "--"]);
+    }
+    cmd.arg(&canon_out);
     for s in &canon_sources {
         cmd.arg(s);
     }
 
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Не удалось запустить WinRAR: {e}"))?;
-
-    if !output.status.success() {
+    let (ok, _stdout, stderr) = run_cli_with_progress(&mut cmd, &out_name, &mut on_progress)?;
+    if !ok {
         let _ = fs::remove_file(&out_path);
-        let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(format!("WinRAR вернул ошибку: {}", stderr.trim()));
     }
 
     Ok(out_path.to_string_lossy().into_owned())
 }
 
-fn run_7z_extract(sevenz_exe: &Path, arc_canon: &Path, dest_canon: &Path) -> Result<(), String> {
+fn run_7z_extract(
+    sevenz_exe: &Path,
+    arc_canon: &Path,
+    dest_canon: &Path,
+    on_progress: &mut dyn FnMut(ArchiveProgress),
+) -> Result<(), String> {
     let out_arg = format!("-o{}", dest_canon.to_string_lossy());
-    let output = Command::new(sevenz_exe)
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["x", "-y", &out_arg, "--"])
-        .arg(arc_canon)
-        .output()
-        .map_err(|e| format!("Ошибка запуска 7-Zip: {e}"))?;
-    if output.status.success() {
+    let arc_name = arc_canon
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "архив".into());
+    let mut cmd = Command::new(sevenz_exe);
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .args(["x", "-y", "-bsp1", &out_arg, "--"])
+        .arg(arc_canon);
+    let (ok, stdout, stderr) = run_cli_with_progress(&mut cmd, &arc_name, on_progress)?;
+    if ok {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stdout = String::from_utf8_lossy(&output.stdout);
     let msg = if !stderr.trim().is_empty() {
         stderr.trim()
     } else {
@@ -507,22 +891,43 @@ fn run_7z_extract(sevenz_exe: &Path, arc_canon: &Path, dest_canon: &Path) -> Res
     })
 }
 
-fn run_unrar_extract(tool: &Path, arc_canon: &Path, dest_canon: &Path) -> Result<(), String> {
+fn run_unrar_extract(
+    tool: &Path,
+    arc_canon: &Path,
+    dest_canon: &Path,
+    on_progress: &mut dyn FnMut(ArchiveProgress),
+) -> Result<(), String> {
     let mut dest_arg = dest_canon.to_string_lossy().into_owned();
     if !dest_arg.ends_with('\\') {
         dest_arg.push('\\');
     }
-    let output = Command::new(tool)
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["x", "-@", "-o+", "-idq", "--"])
-        .arg(arc_canon)
-        .arg(&dest_arg)
-        .output()
-        .map_err(|e| format!("Ошибка запуска UnRAR: {e}"))?;
-    if output.status.success() {
+    let arc_name = arc_canon
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "архив".into());
+    let is_console_unrar = tool
+        .file_name()
+        .map(|n| n.to_string_lossy().eq_ignore_ascii_case("unrar.exe"))
+        .unwrap_or(false);
+
+    let mut cmd = Command::new(tool);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    if is_console_unrar {
+        cmd.args(["x", "-@", "-o+", "-idc", "-y", "--"]);
+    } else {
+        on_progress(ArchiveProgress {
+            percent: None,
+            done_bytes: 0,
+            total_bytes: 0,
+            current_name: arc_name.clone(),
+        });
+        cmd.args(["x", "-@", "-o+", "-idq", "-ibck", "-y", "--"]);
+    }
+    cmd.arg(arc_canon).arg(&dest_arg);
+    let (ok, _stdout, stderr) = run_cli_with_progress(&mut cmd, &arc_name, on_progress)?;
+    if ok {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
     Err(if stderr.trim().is_empty() {
         "WinRAR / UnRAR не смог распаковать архив".into()
     } else {
@@ -541,7 +946,16 @@ fn cleanup_empty_dest(dest_dir: &Path, created_subfolder: bool) {
     }
 }
 
+#[allow(dead_code)]
 pub fn extract_archive(archive_path_str: &str, into_subfolder: bool) -> Result<String, String> {
+    extract_archive_with_progress(archive_path_str, into_subfolder, |_| {})
+}
+
+pub fn extract_archive_with_progress<F: FnMut(ArchiveProgress)>(
+    archive_path_str: &str,
+    into_subfolder: bool,
+    mut on_progress: F,
+) -> Result<String, String> {
     let arc_path = Path::new(archive_path_str);
     if !arc_path.is_file() {
         return Err("Архив не найден".into());
@@ -568,23 +982,23 @@ pub fn extract_archive(archive_path_str: &str, into_subfolder: bool) -> Result<S
         .to_lowercase();
 
     let result: Result<(), String> = match ext.as_str() {
-        "zip" => extract_zip_safe(arc_path, &dest_dir),
+        "zip" => extract_zip_safe_with_progress(arc_path, &dest_dir, &mut on_progress),
         "7z" => {
             if let Some(sevenz_exe) = find_7zip_exe() {
                 let arc_canon = canonical_cli_path(arc_path)?;
                 let dest_canon = canonical_cli_path(&dest_dir)?;
-                run_7z_extract(&sevenz_exe, &arc_canon, &dest_canon)
+                run_7z_extract(&sevenz_exe, &arc_canon, &dest_canon, &mut on_progress)
             } else {
-                extract_7z_rust_safe(arc_path, &dest_dir)
+                extract_7z_rust_safe_with_progress(arc_path, &dest_dir, &mut on_progress)
             }
         }
         "rar" => {
             let arc_canon = canonical_cli_path(arc_path)?;
             let dest_canon = canonical_cli_path(&dest_dir)?;
             if let Some(tool) = find_winrar_tool(&["UnRAR.exe", "WinRAR.exe"]) {
-                run_unrar_extract(&tool, &arc_canon, &dest_canon)
+                run_unrar_extract(&tool, &arc_canon, &dest_canon, &mut on_progress)
             } else if let Some(sevenz_exe) = find_7zip_exe() {
-                run_7z_extract(&sevenz_exe, &arc_canon, &dest_canon)
+                run_7z_extract(&sevenz_exe, &arc_canon, &dest_canon, &mut on_progress)
             } else {
                 Err("Для распаковки .rar требуется WinRAR или 7-Zip".into())
             }
@@ -593,7 +1007,7 @@ pub fn extract_archive(archive_path_str: &str, into_subfolder: bool) -> Result<S
             if let Some(sevenz_exe) = find_7zip_exe() {
                 let arc_canon = canonical_cli_path(arc_path)?;
                 let dest_canon = canonical_cli_path(&dest_dir)?;
-                run_7z_extract(&sevenz_exe, &arc_canon, &dest_canon)
+                run_7z_extract(&sevenz_exe, &arc_canon, &dest_canon, &mut on_progress)
             } else {
                 Err(format!("Для распаковки .{ext} требуется 7-Zip"))
             }
@@ -706,6 +1120,47 @@ mod tests {
         }
         assert!(extract_7z_rust_safe(&bad_7z, &dest).is_err());
         assert!(!tmp.join("escaped_7z.txt").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_cli_percent_parser_and_zip_progress() {
+        assert_eq!(parse_cli_percent("  42% 3 + folder/file.txt"), Some(42));
+        assert_eq!(parse_cli_percent(" 0%  15% 100%"), Some(100));
+        assert_eq!(parse_cli_percent("Adding file.bin   73%"), Some(73));
+        assert_eq!(parse_cli_percent("no percent here 105%"), None);
+
+        let tmp = std::env::temp_dir().join(format!("rika_arc_prog_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let src_file = tmp.join("data.bin");
+        fs::write(&src_file, vec![0x5Au8; 400 * 1024]).unwrap();
+
+        let mut comp_pcts = Vec::new();
+        let zip_path = compress_zip_with_progress(
+            &[src_file.to_string_lossy().into_owned()],
+            &tmp.to_string_lossy(),
+            |ap| {
+                if let Some(p) = ap.percent {
+                    comp_pcts.push(p);
+                }
+            },
+        )
+        .unwrap();
+        assert!(!comp_pcts.is_empty());
+        assert_eq!(*comp_pcts.last().unwrap(), 100);
+
+        let mut ext_pcts = Vec::new();
+        let extracted = extract_archive_with_progress(&zip_path, true, |ap| {
+            if let Some(p) = ap.percent {
+                ext_pcts.push(p);
+            }
+        })
+        .unwrap();
+        assert!(Path::new(&extracted).join("data.bin").exists());
+        assert!(!ext_pcts.is_empty());
+        assert_eq!(*ext_pcts.last().unwrap(), 100);
 
         let _ = fs::remove_dir_all(&tmp);
     }

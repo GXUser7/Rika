@@ -48,6 +48,7 @@ enum UserEvent {
     },
     FsChanged(String),
     UpdaterState(Value),
+    OpProgress(Value),
     WindowAction(String),
     ArmExternalDrag {
         paths: Vec<String>,
@@ -127,7 +128,7 @@ impl Clone for SharedState {
     }
 }
 
-fn load_window_icon() -> Option<Icon> {
+fn load_window_icon_from_png() -> Option<Icon> {
     let decoder = png::Decoder::new(ICON_PNG);
     let mut reader = decoder.read_info().ok()?;
     let mut buf = vec![0; reader.output_buffer_size()];
@@ -144,6 +145,47 @@ fn load_window_icon() -> Option<Icon> {
         _ => return None,
     };
     Icon::from_rgba(rgba, info.width, info.height).ok()
+}
+
+fn load_window_icons() -> (Option<Icon>, Option<Icon>) {
+    #[cfg(target_os = "windows")]
+    {
+        use tao::dpi::PhysicalSize;
+        use tao::platform::windows::IconExtWindows;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+        };
+
+        let (sm_w, sm_h, big_w, big_h) = unsafe {
+            (
+                GetSystemMetrics(SM_CXSMICON).max(16) as u32,
+                GetSystemMetrics(SM_CYSMICON).max(16) as u32,
+                GetSystemMetrics(SM_CXICON).max(32) as u32,
+                GetSystemMetrics(SM_CYICON).max(32) as u32,
+            )
+        };
+        let res_small = Icon::from_resource(1, Some(PhysicalSize::new(sm_w, sm_h)))
+            .or_else(|_| Icon::from_resource(1, None))
+            .ok();
+        let res_big = Icon::from_resource(1, Some(PhysicalSize::new(big_w, big_h)))
+            .or_else(|_| Icon::from_resource(1, None))
+            .ok();
+
+        if res_small.is_some() || res_big.is_some() {
+            let fallback = if res_small.is_none() || res_big.is_none() {
+                load_window_icon_from_png()
+            } else {
+                None
+            };
+            return (
+                res_small.or_else(|| fallback.clone()),
+                res_big.or(fallback),
+            );
+        }
+    }
+
+    let png_icon = load_window_icon_from_png();
+    (png_icon.clone(), png_icon)
 }
 
 fn allowed_image_mime(path: &Path) -> Option<(&'static str, bool)> {
@@ -563,6 +605,98 @@ fn commit_gdrive_update(
     }
 }
 
+static OP_PROGRESS_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct OpProgressEmitter {
+    proxy: EventLoopProxy<UserEvent>,
+    id: String,
+    kind: &'static str,
+    title: String,
+    last_sent: Option<Instant>,
+    last_percent: Option<Option<u8>>,
+}
+
+impl OpProgressEmitter {
+    fn start(
+        proxy: EventLoopProxy<UserEvent>,
+        kind: &'static str,
+        title: impl Into<String>,
+        detail: &str,
+        initial_percent: Option<u8>,
+    ) -> Self {
+        let seq = OP_PROGRESS_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        let emitter = Self {
+            proxy,
+            id: format!("op-{seq}"),
+            kind,
+            title: title.into(),
+            last_sent: Some(Instant::now()),
+            last_percent: Some(initial_percent),
+        };
+        emitter.send_raw("running", initial_percent, 0, 0, detail, None);
+        emitter
+    }
+
+    fn update(&mut self, percent: Option<u8>, done_bytes: u64, total_bytes: u64, detail: &str) {
+        let now = Instant::now();
+        let at_end = percent == Some(100);
+        let elapsed_ok = self
+            .last_sent
+            .map(|t| now.duration_since(t) >= Duration::from_millis(45))
+            .unwrap_or(true);
+        if !at_end && !elapsed_ok {
+            return;
+        }
+        self.last_sent = Some(now);
+        self.last_percent = Some(percent);
+        self.send_raw("running", percent, done_bytes, total_bytes, detail, None);
+    }
+
+    fn finish_ok(&self, detail: &str) {
+        self.send_raw("done", Some(100), 0, 0, detail, None);
+    }
+
+    fn finish_err(&self, err: &str) {
+        self.send_raw("error", None, 0, 0, err, Some(err));
+    }
+
+    fn send_raw(
+        &self,
+        status: &str,
+        percent: Option<u8>,
+        done_bytes: u64,
+        total_bytes: u64,
+        detail: &str,
+        error: Option<&str>,
+    ) {
+        let payload = json!({
+            "id": self.id,
+            "kind": self.kind,
+            "title": self.title,
+            "detail": detail,
+            "percent": percent,
+            "done_bytes": done_bytes,
+            "total_bytes": total_bytes,
+            "status": status,
+            "error": error,
+        });
+        let _ = self.proxy.send_event(UserEvent::OpProgress(payload));
+    }
+}
+
+fn first_item_label(paths: &[String]) -> String {
+    if paths.len() == 1 {
+        Path::new(&paths[0])
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else if !paths.is_empty() {
+        format!("Элементов: {}", paths.len())
+    } else {
+        String::new()
+    }
+}
+
 fn dispatch_rpc(req: RpcIncoming, proxy: EventLoopProxy<UserEvent>, state: SharedState) {
     // Fast window controls on main thread
     if matches!(
@@ -844,42 +978,202 @@ fn dispatch_rpc(req: RpcIncoming, proxy: EventLoopProxy<UserEvent>, state: Share
                     serde_json::from_value(req.params["sources"].clone()).unwrap_or_default();
                 let target_dir = req.params["target_dir"].as_str().unwrap_or("");
                 let is_move = req.params["is_move"].as_bool().unwrap_or(false);
-                fs_ops::copy_or_move_items(&sources, target_dir, is_move)
-                    .map(|created| json!({ "created": created }))
+                let title = if is_move { "Перемещение" } else { "Копирование" };
+                let kind = if is_move { "move" } else { "copy" };
+                let initial_detail = first_item_label(&sources);
+                let mut em = OpProgressEmitter::start(
+                    proxy.clone(),
+                    kind,
+                    title,
+                    &initial_detail,
+                    Some(0),
+                );
+                let res = fs_ops::copy_or_move_items_with_progress(
+                    &sources,
+                    target_dir,
+                    is_move,
+                    |tp| {
+                        let pct = ((tp.done_bytes.saturating_mul(100)) / tp.total_bytes.max(1))
+                            .min(100) as u8;
+                        em.update(Some(pct), tp.done_bytes, tp.total_bytes, &tp.current_name);
+                    },
+                );
+                match &res {
+                    Ok(created) => {
+                        let done_txt = if created.len() == 1 {
+                            Path::new(&created[0])
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "Готово".into())
+                        } else {
+                            format!("Готово · {} эл.", created.len())
+                        };
+                        em.finish_ok(&done_txt);
+                    }
+                    Err(e) => em.finish_err(e),
+                }
+                res.map(|created| json!({ "created": created }))
             }
             "duplicate_items" => {
                 let paths: Vec<String> =
                     serde_json::from_value(req.params["paths"].clone()).unwrap_or_default();
-                fs_ops::duplicate_items(&paths).map(|created| json!({ "created": created }))
+                let initial_detail = first_item_label(&paths);
+                let mut em = OpProgressEmitter::start(
+                    proxy.clone(),
+                    "copy",
+                    "Дублирование",
+                    &initial_detail,
+                    Some(0),
+                );
+                let res = fs_ops::duplicate_items_with_progress(&paths, |tp| {
+                    let pct = ((tp.done_bytes.saturating_mul(100)) / tp.total_bytes.max(1))
+                        .min(100) as u8;
+                    em.update(Some(pct), tp.done_bytes, tp.total_bytes, &tp.current_name);
+                });
+                match &res {
+                    Ok(created) => em.finish_ok(&format!("Создано копий: {}", created.len())),
+                    Err(e) => em.finish_err(e),
+                }
+                res.map(|created| json!({ "created": created }))
             }
             "move_to_new_folder" => {
                 let paths: Vec<String> =
                     serde_json::from_value(req.params["paths"].clone()).unwrap_or_default();
                 let parent = req.params["parent"].as_str().unwrap_or("");
-                fs_ops::move_to_new_folder(&paths, parent).map(|folder| json!({ "folder": folder }))
+                let initial_detail = first_item_label(&paths);
+                let mut em = OpProgressEmitter::start(
+                    proxy.clone(),
+                    "move",
+                    "Перемещение в папку",
+                    &initial_detail,
+                    Some(0),
+                );
+                let res = fs_ops::move_to_new_folder_with_progress(&paths, parent, |tp| {
+                    let pct = ((tp.done_bytes.saturating_mul(100)) / tp.total_bytes.max(1))
+                        .min(100) as u8;
+                    em.update(Some(pct), tp.done_bytes, tp.total_bytes, &tp.current_name);
+                });
+                match &res {
+                    Ok(folder) => {
+                        let name = Path::new(folder)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "Готово".into());
+                        em.finish_ok(&name);
+                    }
+                    Err(e) => em.finish_err(e),
+                }
+                res.map(|folder| json!({ "folder": folder }))
             }
             "compress_zip" => {
                 let sources: Vec<String> =
                     serde_json::from_value(req.params["sources"].clone()).unwrap_or_default();
                 let target_dir = req.params["target_dir"].as_str().unwrap_or("");
-                archive::compress_zip(&sources, target_dir).map(|p| json!({ "path": p }))
+                let initial_detail = first_item_label(&sources);
+                let mut em = OpProgressEmitter::start(
+                    proxy.clone(),
+                    "compress",
+                    "Упаковка в ZIP",
+                    &initial_detail,
+                    Some(0),
+                );
+                let res = archive::compress_zip_with_progress(&sources, target_dir, |ap| {
+                    em.update(ap.percent, ap.done_bytes, ap.total_bytes, &ap.current_name);
+                });
+                match &res {
+                    Ok(p) => {
+                        let name = Path::new(p)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "Готово".into());
+                        em.finish_ok(&name);
+                    }
+                    Err(e) => em.finish_err(e),
+                }
+                res.map(|p| json!({ "path": p }))
             }
             "compress_7z" => {
                 let sources: Vec<String> =
                     serde_json::from_value(req.params["sources"].clone()).unwrap_or_default();
                 let target_dir = req.params["target_dir"].as_str().unwrap_or("");
-                archive::compress_7z(&sources, target_dir).map(|p| json!({ "path": p }))
+                let initial_detail = first_item_label(&sources);
+                let mut em = OpProgressEmitter::start(
+                    proxy.clone(),
+                    "compress",
+                    "Упаковка в 7Z",
+                    &initial_detail,
+                    Some(0),
+                );
+                let res = archive::compress_7z_with_progress(&sources, target_dir, |ap| {
+                    em.update(ap.percent, ap.done_bytes, ap.total_bytes, &ap.current_name);
+                });
+                match &res {
+                    Ok(p) => {
+                        let name = Path::new(p)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "Готово".into());
+                        em.finish_ok(&name);
+                    }
+                    Err(e) => em.finish_err(e),
+                }
+                res.map(|p| json!({ "path": p }))
             }
             "compress_rar" => {
                 let sources: Vec<String> =
                     serde_json::from_value(req.params["sources"].clone()).unwrap_or_default();
                 let target_dir = req.params["target_dir"].as_str().unwrap_or("");
-                archive::compress_rar(&sources, target_dir).map(|p| json!({ "path": p }))
+                let initial_detail = first_item_label(&sources);
+                let mut em = OpProgressEmitter::start(
+                    proxy.clone(),
+                    "compress",
+                    "Упаковка в RAR",
+                    &initial_detail,
+                    Some(0),
+                );
+                let res = archive::compress_rar_with_progress(&sources, target_dir, |ap| {
+                    em.update(ap.percent, ap.done_bytes, ap.total_bytes, &ap.current_name);
+                });
+                match &res {
+                    Ok(p) => {
+                        let name = Path::new(p)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "Готово".into());
+                        em.finish_ok(&name);
+                    }
+                    Err(e) => em.finish_err(e),
+                }
+                res.map(|p| json!({ "path": p }))
             }
             "extract_archive" => {
                 let path = req.params["path"].as_str().unwrap_or("");
                 let into_subfolder = req.params["into_subfolder"].as_bool().unwrap_or(true);
-                archive::extract_archive(path, into_subfolder).map(|p| json!({ "path": p }))
+                let arc_name = Path::new(path)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let mut em = OpProgressEmitter::start(
+                    proxy.clone(),
+                    "extract",
+                    "Распаковка архива",
+                    &arc_name,
+                    Some(0),
+                );
+                let res = archive::extract_archive_with_progress(path, into_subfolder, |ap| {
+                    em.update(ap.percent, ap.done_bytes, ap.total_bytes, &ap.current_name);
+                });
+                match &res {
+                    Ok(p) => {
+                        let name = Path::new(p)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "Готово".into());
+                        em.finish_ok(&name);
+                    }
+                    Err(e) => em.finish_err(e),
+                }
+                res.map(|p| json!({ "path": p }))
             }
             "open_item" => {
                 let path = req.params["path"].as_str().unwrap_or("");
@@ -897,6 +1191,12 @@ fn dispatch_rpc(req: RpcIncoming, proxy: EventLoopProxy<UserEvent>, state: Share
             "open_in_terminal" => {
                 let path = req.params["path"].as_str().unwrap_or("");
                 win_shell::open_in_terminal(path).map(|_| json!(null))
+            }
+            "run_quick_command" => {
+                let command = req.params["command"].as_str().unwrap_or("");
+                let dir = req.params["dir"].as_str().unwrap_or("");
+                win_shell::run_quick_command(command, dir)
+                    .and_then(|res| serde_json::to_value(res).map_err(|e| e.to_string()))
             }
             "show_in_explorer" => {
                 let path = req.params["path"].as_str().unwrap_or("");
@@ -1168,9 +1468,17 @@ fn main() -> wry::Result<()> {
         .with_min_inner_size(LogicalSize::new(920.0, 580.0))
         .with_decorations(false);
 
-    if let Some(icon) = load_window_icon() {
+    let (small_icon, taskbar_icon) = load_window_icons();
+    if let Some(icon) = small_icon {
         win_builder = win_builder.with_window_icon(Some(icon));
     }
+    #[cfg(target_os = "windows")]
+    if let Some(icon) = taskbar_icon {
+        use tao::platform::windows::WindowBuilderExtWindows;
+        win_builder = win_builder.with_taskbar_icon(Some(icon));
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = taskbar_icon;
 
     let window = win_builder.build(&event_loop).expect("Failed to create window");
 
@@ -1303,6 +1611,12 @@ fn main() -> wry::Result<()> {
                 let script = format!(
                     "window.dispatchEvent(new CustomEvent('rika:update', {{ detail: {detail} }}));"
                 );
+                let _ = webview.evaluate_script(&script);
+            }
+            Event::UserEvent(UserEvent::OpProgress(val)) => {
+                let payload = val.to_string();
+                let script =
+                    format!("window.__rikaOpProgress && window.__rikaOpProgress({payload});");
                 let _ = webview.evaluate_script(&script);
             }
             Event::UserEvent(UserEvent::OsDragDrop { kind, paths, x, y }) => {
