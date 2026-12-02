@@ -1362,6 +1362,7 @@ body.fav-reordering * {
 .file-row.hidden-file { opacity: 0.68; }
 
 .f-icon-box {
+  position: relative;
   width: 28px; height: 28px; border-radius: 9px;
   display: grid; place-items: center; line-height: 0; background: var(--surface-high); flex-shrink: 0;
 }
@@ -1406,10 +1407,28 @@ body.fav-reordering * {
 .file-tile.selected:hover { background: var(--primary-container); filter: brightness(1.05); }
 .file-tile.selected .tile-sub { color: color-mix(in oklab, var(--on-primary-container) 80%, transparent); }
 .file-tile.cut { opacity: 0.45; }
-.tile-visual { height: 70px; border-radius: 10px; background: var(--surface-container); display: grid; place-items: center; overflow: hidden; }
+.tile-visual { position: relative; height: 70px; border-radius: 10px; background: var(--surface-container); display: grid; place-items: center; overflow: hidden; }
 .tile-visual.folder { background: var(--primary-container); color: var(--on-primary-container); }
 .tile-visual svg { width: 28px; height: 28px; }
 .tile-visual img { width: 100%; height: 100%; object-fit: cover; }
+
+/* Real Embedded File Icons (.exe / .ico / .lnk / .url / .scr) with seamless M3E fallback */
+img.file-real-ico {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 130ms var(--ease-effects);
+}
+.f-icon-box img.file-real-ico {
+  width: 22px; height: 22px; object-fit: contain; border-radius: 5px;
+}
+.tile-visual img.file-real-ico {
+  width: 48px; height: 48px; object-fit: contain; border-radius: 10px;
+}
+.f-icon-box.has-real-ico > svg,
+.tile-visual.has-real-ico > svg { opacity: 0; }
+.f-icon-box.has-real-ico > img.file-real-ico,
+.tile-visual.has-real-ico > img.file-real-ico { opacity: 1; }
 .tile-name { font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tile-sub { font-size: 10.5px; color: var(--on-surface-variant); display: flex; justify-content: space-between; gap: 6px; }
 .tile-sub > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
@@ -1449,9 +1468,19 @@ svg.ico-ft { width: 18px; height: 18px; display: block; flex-shrink: 0; fill: no
   background: color-mix(in oklab, var(--on-primary-container) 14%, transparent);
   color: var(--on-primary-container);
 }
-.file-tile.selected .tile-visual:not(:has(img)) {
+.file-tile.selected .tile-visual:not(.has-real-ico):not(:has(img:not(.file-real-ico))) {
   background: color-mix(in oklab, var(--on-primary-container) 14%, transparent);
   color: var(--on-primary-container);
+}
+.f-icon-box.has-real-ico {
+  background: color-mix(in oklab, var(--surface-high-solid) 88%, transparent);
+}
+.file-row.selected .f-icon-box.has-real-ico,
+.compact-item.selected .f-icon-box.has-real-ico {
+  background: color-mix(in oklab, var(--on-primary-container) 14%, transparent);
+}
+.tile-visual.has-real-ico {
+  background: var(--surface-cont-solid);
 }
 
 .file-compact { display: grid; grid-template-columns: repeat(auto-fill, minmax(214px, 1fr)); gap: 4px; }

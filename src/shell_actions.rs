@@ -28,8 +28,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     OPEN_EXISTING, SetVolumeLabelW,
 };
 use windows_sys::Win32::System::Com::{
-    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+    CoInitializeEx, CoUninitialize,
 };
+use windows_sys::core::GUID;
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ,
     REG_SZ, RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW,
@@ -136,6 +138,20 @@ unsafe extern "system" {
         lplp_buffer: *mut *mut c_void,
         pu_len: *mut u32,
     ) -> i32;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn PrivateExtractIconsW(
+        sz_file_name: *const u16,
+        n_icon_index: i32,
+        cx_icon: i32,
+        cy_icon: i32,
+        phicon: *mut HICON,
+        piconid: *mut u32,
+        n_icons: u32,
+        flags: u32,
+    ) -> u32;
 }
 
 #[link(name = "kernel32")]
@@ -1948,6 +1964,10 @@ fn resample_rgba_premultiplied(
 }
 
 fn hicon_to_rgba_32x32(hicon: HICON) -> Option<Vec<u8>> {
+    hicon_to_rgba_sized(hicon, ICON_TARGET_SIZE)
+}
+
+fn hicon_to_rgba_sized(hicon: HICON, target_size: u32) -> Option<Vec<u8>> {
     let mut info: ICONINFO = unsafe { std::mem::zeroed() };
     if unsafe { GetIconInfo(hicon, &mut info) } == 0 {
         return None;
@@ -2111,8 +2131,8 @@ fn hicon_to_rgba_32x32(hicon: HICON) -> Option<Vec<u8>> {
         &rgba,
         w,
         h,
-        ICON_TARGET_SIZE,
-        ICON_TARGET_SIZE,
+        target_size,
+        target_size,
     ))
 }
 
@@ -2160,6 +2180,344 @@ pub fn get_app_icon_png(icon_source: &str) -> Option<Vec<u8>> {
     }
 
     Some(png_bytes)
+}
+
+// ---------- Per-File Embedded Icon Extraction (.exe/.scr/.ico/.lnk/.url) ----------
+
+static FILE_ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<Vec<u8>>>>> = OnceLock::new();
+
+fn file_icon_cache() -> &'static Mutex<HashMap<String, Option<Vec<u8>>>> {
+    FILE_ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+const CLSID_SHELL_LINK: GUID = GUID {
+    data1: 0x0002_1401,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+
+const IID_ISHELL_LINK_W: GUID = GUID {
+    data1: 0x0002_14F9,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+
+const IID_IPERSIST_FILE: GUID = GUID {
+    data1: 0x0000_010B,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+
+#[repr(C)]
+struct ComObject {
+    vtable: *const *const c_void,
+}
+
+struct ComReleaseGuard(*mut ComObject);
+
+impl Drop for ComReleaseGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let release: unsafe extern "system" fn(*mut ComObject) -> u32 =
+                    std::mem::transmute(*(*self.0).vtable.add(2));
+                release(self.0);
+            }
+        }
+    }
+}
+
+/// Validates whether `file_path` is a safe local file that can carry its own embedded icon.
+/// Strictly blocks UNC paths (prevents SMB/NTLM leaks over `/file-icon` URLs).
+pub fn is_safe_embedded_icon_file(file_path: &str) -> bool {
+    let trimmed = file_path.trim().trim_matches('"').trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+    if !is_local_drive_path(trimmed) {
+        return false;
+    }
+    let Some(ext) = Path::new(trimmed).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "exe" | "scr" | "ico" | "lnk" | "url"
+    )
+}
+
+fn pe_has_embedded_icons(file_path: &str) -> bool {
+    let path_w = to_wide_null(file_path);
+    let count = unsafe {
+        ExtractIconExW(
+            path_w.as_ptr(),
+            -1,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    count > 0 && count != u32::MAX
+}
+
+fn extract_embedded_hicon_at_size(
+    file_path: &str,
+    index: i32,
+    target_size: u32,
+) -> Option<IconGuard> {
+    let path_w = to_wide_null(file_path);
+    let ext_lc = Path::new(file_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if ext_lc == "ico" && index == 0 {
+        let h = unsafe {
+            LoadImageW(
+                std::ptr::null_mut(),
+                path_w.as_ptr(),
+                IMAGE_ICON,
+                target_size as i32,
+                target_size as i32,
+                LR_LOADFROMFILE,
+            )
+        };
+        if !h.is_null() {
+            return Some(IconGuard(h as HICON));
+        }
+    }
+
+    // For PE containers (.exe/.scr/.dll/.icl/.ocx/.cpl), ensure an icon resource actually exists
+    // so icon-less console tools fall back cleanly to Rika's M3E vector icons instead of a blank box.
+    if ext_lc != "ico" && !pe_has_embedded_icons(file_path) {
+        return None;
+    }
+
+    let mut hicon: HICON = std::ptr::null_mut();
+    let mut icon_id: u32 = 0;
+    let extracted = unsafe {
+        PrivateExtractIconsW(
+            path_w.as_ptr(),
+            index,
+            target_size as i32,
+            target_size as i32,
+            &mut hicon,
+            &mut icon_id,
+            1,
+            0,
+        )
+    };
+    if extracted > 0 && extracted != u32::MAX && !hicon.is_null() {
+        return Some(IconGuard(hicon));
+    }
+
+    let mut large_icon: HICON = std::ptr::null_mut();
+    let count = unsafe {
+        ExtractIconExW(
+            path_w.as_ptr(),
+            index,
+            &mut large_icon,
+            std::ptr::null_mut(),
+            1,
+        )
+    };
+    if count > 0 && count != u32::MAX && !large_icon.is_null() {
+        return Some(IconGuard(large_icon));
+    }
+
+    None
+}
+
+fn parse_url_shortcut_icon(file_path: &str) -> Option<(String, i32)> {
+    let meta = std::fs::metadata(file_path).ok()?;
+    if meta.len() > 64 * 1024 {
+        return None;
+    }
+    let bytes = std::fs::read(file_path).ok()?;
+    let text = if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+
+    let mut icon_file: Option<String> = None;
+    let mut icon_index: i32 = 0;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let val = v.trim().trim_matches('"').trim();
+            if key.eq_ignore_ascii_case("IconFile") && !val.is_empty() {
+                icon_file = Some(expand_env_vars(val));
+            } else if key.eq_ignore_ascii_case("IconIndex")
+                && let Ok(idx) = val.parse::<i32>()
+            {
+                icon_index = idx;
+            }
+        }
+    }
+
+    let path = icon_file?;
+    if !is_local_drive_path(&path) || !Path::new(&path).is_file() {
+        return None;
+    }
+    Some((path, icon_index))
+}
+
+fn resolve_lnk_icon_source(lnk_path: &str) -> Option<(String, i32)> {
+    let _com = ComGuard::init_sta();
+    unsafe {
+        let mut sl_ptr: *mut c_void = std::ptr::null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_SHELL_LINK,
+            std::ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_ISHELL_LINK_W,
+            &mut sl_ptr,
+        );
+        if hr != S_OK || sl_ptr.is_null() {
+            return None;
+        }
+        let sl = ComReleaseGuard(sl_ptr as *mut ComObject);
+
+        let qi: unsafe extern "system" fn(*mut ComObject, *const GUID, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*(*sl.0).vtable.add(0));
+        let mut pf_ptr: *mut c_void = std::ptr::null_mut();
+        if qi(sl.0, &IID_IPERSIST_FILE, &mut pf_ptr) != S_OK || pf_ptr.is_null() {
+            return None;
+        }
+        let pf = ComReleaseGuard(pf_ptr as *mut ComObject);
+
+        let load: unsafe extern "system" fn(*mut ComObject, *const u16, u32) -> i32 =
+            std::mem::transmute(*(*pf.0).vtable.add(5));
+        let lnk_w = to_wide_null(lnk_path);
+        if load(pf.0, lnk_w.as_ptr(), 0 /* STGM_READ */) != S_OK {
+            return None;
+        }
+
+        // 1. Explicit custom icon location set on the shortcut
+        let get_icon_loc: unsafe extern "system" fn(
+            *mut ComObject,
+            *mut u16,
+            i32,
+            *mut i32,
+        ) -> i32 = std::mem::transmute(*(*sl.0).vtable.add(16));
+        let mut icon_buf = vec![0u16; 1024];
+        let mut icon_idx: i32 = 0;
+        if get_icon_loc(sl.0, icon_buf.as_mut_ptr(), icon_buf.len() as i32, &mut icon_idx) == S_OK
+        {
+            let raw_loc = wide_slice_to_string(&icon_buf);
+            let expanded = expand_env_vars(&raw_loc);
+            let clean = expanded.trim().trim_matches('"').trim();
+            if !clean.is_empty() && is_local_drive_path(clean) && Path::new(clean).is_file() {
+                let lc = clean.to_ascii_lowercase();
+                // Skip generic blank shell32/imageres fallback icon index 0 so plain shortcuts keep M3E styling
+                let is_generic_shell =
+                    (lc.ends_with(r"\shell32.dll") || lc.ends_with(r"\imageres.dll"))
+                        && icon_idx == 0;
+                if !is_generic_shell && is_allowed_icon_ext(clean) {
+                    return Some((clean.to_string(), icon_idx));
+                }
+            }
+        }
+
+        // 2. Fallback to shortcut target executable's own embedded icon
+        let get_path: unsafe extern "system" fn(
+            *mut ComObject,
+            *mut u16,
+            i32,
+            *mut c_void,
+            u32,
+        ) -> i32 = std::mem::transmute(*(*sl.0).vtable.add(3));
+        let mut target_buf = vec![0u16; 1024];
+        if get_path(
+            sl.0,
+            target_buf.as_mut_ptr(),
+            target_buf.len() as i32,
+            std::ptr::null_mut(),
+            0,
+        ) == S_OK
+        {
+            let raw_target = wide_slice_to_string(&target_buf);
+            let clean = raw_target.trim().trim_matches('"').trim();
+            if !clean.is_empty() && is_local_drive_path(clean) && Path::new(clean).is_file() {
+                let ext_lc = Path::new(clean)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if matches!(ext_lc.as_str(), "exe" | "scr" | "ico") {
+                    return Some((clean.to_string(), 0));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extracts a crisp RGBA PNG (32x32 or 64x64) of a file's OWN embedded icon (`.exe`, `.scr`,
+/// `.ico`, `.lnk`, `.url`). Returns `None` if the file has no embedded icon so callers keep
+/// Rika's Material 3 Expressive vector icon instead of a generic Windows blank-app box.
+pub fn get_embedded_file_icon_png(file_path: &str, requested_size: u32) -> Option<Vec<u8>> {
+    let trimmed = file_path.trim().trim_matches('"').trim();
+    if !is_safe_embedded_icon_file(trimmed) {
+        return None;
+    }
+    let meta = std::fs::metadata(trimmed).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+
+    let target_size = if requested_size <= 36 { 32 } else { 64 };
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let cache_key = format!("{}|{mtime_ms}|{target_size}", trimmed.to_lowercase());
+
+    if let Ok(guard) = file_icon_cache().lock()
+        && let Some(cached) = guard.get(&cache_key)
+    {
+        return cached.clone();
+    }
+
+    let ext_lc = Path::new(trimmed)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let resolved_src: Option<(String, i32)> = match ext_lc.as_str() {
+        "exe" | "scr" | "ico" => Some((trimmed.to_string(), 0)),
+        "url" => parse_url_shortcut_icon(trimmed),
+        "lnk" => resolve_lnk_icon_source(trimmed),
+        _ => None,
+    };
+
+    let png_opt = resolved_src.and_then(|(src_path, idx)| {
+        let guard = extract_embedded_hicon_at_size(&src_path, idx, target_size)?;
+        let rgba = hicon_to_rgba_sized(guard.0, target_size)?;
+        encode_rgba_png(&rgba, target_size, target_size)
+    });
+
+    if let Ok(mut guard) = file_icon_cache().lock() {
+        if guard.len() >= MAX_ICON_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(cache_key, png_opt.clone());
+    }
+
+    png_opt
 }
 
 // =========================================================================
@@ -3224,5 +3582,50 @@ mod tests {
         assert!(err_c.contains("системный"));
         // Invalid path rejected
         assert!(eject_drive(r"C:\Windows").is_err());
+    }
+
+    #[test]
+    fn test_embedded_file_icon_safety_and_extraction() {
+        // Safety guards: UNC and unsupported extensions must be rejected
+        assert!(!is_safe_embedded_icon_file(r"\\server\share\game.exe"));
+        assert!(!is_safe_embedded_icon_file(r"C:\Windows\win.ini"));
+        assert!(!is_safe_embedded_icon_file(""));
+        assert!(is_safe_embedded_icon_file(r"C:\Windows\explorer.exe"));
+        assert!(is_safe_embedded_icon_file(r"E:\Games\Forza.lnk"));
+        assert!(is_safe_embedded_icon_file(r"E:\Games\Steam.url"));
+
+        // Real Windows PE with embedded icons extracts a valid 64x64 PNG with non-transparent pixels
+        let explorer = r"C:\Windows\explorer.exe";
+        let png = get_embedded_file_icon_png(explorer, 64)
+            .expect("explorer.exe should produce 64x64 embedded PNG");
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let decoder = png::Decoder::new(png.as_slice());
+        let mut reader = decoder.read_info().expect("valid PNG header");
+        assert_eq!(reader.info().width, 64);
+        assert_eq!(reader.info().height, 64);
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).expect("decode frame");
+        assert!(
+            buf[..info.buffer_size()].chunks_exact(4).any(|px| px[3] > 0),
+            "extracted icon must contain non-transparent pixels"
+        );
+
+        // .url shortcut parsing pointing to explorer.exe extracts icon cleanly
+        let tmp_url = std::env::temp_dir().join(format!("rika_url_ico_{}.url", std::process::id()));
+        std::fs::write(
+            &tmp_url,
+            format!("[InternetShortcut]\r\nURL=steam://rungameid/1\r\nIconFile={explorer}\r\nIconIndex=0\r\n"),
+        )
+        .unwrap();
+        let url_png = get_embedded_file_icon_png(tmp_url.to_str().unwrap(), 64)
+            .expect(".url shortcut with IconFile should extract embedded PNG");
+        assert_eq!(&url_png[..8], b"\x89PNG\r\n\x1a\n");
+        let _ = std::fs::remove_file(&tmp_url);
+
+        // Icon-less dummy .exe must return None (so Rika keeps M3E vector icon)
+        let fake_exe = std::env::temp_dir().join(format!("rika_no_ico_{}.exe", std::process::id()));
+        std::fs::write(&fake_exe, b"not-a-pe-with-icons").unwrap();
+        assert!(get_embedded_file_icon_png(fake_exe.to_str().unwrap(), 64).is_none());
+        let _ = std::fs::remove_file(&fake_exe);
     }
 }

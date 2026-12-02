@@ -66,17 +66,52 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
+fn resolve_open_working_dir(path: &str) -> Option<String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("ms-")
+    {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    // Let Windows Shell honor `.lnk` shortcuts' own configured WorkingDirectory.
+    if p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+    {
+        return None;
+    }
+    if p.is_dir() {
+        return Some(trimmed.to_string());
+    }
+    p.parent()
+        .filter(|par| !par.as_os_str().is_empty())
+        .map(|par| par.to_string_lossy().into_owned())
+}
+
 pub fn open_item(path: &str) -> Result<(), String> {
     let _com = ComGuard::init_sta();
-    let verb = to_wide_null("open");
     let file = to_wide_null(path);
+    let work_dir_w = resolve_open_working_dir(path).map(|d| to_wide_null(&d));
+    let work_dir_ptr = work_dir_w
+        .as_ref()
+        .map(|w| w.as_ptr())
+        .unwrap_or(std::ptr::null());
+    // Pass NULL verb + parent working directory to match Windows Explorer double-click
+    // (games/apps looking for config files in CWD, UAC-manifested exes, .cpl, .lnk, etc.).
     let res = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
-            verb.as_ptr(),
+            std::ptr::null(),
             file.as_ptr(),
             std::ptr::null(),
-            std::ptr::null(),
+            work_dir_ptr,
             SW_SHOWNORMAL,
         )
     };
@@ -3224,6 +3259,28 @@ mod tests {
         );
         assert!(format_explorer_dir_arg(r#"C:\bad"dir"#).is_err());
         assert!(format_explorer_dir_arg("").is_err());
+    }
+
+    #[test]
+    fn test_resolve_open_working_dir() {
+        assert_eq!(
+            resolve_open_working_dir(
+                r"E:\Forza Horizon 4 - Ultimate Edition (2018) Portable by Canek77\ForzaHorizon4.exe"
+            ),
+            Some(r"E:\Forza Horizon 4 - Ultimate Edition (2018) Portable by Canek77".to_string())
+        );
+        assert_eq!(
+            resolve_open_working_dir(r"E:\Godot.exe"),
+            Some(r"E:\".to_string())
+        );
+        assert_eq!(
+            resolve_open_working_dir(r"\\server\share\games\run.exe"),
+            Some(r"\\server\share\games".to_string())
+        );
+        // URLs and .lnk shortcuts must keep lpDirectory = NULL
+        assert_eq!(resolve_open_working_dir("https://github.com/GXUser7/Rika"), None);
+        assert_eq!(resolve_open_working_dir(r"C:\Users\000\Desktop\Game.lnk"), None);
+        assert_eq!(resolve_open_working_dir(""), None);
     }
 
     #[cfg(all(target_os = "windows", not(target_env = "msvc"), target_arch = "x86_64"))]

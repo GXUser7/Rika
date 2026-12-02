@@ -399,6 +399,62 @@ fn handle_custom_protocol(
                 ),
             }
         }
+        "/file-icon" => {
+            let query = uri.query().unwrap_or("");
+            let file_path = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("path="))
+                .map(|raw| {
+                    percent_encoding::percent_decode_str(raw)
+                        .decode_utf8_lossy()
+                        .into_owned()
+                })
+                .unwrap_or_default();
+            let size: u32 = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("size="))
+                .and_then(|raw| raw.parse::<u32>().ok())
+                .unwrap_or(64);
+
+            if file_path.is_empty() || file_path.contains('\0') {
+                return build_response(
+                    StatusCode::BAD_REQUEST,
+                    "text/plain",
+                    b"Bad file icon path".as_slice().into(),
+                    None,
+                    true,
+                );
+            }
+
+            if !shell_actions::is_safe_embedded_icon_file(&file_path) {
+                return build_response(
+                    StatusCode::FORBIDDEN,
+                    "text/plain",
+                    b"Unsupported file icon path".as_slice().into(),
+                    None,
+                    true,
+                );
+            }
+
+            match shell_actions::get_embedded_file_icon_png(&file_path, size) {
+                Some(bytes) => Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "image/png")
+                    .header(header::CACHE_CONTROL, "public, max-age=3600")
+                    .header("X-Content-Type-Options", "nosniff")
+                    .body(bytes.into())
+                    .unwrap_or_else(|_| {
+                        Response::new(Cow::Borrowed(b"Response build error".as_slice()))
+                    }),
+                None => build_response(
+                    StatusCode::NOT_FOUND,
+                    "text/plain",
+                    b"Embedded icon not found".as_slice().into(),
+                    None,
+                    true,
+                ),
+            }
+        }
         "/fonts/unbounded.ttf" => {
             build_response(StatusCode::OK, "font/ttf", FONT_UNBOUNDED.into(), None, true)
         }

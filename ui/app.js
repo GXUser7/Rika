@@ -437,10 +437,10 @@
     defaultFmStatus: { is_default: false, registered_command: null, current_exe: '', needs_path_update: false },
 
     // GitHub Releases Auto-Updater live state
-    appVersion: '1.3.0',
+    appVersion: '1.3.1',
     updater: {
       status: 'idle',
-      current_version: '1.3.0',
+      current_version: '1.3.1',
       latest_version: null,
       release_notes: '',
       release_url: 'https://github.com/GXUser7/Rika/releases',
@@ -760,6 +760,65 @@
     if (path === '__RICO_BG__') return '/assets/rico.jpg';
     return `/local-file?path=${encodeURIComponent(path)}&v=${state.bgCacheBust}`;
   }
+
+  const EMBEDDED_ICON_EXTS = new Set(['exe', 'ico', 'lnk', 'url', 'scr']);
+  const embeddedIconStatus = new Map(); // url -> 'hit' | 'miss'
+
+  function embeddedIconUrl(item, size = 32) {
+    if (!item || item.is_dir || !item.path) return null;
+    if (isGDrivePath(item.path) || isTrashPath(item.path)) return null;
+    const rawExt = item.ext || (String(item.name || item.path).includes('.')
+      ? String(item.name || item.path).split('.').pop()
+      : '');
+    const ext = String(rawExt || '').toLowerCase();
+    if (!EMBEDDED_ICON_EXTS.has(ext)) return null;
+    return `/file-icon?path=${encodeURIComponent(item.path)}&size=${size}&v=${item.modified_ms || 0}`;
+  }
+
+  function renderRealIconInner(item, ic, size = 32) {
+    const url = embeddedIconUrl(item, size);
+    if (!url || embeddedIconStatus.get(url) === 'miss') {
+      return { extraCls: '', html: ic.svg };
+    }
+    const isHit = embeddedIconStatus.get(url) === 'hit';
+    const imgHtml = `<img class="file-real-ico" src="${url}" data-ico-key="${escapeHtml(url)}" loading="lazy" decoding="async" draggable="false" alt="">`;
+    return {
+      extraCls: isHit ? ' has-real-ico' : '',
+      html: `${ic.svg}${imgHtml}`
+    };
+  }
+
+  function renderFileIconBoxHtml(item, ic, size = 32, extraStyle = '') {
+    const r = renderRealIconInner(item, ic, size);
+    const st = extraStyle ? ` style="${extraStyle}"` : '';
+    return `<div class="f-icon-box ${ic.cls}${r.extraCls}"${st}>${r.html}</div>`;
+  }
+
+  // Global CSP-safe capture listeners for lazy embedded file icons (.exe/.ico/.lnk/.url/.scr)
+  document.addEventListener('load', (e) => {
+    const img = e.target;
+    if (!(img instanceof HTMLImageElement) || !img.classList.contains('file-real-ico')) return;
+    if (img.naturalWidth > 0) {
+      const k = img.dataset.icoKey;
+      if (k) {
+        if (embeddedIconStatus.size > 1000) embeddedIconStatus.clear();
+        embeddedIconStatus.set(k, 'hit');
+      }
+      img.parentElement?.classList.add('has-real-ico');
+    }
+  }, true);
+
+  document.addEventListener('error', (e) => {
+    const img = e.target;
+    if (!(img instanceof HTMLImageElement) || !img.classList.contains('file-real-ico')) return;
+    const k = img.dataset.icoKey;
+    if (k) {
+      if (embeddedIconStatus.size > 1000) embeddedIconStatus.clear();
+      embeddedIconStatus.set(k, 'miss');
+    }
+    img.parentElement?.classList.remove('has-real-ico');
+    img.remove();
+  }, true);
 
   function isCloudHidden(cloud) {
     const hidden = (state.config.hidden_clouds || []).map(x => String(x || '').toLowerCase());
@@ -3832,7 +3891,7 @@
     const cfg = state.config;
     const u = state.updater || {};
     const status = u.status || 'idle';
-    const curVer = u.current_version || state.appVersion || '1.3.0';
+    const curVer = u.current_version || state.appVersion || '1.3.1';
     const latVer = u.latest_version || '';
     const pct = Math.max(0, Math.min(100, Math.round(Number(u.percent) || 0)));
 
@@ -5511,12 +5570,14 @@
           const ic = iconForEntry(item);
           const sel = state.selected.has(item.path);
           const isCut = state.cutPaths.has(item.path);
-          const visual = cfg.show_thumbnails && !isGDrivePath(item.path) && item.kind === 'image' && item.size < 12 * 1024 * 1024
+          const useThumb = cfg.show_thumbnails && !isGDrivePath(item.path) && item.kind === 'image' && item.size < 12 * 1024 * 1024;
+          const icoInner = useThumb ? null : renderRealIconInner(item, ic, 64);
+          const visual = useThumb
             ? `<img src="${localFileUrl(item.path)}" loading="lazy" draggable="false" alt="">`
-            : ic.svg;
+            : icoInner.html;
           return `
             <div class="file-tile sl ${sel ? 'selected' : ''} ${isCut ? 'cut' : ''}" data-entry-path="${escapeHtml(item.path)}">
-              <div class="tile-visual ${ic.cls}">${visual}</div>
+              <div class="tile-visual ${ic.cls}${icoInner ? icoInner.extraCls : ''}">${visual}</div>
               ${state.renamingPath === item.path
                 ? `<input class="rename-input" data-rename-path="${escapeHtml(item.path)}" value="${escapeHtml(item.name)}" />`
                 : `<div class="tile-name" title="${escapeHtml(item.name)}">${escapeHtml(displayNameOf(item))}</div>`}
@@ -5530,7 +5591,7 @@
           const ic = iconForEntry(item);
           return `
             <div class="compact-item sl ${state.selected.has(item.path) ? 'selected' : ''} ${state.cutPaths.has(item.path) ? 'cut' : ''}" data-entry-path="${escapeHtml(item.path)}">
-              <div class="f-icon-box ${ic.cls}">${ic.svg}</div>
+              ${renderFileIconBoxHtml(item, ic, 32)}
               ${state.renamingPath === item.path
                 ? `<input class="rename-input" data-rename-path="${escapeHtml(item.path)}" value="${escapeHtml(item.name)}" />`
                 : `<span class="c-name" title="${escapeHtml(item.name)}">${escapeHtml(displayNameOf(item))}</span>`}
@@ -5565,7 +5626,7 @@
         }
         return `
           <div class="file-row sl ${sel ? 'selected ' + selPos : ''} ${state.cutPaths.has(item.path) ? 'cut' : ''} ${item.is_hidden ? 'hidden-file' : ''}" style="grid-template-columns:${template}" data-entry-path="${escapeHtml(item.path)}">
-            <div class="f-icon-box ${ic.cls}">${ic.svg}</div>
+            ${renderFileIconBoxHtml(item, ic, 32)}
             <div class="f-name ${item.is_dir ? 'is-folder' : ''}">
               ${state.renamingPath === item.path
                 ? `<input class="rename-input" data-rename-path="${escapeHtml(item.path)}" value="${escapeHtml(item.name)}" />`
@@ -5730,7 +5791,7 @@
               const ic = iconForEntry(c);
               return `
                 <div class="compact-item sl" data-dual-open="${escapeHtml(c.path)}" data-dual-isdir="${c.is_dir ? '1' : '0'}">
-                  <div class="f-icon-box ${ic.cls}">${ic.svg}</div>
+                  ${renderFileIconBoxHtml(c, ic, 32)}
                   <span class="c-name">${escapeHtml(c.name)}</span>
                   <span class="c-size num">${c.is_dir ? '' : formatSize(c.size)}</span>
                 </div>`;
@@ -5814,7 +5875,7 @@
       return `
         <aside class="right-pane" id="rightPane">
           <div class="preview-head">
-            <div class="f-icon-box ${ic.cls}">${ic.svg}</div>
+            ${renderFileIconBoxHtml({ is_dir: false, path: prev.path, name: prev.name, ext: prev.ext }, ic, 32)}
             <div class="preview-title-wrap">
               <div class="preview-title" title="${escapeHtml(prev.name)}">${escapeHtml(prev.name)}</div>
               <div class="preview-sub num">${formatSize(prev.size)}</div>
