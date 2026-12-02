@@ -208,27 +208,29 @@ pub fn open_in_terminal(dir_path: &str) -> Result<(), String> {
         return Err("Папка для запуска терминала не найдена".into());
     }
 
-    // Handle Windows Terminal `-d` trailing backslash quoting bug on drive roots (`C:\` -> `C:\.`)
-    let wt_dir_str = working.to_string_lossy();
-    let wt_arg = if wt_dir_str.ends_with('\\') {
-        format!("{wt_dir_str}.")
-    } else {
-        wt_dir_str.into_owned()
-    };
-
-    if Command::new("wt.exe")
-        .arg("-d")
-        .arg(&wt_arg)
-        .spawn()
-        .is_ok()
+    let wt_arg = format_wt_dir_arg(working);
+    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+    let mut wt_candidates = Vec::new();
+    if !local_app.is_empty() {
+        wt_candidates.push(format!(r"{local_app}\Microsoft\WindowsApps\wt.exe"));
+    }
+    if let Some(wt_exe) = find_system_or_path_exe("wt.exe", &wt_candidates)
+        && Command::new(wt_exe)
+            .arg("-d")
+            .arg(&wt_arg)
+            .spawn()
+            .is_ok()
     {
         return Ok(());
     }
 
     // Zero `-Command` string interpolation — set CWD directly to prevent PowerShell injection!
-    Command::new("powershell.exe")
+    let ps_exe = find_system_or_path_exe("powershell.exe", &[])
+        .ok_or_else(|| "Не удалось найти PowerShell (powershell.exe)".to_string())?;
+    Command::new(ps_exe)
         .arg("-NoExit")
         .current_dir(working)
+        .creation_flags(CREATE_NEW_CONSOLE)
         .spawn()
         .map_err(|e| format!("Не удалось открыть терминал: {e}"))?;
     Ok(())
@@ -242,6 +244,275 @@ pub struct QuickCommandResult {
 }
 
 const CREATE_NEW_CONSOLE: u32 = 0x00000010;
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+fn os_str_to_wide_null(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Formats a directory path for `wt.exe -d`:
+/// - Appends `.` after trailing `\` (drive root `C:\` -> `C:\.`) to avoid `CommandLineToArgvW` quote escaping.
+/// - Escapes `;` as `\;` because Windows Terminal treats `;` as a subcommand delimiter even inside quotes.
+fn format_wt_dir_arg(dir: &Path) -> String {
+    let raw = dir.to_string_lossy();
+    let with_dot = if raw.ends_with('\\') {
+        format!("{raw}.")
+    } else {
+        raw.into_owned()
+    };
+    with_dot.replace(';', r"\;")
+}
+
+fn is_unc_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.starts_with(r"\\?\UNC\")
+        || (s.starts_with(r"\\") && !s.starts_with(r"\\?\") && !s.starts_with(r"\\.\"))
+}
+
+fn default_local_cwd() -> PathBuf {
+    dirs::home_dir()
+        .filter(|d| d.is_dir() && !is_unc_path(d))
+        .unwrap_or_else(|| PathBuf::from(r"C:\"))
+}
+
+fn format_cmd_quoted_command(command: &str) -> String {
+    format!("\"{command}\"")
+}
+
+fn build_unc_cmd_command(working: &Path, inner_cmd: Option<&str>) -> Result<String, String> {
+    let raw = working.to_string_lossy();
+    let unc = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else {
+        raw.into_owned()
+    };
+    if unc.is_empty()
+        || unc.contains('"')
+        || unc.contains('%')
+        || unc.contains('!')
+        || unc.contains('\0')
+        || unc.contains('\r')
+        || unc.contains('\n')
+    {
+        return Err(
+            "Командная строка cmd.exe не поддерживает UNC-путь со спецсимволами (`\"`, `%`, `!`). Используйте PowerShell."
+                .into(),
+        );
+    }
+    let clean_unc = unc.trim_end_matches('\\');
+    if clean_unc.len() <= 2 {
+        return Err("Некорректный сетевой UNC-путь для cmd.exe".into());
+    }
+    match inner_cmd {
+        Some(script) if !script.trim().is_empty() => {
+            Ok(format!("pushd \"{clean_unc}\" && ({script})"))
+        }
+        _ => Ok(format!("pushd \"{clean_unc}\"")),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CmdArgsMode<'a> {
+    Interactive,
+    KeepOpen(&'a str),
+    CloseAfter(&'a str),
+    RawFlags(&'a str),
+}
+
+fn strip_cmd_switch(s: &str, flag: char) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'/' || !bytes[1].eq_ignore_ascii_case(&(flag as u8)) {
+        return None;
+    }
+    if bytes.len() == 2 {
+        return Some("");
+    }
+    let tail = &s[2..];
+    if tail.chars().next().is_some_and(char::is_whitespace) {
+        Some(tail.trim_start())
+    } else {
+        None
+    }
+}
+
+fn classify_cmd_rest(rest: &str) -> CmdArgsMode<'_> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return CmdArgsMode::Interactive;
+    }
+    if let Some(after) = strip_cmd_switch(trimmed, 'k') {
+        return if after.is_empty() {
+            CmdArgsMode::Interactive
+        } else {
+            CmdArgsMode::KeepOpen(after)
+        };
+    }
+    if let Some(after) = strip_cmd_switch(trimmed, 'c') {
+        return if after.is_empty() {
+            CmdArgsMode::Interactive
+        } else {
+            CmdArgsMode::CloseAfter(after)
+        };
+    }
+    if trimmed.starts_with('/') {
+        return CmdArgsMode::RawFlags(trimmed);
+    }
+    CmdArgsMode::KeepOpen(trimmed)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PowerShellArgsMode<'a> {
+    Interactive,
+    RawFlags(&'a str),
+    Command(&'a str),
+}
+
+fn classify_powershell_rest(rest: &str) -> PowerShellArgsMode<'_> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        PowerShellArgsMode::Interactive
+    } else if trimmed.starts_with('-') {
+        PowerShellArgsMode::RawFlags(trimmed)
+    } else {
+        PowerShellArgsMode::Command(trimmed)
+    }
+}
+
+fn format_explorer_dir_arg(path: &str) -> Result<String, String> {
+    if path.is_empty() || path.contains('"') || path.contains('\0') {
+        return Err("Некорректный путь для Проводника Windows".into());
+    }
+    // Drive roots (`C:\`) have no commas/spaces and break if quoted as `"C:\"` under CommandLineToArgvW.
+    let bytes = path.as_bytes();
+    if bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        return Ok(path.to_string());
+    }
+    let trimmed = path.trim_end_matches('\\');
+    let clean = if trimmed.is_empty() { path } else { trimmed };
+    Ok(format!("\"{clean}\""))
+}
+
+fn spawn_cmd_in_dir(
+    cmd_exe: &Path,
+    working: &Path,
+    mode: CmdArgsMode<'_>,
+) -> Result<(), String> {
+    let mut cmd = Command::new(cmd_exe);
+    cmd.creation_flags(CREATE_NEW_CONSOLE);
+
+    if is_unc_path(working) {
+        let local_cwd = default_local_cwd();
+        cmd.current_dir(&local_cwd);
+        match mode {
+            CmdArgsMode::Interactive => {
+                let inner = build_unc_cmd_command(working, None)?;
+                cmd.arg("/S")
+                    .arg("/K")
+                    .raw_arg(format_cmd_quoted_command(&inner));
+            }
+            CmdArgsMode::KeepOpen(script) => {
+                let inner = build_unc_cmd_command(working, Some(script))?;
+                cmd.arg("/S")
+                    .arg("/K")
+                    .raw_arg(format_cmd_quoted_command(&inner));
+            }
+            CmdArgsMode::CloseAfter(script) => {
+                let inner = build_unc_cmd_command(working, Some(script))?;
+                cmd.arg("/S")
+                    .arg("/C")
+                    .raw_arg(format_cmd_quoted_command(&inner));
+            }
+            CmdArgsMode::RawFlags(_) => {
+                return Err(
+                    "cmd.exe не поддерживает сетевые UNC-пути с произвольными флагами. Используйте PowerShell или `> команда`."
+                        .into(),
+                );
+            }
+        }
+    } else {
+        cmd.current_dir(working);
+        match mode {
+            CmdArgsMode::Interactive => {}
+            CmdArgsMode::KeepOpen(script) => {
+                cmd.arg("/S")
+                    .arg("/K")
+                    .raw_arg(format_cmd_quoted_command(script));
+            }
+            CmdArgsMode::CloseAfter(script) => {
+                cmd.arg("/S")
+                    .arg("/C")
+                    .raw_arg(format_cmd_quoted_command(script));
+            }
+            CmdArgsMode::RawFlags(flags) => {
+                cmd.raw_arg(flags);
+            }
+        }
+    }
+
+    cmd.spawn()
+        .map_err(|e| format!("Не удалось запустить cmd: {e}"))?;
+    Ok(())
+}
+
+fn spawn_powershell_in_dir(
+    exe: &Path,
+    working: &Path,
+    rest: &str,
+    err_label: &str,
+) -> Result<(), String> {
+    let mut cmd = Command::new(exe);
+    cmd.arg("-NoExit")
+        .current_dir(working)
+        .creation_flags(CREATE_NEW_CONSOLE);
+    match classify_powershell_rest(rest) {
+        PowerShellArgsMode::Interactive => {}
+        PowerShellArgsMode::RawFlags(flags) => {
+            cmd.raw_arg(flags);
+        }
+        PowerShellArgsMode::Command(script) => {
+            cmd.arg("-Command").arg(script);
+        }
+    }
+    cmd.spawn()
+        .map_err(|e| format!("Не удалось запустить {err_label}: {e}"))?;
+    Ok(())
+}
+
+fn find_git_bash_exe(extra_candidates: &[String]) -> Option<PathBuf> {
+    if let Some(in_path) = crate::archive::find_in_path("git-bash.exe") {
+        return Some(in_path);
+    }
+    for c in extra_candidates {
+        let p = PathBuf::from(c);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn find_editor_launch_target(
+    exe_name: &str,
+    cmd_shim_name: &str,
+    extra_exe_candidates: &[String],
+) -> Option<(PathBuf, bool)> {
+    if let Some(exe) = find_system_or_path_exe(exe_name, extra_exe_candidates) {
+        return Some((exe, false));
+    }
+    if let Some(shim) = crate::archive::find_in_path(cmd_shim_name) {
+        // Prefer the sibling GUI exe for standard VS Code (`bin\code.cmd`) / Cursor (`resources\app\bin\cursor.cmd`) layouts.
+        for up in [2usize, 4usize] {
+            if let Some(root) = shim.ancestors().nth(up) {
+                let sibling = root.join(exe_name);
+                if sibling.is_file() {
+                    return Some((sibling, false));
+                }
+            }
+        }
+        return Some((shim, true));
+    }
+    None
+}
 
 fn resolve_working_dir(dir_path: &str) -> PathBuf {
     let trimmed = dir_path.trim();
@@ -282,16 +553,17 @@ fn find_system_or_path_exe(name: &str, extra_candidates: &[String]) -> Option<Pa
     crate::archive::find_in_path(name)
 }
 
-fn shell_execute_in_dir(file: &str, params: Option<&str>, cwd: &Path) -> Result<(), String> {
+fn shell_execute_in_dir(file: &Path, params: Option<&str>, cwd: &Path) -> Result<(), String> {
     let _com = ComGuard::init_sta();
-    let verb = to_wide_null("open");
-    let file_w = to_wide_null(file);
+    let file_w = os_str_to_wide_null(file.as_os_str());
     let params_w = params.map(to_wide_null);
-    let dir_w = to_wide_null(&cwd.to_string_lossy());
+    let dir_w = os_str_to_wide_null(cwd.as_os_str());
+    // Pass NULL for lpOperation so Windows uses the registered default verb
+    // (`cplopen` for `.cpl`, `open` for `.msc`/`.exe`).
     let res = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
-            verb.as_ptr(),
+            std::ptr::null(),
             file_w.as_ptr(),
             params_w
                 .as_ref()
@@ -302,7 +574,11 @@ fn shell_execute_in_dir(file: &str, params: Option<&str>, cwd: &Path) -> Result<
         )
     };
     if (res as isize) <= 32 {
-        return Err(format!("Не удалось запустить «{file}» (код {})", res as isize));
+        return Err(format!(
+            "Не удалось запустить «{}» (код {})",
+            file.display(),
+            res as isize
+        ));
     }
     Ok(())
 }
@@ -351,17 +627,12 @@ pub fn run_quick_command(raw_command: &str, dir_path: &str) -> Result<QuickComma
     let prog86 =
         std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into());
 
-    // Explicit `> <command>` -> open interactive cmd.exe /K in current folder
+    // Explicit `> <command>` -> open interactive cmd.exe /S /K "..." in current folder
     if head == ">" {
         let cmd_exe = find_system_or_path_exe("cmd.exe", &[])
             .ok_or_else(|| "Командная строка cmd.exe не найдена".to_string())?;
-        Command::new(cmd_exe)
-            .arg("/K")
-            .raw_arg(&rest)
-            .current_dir(&working)
-            .creation_flags(CREATE_NEW_CONSOLE)
-            .spawn()
-            .map_err(|e| format!("Не удалось запустить команду: {e}"))?;
+        spawn_cmd_in_dir(&cmd_exe, &working, CmdArgsMode::KeepOpen(&rest))
+            .map_err(|e| e.replace("запустить cmd", "запустить команду"))?;
         return Ok(QuickCommandResult {
             launched: true,
             label: format!("cmd: {rest}"),
@@ -374,13 +645,7 @@ pub fn run_quick_command(raw_command: &str, dir_path: &str) -> Result<QuickComma
             let Some(exe) = find_system_or_path_exe("cmd.exe", &[]) else {
                 return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
             };
-            let mut cmd = Command::new(exe);
-            cmd.current_dir(&working).creation_flags(CREATE_NEW_CONSOLE);
-            if !rest.is_empty() {
-                cmd.raw_arg(&rest);
-            }
-            cmd.spawn()
-                .map_err(|e| format!("Не удалось запустить cmd: {e}"))?;
+            spawn_cmd_in_dir(&exe, &working, classify_cmd_rest(&rest))?;
             Ok(QuickCommandResult {
                 launched: true,
                 label: "Командная строка (cmd)".into(),
@@ -394,15 +659,7 @@ pub fn run_quick_command(raw_command: &str, dir_path: &str) -> Result<QuickComma
             let Some(exe) = find_system_or_path_exe("powershell.exe", &[]) else {
                 return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
             };
-            let mut cmd = Command::new(exe);
-            cmd.arg("-NoExit")
-                .current_dir(&working)
-                .creation_flags(CREATE_NEW_CONSOLE);
-            if !rest.is_empty() {
-                cmd.arg("-Command").arg(&rest);
-            }
-            cmd.spawn()
-                .map_err(|e| format!("Не удалось запустить PowerShell: {e}"))?;
+            spawn_powershell_in_dir(&exe, &working, &rest, "PowerShell")?;
             Ok(QuickCommandResult {
                 launched: true,
                 label: "Windows PowerShell".into(),
@@ -419,15 +676,7 @@ pub fn run_quick_command(raw_command: &str, dir_path: &str) -> Result<QuickComma
             ) else {
                 return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
             };
-            let mut cmd = Command::new(exe);
-            cmd.arg("-NoExit")
-                .current_dir(&working)
-                .creation_flags(CREATE_NEW_CONSOLE);
-            if !rest.is_empty() {
-                cmd.arg("-Command").arg(&rest);
-            }
-            cmd.spawn()
-                .map_err(|e| format!("Не удалось запустить PowerShell 7: {e}"))?;
+            spawn_powershell_in_dir(&exe, &working, &rest, "PowerShell 7")?;
             Ok(QuickCommandResult {
                 launched: true,
                 label: "PowerShell 7 (pwsh)".into(),
@@ -438,15 +687,12 @@ pub fn run_quick_command(raw_command: &str, dir_path: &str) -> Result<QuickComma
             if !rest.is_empty() && head == "terminal" {
                 return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
             }
-            let wt_arg = if cwd_str.ends_with('\\') {
-                format!("{cwd_str}.")
-            } else {
-                cwd_str.clone()
-            };
-            let wt_exe = find_system_or_path_exe(
-                "wt.exe",
-                &[format!(r"{local_app}\Microsoft\WindowsApps\wt.exe")],
-            );
+            let wt_arg = format_wt_dir_arg(&working);
+            let mut wt_candidates = Vec::new();
+            if !local_app.is_empty() {
+                wt_candidates.push(format!(r"{local_app}\Microsoft\WindowsApps\wt.exe"));
+            }
+            let wt_exe = find_system_or_path_exe("wt.exe", &wt_candidates);
             if let Some(exe) = wt_exe {
                 let mut cmd = Command::new(exe);
                 cmd.arg("-d").arg(&wt_arg);
@@ -494,27 +740,35 @@ pub fn run_quick_command(raw_command: &str, dir_path: &str) -> Result<QuickComma
             if !rest.is_empty() {
                 return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
             }
-            for gb in [
+            let mut gb_candidates = vec![
                 format!(r"{prog}\Git\git-bash.exe"),
                 format!(r"{prog86}\Git\git-bash.exe"),
-                format!(r"{local_app}\Programs\Git\git-bash.exe"),
-            ] {
-                if Path::new(&gb).is_file() {
-                    Command::new(&gb)
-                        .arg(format!("--cd={cwd_str}"))
-                        .spawn()
-                        .map_err(|e| format!("Не удалось запустить Git Bash: {e}"))?;
-                    return Ok(QuickCommandResult {
-                        launched: true,
-                        label: "Git Bash".into(),
-                        cwd: cwd_str,
-                    });
-                }
+            ];
+            if !local_app.is_empty() {
+                gb_candidates.push(format!(r"{local_app}\Programs\Git\git-bash.exe"));
             }
-            if let Some(exe) = find_system_or_path_exe(
-                "bash.exe",
-                &[format!(r"{prog}\Git\bin\bash.exe")],
-            ) {
+            if let Some(gb) = find_git_bash_exe(&gb_candidates) {
+                Command::new(gb)
+                    .arg(format!("--cd={cwd_str}"))
+                    .spawn()
+                    .map_err(|e| format!("Не удалось запустить Git Bash: {e}"))?;
+                return Ok(QuickCommandResult {
+                    launched: true,
+                    label: "Git Bash".into(),
+                    cwd: cwd_str,
+                });
+            }
+            if head == "git-bash" {
+                return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
+            }
+            let mut bash_candidates = vec![
+                format!(r"{prog}\Git\bin\bash.exe"),
+                format!(r"{prog86}\Git\bin\bash.exe"),
+            ];
+            if !local_app.is_empty() {
+                bash_candidates.push(format!(r"{local_app}\Programs\Git\bin\bash.exe"));
+            }
+            if let Some(exe) = find_system_or_path_exe("bash.exe", &bash_candidates) {
                 Command::new(exe)
                     .current_dir(&working)
                     .creation_flags(CREATE_NEW_CONSOLE)
@@ -532,18 +786,22 @@ pub fn run_quick_command(raw_command: &str, dir_path: &str) -> Result<QuickComma
             if !rest.is_empty() && rest != "." {
                 return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
             }
-            let Some(exe) = find_system_or_path_exe(
-                "Code.exe",
-                &[
-                    format!(r"{local_app}\Programs\Microsoft VS Code\Code.exe"),
-                    format!(r"{prog}\Microsoft VS Code\Code.exe"),
-                ],
-            ) else {
+            let mut code_candidates = Vec::new();
+            if !local_app.is_empty() {
+                code_candidates.push(format!(r"{local_app}\Programs\Microsoft VS Code\Code.exe"));
+            }
+            code_candidates.push(format!(r"{prog}\Microsoft VS Code\Code.exe"));
+            let Some((target, is_cmd_shim)) =
+                find_editor_launch_target("Code.exe", "code.cmd", &code_candidates)
+            else {
                 return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
             };
-            Command::new(exe)
-                .arg(&working)
-                .spawn()
+            let mut cmd = Command::new(target);
+            cmd.arg(&working);
+            if is_cmd_shim {
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            cmd.spawn()
                 .map_err(|e| format!("Не удалось запустить VS Code: {e}"))?;
             Ok(QuickCommandResult {
                 launched: true,
@@ -555,15 +813,22 @@ pub fn run_quick_command(raw_command: &str, dir_path: &str) -> Result<QuickComma
             if !rest.is_empty() && rest != "." {
                 return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
             }
-            let Some(exe) = find_system_or_path_exe(
-                "Cursor.exe",
-                &[format!(r"{local_app}\Programs\cursor\Cursor.exe")],
-            ) else {
+            let mut cursor_candidates = Vec::new();
+            if !local_app.is_empty() {
+                cursor_candidates.push(format!(r"{local_app}\Programs\cursor\Cursor.exe"));
+            }
+            cursor_candidates.push(format!(r"{prog}\cursor\Cursor.exe"));
+            let Some((target, is_cmd_shim)) =
+                find_editor_launch_target("Cursor.exe", "cursor.cmd", &cursor_candidates)
+            else {
                 return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
             };
-            Command::new(exe)
-                .arg(&working)
-                .spawn()
+            let mut cmd = Command::new(target);
+            cmd.arg(&working);
+            if is_cmd_shim {
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            cmd.spawn()
                 .map_err(|e| format!("Не удалось запустить Cursor: {e}"))?;
             Ok(QuickCommandResult {
                 launched: true,
@@ -575,8 +840,12 @@ pub fn run_quick_command(raw_command: &str, dir_path: &str) -> Result<QuickComma
             if !rest.is_empty() && rest != "." {
                 return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
             }
-            Command::new("explorer.exe")
-                .arg(&working)
+            let Some(exe) = find_system_or_path_exe("explorer.exe", &[]) else {
+                return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
+            };
+            let arg = format_explorer_dir_arg(&cwd_str)?;
+            Command::new(exe)
+                .raw_arg(arg)
                 .spawn()
                 .map_err(|e| format!("Не удалось открыть Проводник Windows: {e}"))?;
             Ok(QuickCommandResult {
@@ -634,7 +903,7 @@ pub fn run_quick_command(raw_command: &str, dir_path: &str) -> Result<QuickComma
             let Some(exe_path) = find_system_or_path_exe(&exe_name, &[]) else {
                 return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
             };
-            shell_execute_in_dir(&exe_path.to_string_lossy(), None, &working)?;
+            shell_execute_in_dir(&exe_path, None, &working)?;
             Ok(QuickCommandResult {
                 launched: true,
                 label: head,
@@ -650,7 +919,7 @@ pub fn run_quick_command(raw_command: &str, dir_path: &str) -> Result<QuickComma
             let Some(file_path) = find_system_or_path_exe(&head, &[]) else {
                 return Ok(QuickCommandResult { launched: false, label: String::new(), cwd: cwd_str });
             };
-            shell_execute_in_dir(&file_path.to_string_lossy(), None, &working)?;
+            shell_execute_in_dir(&file_path, None, &working)?;
             Ok(QuickCommandResult {
                 launched: true,
                 label: head,
@@ -2797,4 +3066,454 @@ mod tests {
             assert!(!res.launched, "search word `{word}` must not launch as quick command");
         }
     }
+
+    #[test]
+    fn test_format_wt_dir_arg_escaping() {
+        assert_eq!(format_wt_dir_arg(Path::new(r"C:\")), r"C:\.");
+        assert_eq!(
+            format_wt_dir_arg(Path::new(r"C:\Users\Alex\Projects")),
+            r"C:\Users\Alex\Projects"
+        );
+        assert_eq!(
+            format_wt_dir_arg(Path::new(r"C:\Music\Rock;Pop")),
+            r"C:\Music\Rock\;Pop"
+        );
+        assert_eq!(
+            format_wt_dir_arg(Path::new(r"C:\Downloads\a; new-tab cmd /c calc")),
+            r"C:\Downloads\a\; new-tab cmd /c calc"
+        );
+        assert_eq!(
+            format_wt_dir_arg(Path::new(r"C:\Temp\a;b\")),
+            r"C:\Temp\a\;b\."
+        );
+    }
+
+    #[test]
+    fn test_cmd_quoting_and_arg_classification() {
+        assert_eq!(
+            format_cmd_quoted_command(r#""C:\Program Files\Git\bin\git.exe" --version"#),
+            r#"""C:\Program Files\Git\bin\git.exe" --version""#
+        );
+        assert_eq!(
+            format_cmd_quoted_command("echo a & echo b"),
+            r#""echo a & echo b""#
+        );
+
+        assert_eq!(classify_cmd_rest(""), CmdArgsMode::Interactive);
+        assert_eq!(classify_cmd_rest("   "), CmdArgsMode::Interactive);
+        assert_eq!(classify_cmd_rest("/k"), CmdArgsMode::Interactive);
+        assert_eq!(classify_cmd_rest("/C"), CmdArgsMode::Interactive);
+        assert_eq!(classify_cmd_rest("/k dir"), CmdArgsMode::KeepOpen("dir"));
+        assert_eq!(
+            classify_cmd_rest(r#"/K "C:\Windows\System32\whoami.exe" "/user""#),
+            CmdArgsMode::KeepOpen(r#""C:\Windows\System32\whoami.exe" "/user""#)
+        );
+        assert_eq!(
+            classify_cmd_rest("/c echo hi"),
+            CmdArgsMode::CloseAfter("echo hi")
+        );
+        assert_eq!(classify_cmd_rest("dir /b"), CmdArgsMode::KeepOpen("dir /b"));
+        assert_eq!(
+            classify_cmd_rest("/u /e:on"),
+            CmdArgsMode::RawFlags("/u /e:on")
+        );
+    }
+
+    #[test]
+    fn test_powershell_arg_classification() {
+        assert_eq!(classify_powershell_rest(""), PowerShellArgsMode::Interactive);
+        assert_eq!(
+            classify_powershell_rest("   "),
+            PowerShellArgsMode::Interactive
+        );
+        assert_eq!(
+            classify_powershell_rest("Get-Date"),
+            PowerShellArgsMode::Command("Get-Date")
+        );
+        assert_eq!(
+            classify_powershell_rest(r#"echo "hello world""#),
+            PowerShellArgsMode::Command(r#"echo "hello world""#)
+        );
+        assert_eq!(
+            classify_powershell_rest("-NoProfile"),
+            PowerShellArgsMode::RawFlags("-NoProfile")
+        );
+        assert_eq!(
+            classify_powershell_rest("-ExecutionPolicy Bypass -File test.ps1"),
+            PowerShellArgsMode::RawFlags("-ExecutionPolicy Bypass -File test.ps1")
+        );
+    }
+
+    #[test]
+    fn test_unc_path_detection_and_cmd_pushd() {
+        assert!(is_unc_path(Path::new(r"\\server\share\dir")));
+        assert!(is_unc_path(Path::new(r"\\?\UNC\server\share\dir")));
+        assert!(!is_unc_path(Path::new(r"C:\Users\Test")));
+        assert!(!is_unc_path(Path::new(r"\\?\C:\Users\Test")));
+        assert!(!is_unc_path(Path::new(r"\\.\PhysicalDrive0")));
+
+        assert_eq!(
+            build_unc_cmd_command(Path::new(r"\\server\share\My Folder\"), None).unwrap(),
+            r#"pushd "\\server\share\My Folder""#
+        );
+        assert_eq!(
+            build_unc_cmd_command(Path::new(r"\\?\UNC\server\share\dir"), Some("git status"))
+                .unwrap(),
+            r#"pushd "\\server\share\dir" && (git status)"#
+        );
+        assert!(build_unc_cmd_command(Path::new(r"\\server\share\%TEMP%"), Some("dir")).is_err());
+        assert!(build_unc_cmd_command(Path::new(r#"\\server\share\bad"dir"#), None).is_err());
+        assert!(build_unc_cmd_command(Path::new(r"\\server\share\a!b"), None).is_err());
+    }
+
+    #[test]
+    fn test_explorer_dir_arg_quoting() {
+        assert_eq!(format_explorer_dir_arg(r"C:\").unwrap(), r"C:\");
+        assert_eq!(
+            format_explorer_dir_arg(r"C:\Temp\a,b").unwrap(),
+            r#""C:\Temp\a,b""#
+        );
+        assert_eq!(
+            format_explorer_dir_arg(r"C:\Temp\a,b\").unwrap(),
+            r#""C:\Temp\a,b""#
+        );
+        assert_eq!(
+            format_explorer_dir_arg(r"C:\My Folder\Sub").unwrap(),
+            r#""C:\My Folder\Sub""#
+        );
+        assert!(format_explorer_dir_arg(r#"C:\bad"dir"#).is_err());
+        assert!(format_explorer_dir_arg("").is_err());
+    }
+
+    #[cfg(all(target_os = "windows", not(target_env = "msvc"), target_arch = "x86_64"))]
+    #[test]
+    fn test_embedded_webview2_loader_extract_and_resolve() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rika_wv2_embed_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        let extracted = embedded_webview2_loader::extract_to_dir(&tmp_dir)
+            .expect("should extract embedded WebView2Loader.dll");
+        assert!(extracted.is_file());
+        let bytes = std::fs::read(&extracted).unwrap();
+        assert_eq!(&bytes[..2], b"MZ");
+        assert_eq!(bytes.len(), embedded_webview2_loader::EMBEDDED_DLL.len());
+
+        // Second extraction should reuse verified file cleanly
+        let extracted2 = embedded_webview2_loader::extract_to_dir(&tmp_dir).unwrap();
+        assert_eq!(extracted, extracted2);
+
+        // Corrupted file on disk must be detected by SHA-256 and repaired
+        std::fs::write(&extracted, b"corrupted").unwrap();
+        let repaired = embedded_webview2_loader::extract_to_dir(&tmp_dir).unwrap();
+        assert_eq!(
+            std::fs::read(&repaired).unwrap().len(),
+            embedded_webview2_loader::EMBEDDED_DLL.len()
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // Live LoadLibraryW + GetProcAddress check for all 5 exported WebView2Loader symbols
+        for sym in [
+            b"CompareBrowserVersions\0".as_slice(),
+            b"CreateCoreWebView2Environment\0".as_slice(),
+            b"CreateCoreWebView2EnvironmentWithOptions\0".as_slice(),
+            b"GetAvailableCoreWebView2BrowserVersionString\0".as_slice(),
+            b"GetAvailableCoreWebView2BrowserVersionStringWithOptions\0".as_slice(),
+        ] {
+            assert!(
+                embedded_webview2_loader::resolve_proc(sym).is_some(),
+                "failed to resolve embedded WebView2Loader export"
+            );
+        }
+    }
+}
+
+/// Self-contained embedded `WebView2Loader.dll` shim for Windows GNU/MinGW x86_64 builds.
+///
+/// On MSVC, `webview2-com-sys` links `WebView2LoaderStatic.lib` statically.
+/// On GNU/MinGW, `webview2-com-sys` declares `#[link(name = "WebView2Loader.dll")]` against
+/// `WebView2Loader.dll.lib`. By providing both the 5 exported entry points and their `__imp_*`
+/// IAT slots directly in the main binary, GNU `ld` satisfies every reference without pulling
+/// any member from `WebView2Loader.dll.lib`, eliminating the PE IAT dependency on a loose
+/// `WebView2Loader.dll` next to `rika.exe`.
+///
+/// At runtime, the signed official Microsoft `WebView2Loader.dll` embedded via `include_bytes!`
+/// is extracted once (SHA-256 verified, atomic rename) into `%LOCALAPPDATA%\Rika\runtime\`
+/// and loaded via absolute path `LoadLibraryW` + `GetProcAddress`.
+#[cfg(all(target_os = "windows", not(target_env = "msvc"), target_arch = "x86_64"))]
+#[allow(non_snake_case)]
+mod embedded_webview2_loader {
+    use super::os_str_to_wide_null;
+    use sha2::{Digest, Sha256};
+    use std::ffi::c_void;
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(super) const EMBEDDED_DLL: &[u8] = include_bytes!("../assets/WebView2Loader.dll");
+    const HRESULT_MOD_NOT_FOUND: i32 = 0x8007007Eu32 as i32;
+    const HRESULT_PROC_NOT_FOUND: i32 = 0x8007007Fu32 as i32;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryW(lpLibFileName: *const u16) -> *mut c_void;
+        fn GetProcAddress(hModule: *mut c_void, lpProcName: *const u8) -> *const c_void;
+    }
+
+    type FnCompareBrowserVersions =
+        unsafe extern "system" fn(*const u16, *const u16, *mut i32) -> i32;
+    type FnCreateCoreWebView2Environment = unsafe extern "system" fn(*mut c_void) -> i32;
+    type FnCreateCoreWebView2EnvironmentWithOptions =
+        unsafe extern "system" fn(*const u16, *const u16, *mut c_void, *mut c_void) -> i32;
+    type FnGetAvailableVersion =
+        unsafe extern "system" fn(*const u16, *mut *mut u16) -> i32;
+    type FnGetAvailableVersionWithOptions =
+        unsafe extern "system" fn(*const u16, *mut c_void, *mut *mut u16) -> i32;
+
+    fn embedded_sha256() -> &'static [u8; 32] {
+        static DIGEST: OnceLock<[u8; 32]> = OnceLock::new();
+        DIGEST.get_or_init(|| {
+            let mut hasher = Sha256::new();
+            hasher.update(EMBEDDED_DLL);
+            hasher.finalize().into()
+        })
+    }
+
+    fn hex_prefix_16(digest: &[u8; 32]) -> String {
+        let mut s = String::with_capacity(16);
+        for b in &digest[..8] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    }
+
+    fn file_matches_embedded(path: &Path, expected_digest: &[u8; 32]) -> bool {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return false;
+        };
+        if meta.len() != EMBEDDED_DLL.len() as u64 {
+            return false;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            return false;
+        };
+        let actual: [u8; 32] = Sha256::digest(&bytes).into();
+        actual == *expected_digest
+    }
+
+    pub(super) fn extract_to_dir(dir: &Path) -> Result<PathBuf, String> {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("create_dir_all {}: {e}", dir.display()))?;
+
+        let digest = embedded_sha256();
+        let tag = hex_prefix_16(digest);
+        let target = dir.join(format!("WebView2Loader-{tag}.dll"));
+
+        if file_matches_embedded(&target, digest) {
+            return Ok(target);
+        }
+
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp_path = dir.join(format!("WebView2Loader-{tag}.{pid}.{seq}.tmp"));
+
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::File::create(&tmp_path)
+                .map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
+            f.write_all(EMBEDDED_DLL)
+                .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+            let _ = f.flush();
+        }
+
+        match std::fs::rename(&tmp_path, &target) {
+            Ok(()) => Ok(target),
+            Err(_) => {
+                // Concurrent instance may have atomically placed the exact same verified DLL.
+                if file_matches_embedded(&target, digest) {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Ok(target);
+                }
+                // Target might be locked/stale on disk; promote our verified file to a unique `.dll`.
+                let unique_dll = dir.join(format!("WebView2Loader-{tag}.{pid}.{seq}.dll"));
+                if std::fs::rename(&tmp_path, &unique_dll).is_ok() {
+                    Ok(unique_dll)
+                } else {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    Err(format!("failed to place {}", target.display()))
+                }
+            }
+        }
+    }
+
+    fn load_embedded_module() -> Option<usize> {
+        static MODULE: OnceLock<usize> = OnceLock::new();
+        let handle = *MODULE.get_or_init(|| {
+            let mut dirs_to_try = Vec::new();
+            if let Some(local_data) = dirs::data_local_dir() {
+                dirs_to_try.push(local_data.join("Rika").join("runtime"));
+            }
+            dirs_to_try.push(std::env::temp_dir().join("Rika").join("runtime"));
+
+            for dir in dirs_to_try {
+                if let Ok(dll_path) = extract_to_dir(&dir) {
+                    let wide = os_str_to_wide_null(dll_path.as_os_str());
+                    let h = unsafe { LoadLibraryW(wide.as_ptr()) };
+                    if !h.is_null() {
+                        return h as usize;
+                    }
+                }
+            }
+            0
+        });
+        if handle == 0 { None } else { Some(handle) }
+    }
+
+    pub(super) fn resolve_proc(name_nul: &[u8]) -> Option<*const c_void> {
+        let hmod = load_embedded_module()? as *mut c_void;
+        let ptr = unsafe { GetProcAddress(hmod, name_nul.as_ptr()) };
+        if ptr.is_null() { None } else { Some(ptr) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn CompareBrowserVersions(
+        version1: *const u16,
+        version2: *const u16,
+        result: *mut i32,
+    ) -> i32 {
+        static PROC: OnceLock<Option<FnCompareBrowserVersions>> = OnceLock::new();
+        let Some(f) = *PROC.get_or_init(|| {
+            resolve_proc(b"CompareBrowserVersions\0")
+                .map(|p| unsafe { std::mem::transmute::<*const c_void, FnCompareBrowserVersions>(p) })
+        }) else {
+            return if load_embedded_module().is_none() {
+                HRESULT_MOD_NOT_FOUND
+            } else {
+                HRESULT_PROC_NOT_FOUND
+            };
+        };
+        unsafe { f(version1, version2, result) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn CreateCoreWebView2Environment(
+        environment_created_handler: *mut c_void,
+    ) -> i32 {
+        static PROC: OnceLock<Option<FnCreateCoreWebView2Environment>> = OnceLock::new();
+        let Some(f) = *PROC.get_or_init(|| {
+            resolve_proc(b"CreateCoreWebView2Environment\0").map(|p| unsafe {
+                std::mem::transmute::<*const c_void, FnCreateCoreWebView2Environment>(p)
+            })
+        }) else {
+            return if load_embedded_module().is_none() {
+                HRESULT_MOD_NOT_FOUND
+            } else {
+                HRESULT_PROC_NOT_FOUND
+            };
+        };
+        unsafe { f(environment_created_handler) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn CreateCoreWebView2EnvironmentWithOptions(
+        browser_executable_folder: *const u16,
+        user_data_folder: *const u16,
+        environment_options: *mut c_void,
+        environment_created_handler: *mut c_void,
+    ) -> i32 {
+        static PROC: OnceLock<Option<FnCreateCoreWebView2EnvironmentWithOptions>> = OnceLock::new();
+        let Some(f) = *PROC.get_or_init(|| {
+            resolve_proc(b"CreateCoreWebView2EnvironmentWithOptions\0").map(|p| unsafe {
+                std::mem::transmute::<*const c_void, FnCreateCoreWebView2EnvironmentWithOptions>(p)
+            })
+        }) else {
+            return if load_embedded_module().is_none() {
+                HRESULT_MOD_NOT_FOUND
+            } else {
+                HRESULT_PROC_NOT_FOUND
+            };
+        };
+        unsafe {
+            f(
+                browser_executable_folder,
+                user_data_folder,
+                environment_options,
+                environment_created_handler,
+            )
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn GetAvailableCoreWebView2BrowserVersionString(
+        browser_executable_folder: *const u16,
+        version_info: *mut *mut u16,
+    ) -> i32 {
+        static PROC: OnceLock<Option<FnGetAvailableVersion>> = OnceLock::new();
+        let Some(f) = *PROC.get_or_init(|| {
+            resolve_proc(b"GetAvailableCoreWebView2BrowserVersionString\0")
+                .map(|p| unsafe { std::mem::transmute::<*const c_void, FnGetAvailableVersion>(p) })
+        }) else {
+            return if load_embedded_module().is_none() {
+                HRESULT_MOD_NOT_FOUND
+            } else {
+                HRESULT_PROC_NOT_FOUND
+            };
+        };
+        unsafe { f(browser_executable_folder, version_info) }
+    }
+
+    #[unsafe(no_mangle)]
+    pub unsafe extern "system" fn GetAvailableCoreWebView2BrowserVersionStringWithOptions(
+        browser_executable_folder: *const u16,
+        environment_options: *mut c_void,
+        version_info: *mut *mut u16,
+    ) -> i32 {
+        static PROC: OnceLock<Option<FnGetAvailableVersionWithOptions>> = OnceLock::new();
+        let Some(f) = *PROC.get_or_init(|| {
+            resolve_proc(b"GetAvailableCoreWebView2BrowserVersionStringWithOptions\0").map(|p| {
+                unsafe {
+                    std::mem::transmute::<*const c_void, FnGetAvailableVersionWithOptions>(p)
+                }
+            })
+        }) else {
+            return if load_embedded_module().is_none() {
+                HRESULT_MOD_NOT_FOUND
+            } else {
+                HRESULT_PROC_NOT_FOUND
+            };
+        };
+        unsafe { f(browser_executable_folder, environment_options, version_info) }
+    }
+
+    // Provide `__imp_*` pointer slots so GNU `ld` satisfies `dllimport` references emitted by
+    // `webview2-com-sys` (`#[link(name = "WebView2Loader.dll")]`) directly from our binary
+    // without pulling any import descriptor from `WebView2Loader.dll.lib`.
+    #[used]
+    #[unsafe(export_name = "__imp_CompareBrowserVersions")]
+    pub static IMP_COMPARE_BROWSER_VERSIONS: FnCompareBrowserVersions = CompareBrowserVersions;
+
+    #[used]
+    #[unsafe(export_name = "__imp_CreateCoreWebView2Environment")]
+    pub static IMP_CREATE_CORE_WEBVIEW2_ENVIRONMENT: FnCreateCoreWebView2Environment =
+        CreateCoreWebView2Environment;
+
+    #[used]
+    #[unsafe(export_name = "__imp_CreateCoreWebView2EnvironmentWithOptions")]
+    pub static IMP_CREATE_CORE_WEBVIEW2_ENVIRONMENT_WITH_OPTIONS:
+        FnCreateCoreWebView2EnvironmentWithOptions = CreateCoreWebView2EnvironmentWithOptions;
+
+    #[used]
+    #[unsafe(export_name = "__imp_GetAvailableCoreWebView2BrowserVersionString")]
+    pub static IMP_GET_AVAILABLE_VERSION: FnGetAvailableVersion =
+        GetAvailableCoreWebView2BrowserVersionString;
+
+    #[used]
+    #[unsafe(export_name = "__imp_GetAvailableCoreWebView2BrowserVersionStringWithOptions")]
+    pub static IMP_GET_AVAILABLE_VERSION_WITH_OPTIONS: FnGetAvailableVersionWithOptions =
+        GetAvailableCoreWebView2BrowserVersionStringWithOptions;
 }

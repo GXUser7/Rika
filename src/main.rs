@@ -607,13 +607,56 @@ fn commit_gdrive_update(
 
 static OP_PROGRESS_SEQ: AtomicU64 = AtomicU64::new(0);
 
+struct OpProgressGate {
+    last_sent: Option<Instant>,
+    last_percent: Option<Option<u8>>,
+}
+
+impl OpProgressGate {
+    fn new(initial_percent: Option<u8>, now: Instant) -> Self {
+        Self {
+            last_sent: Some(now),
+            last_percent: Some(initial_percent),
+        }
+    }
+
+    fn should_emit(
+        &mut self,
+        percent: Option<u8>,
+        done_bytes: u64,
+        total_bytes: u64,
+        now: Instant,
+    ) -> Option<(u64, u64)> {
+        let mode_changed = match self.last_percent {
+            Some(prev) => prev.is_none() != percent.is_none(),
+            None => true,
+        };
+        let first_100 = percent == Some(100) && self.last_percent != Some(Some(100));
+        let elapsed_ok = self
+            .last_sent
+            .map(|t| now.duration_since(t) >= Duration::from_millis(45))
+            .unwrap_or(true);
+        if !mode_changed && !first_100 && !elapsed_ok {
+            return None;
+        }
+        self.last_sent = Some(now);
+        self.last_percent = Some(percent);
+        let clamped_done = if total_bytes > 0 {
+            done_bytes.min(total_bytes)
+        } else {
+            done_bytes
+        };
+        Some((clamped_done, total_bytes))
+    }
+}
+
 struct OpProgressEmitter {
     proxy: EventLoopProxy<UserEvent>,
     id: String,
     kind: &'static str,
     title: String,
-    last_sent: Option<Instant>,
-    last_percent: Option<Option<u8>>,
+    gate: OpProgressGate,
+    finished: bool,
 }
 
 impl OpProgressEmitter {
@@ -630,34 +673,56 @@ impl OpProgressEmitter {
             id: format!("op-{seq}"),
             kind,
             title: title.into(),
-            last_sent: Some(Instant::now()),
-            last_percent: Some(initial_percent),
+            gate: OpProgressGate::new(initial_percent, Instant::now()),
+            finished: false,
         };
         emitter.send_raw("running", initial_percent, 0, 0, detail, None);
         emitter
     }
 
     fn update(&mut self, percent: Option<u8>, done_bytes: u64, total_bytes: u64, detail: &str) {
-        let now = Instant::now();
-        let at_end = percent == Some(100);
-        let elapsed_ok = self
-            .last_sent
-            .map(|t| now.duration_since(t) >= Duration::from_millis(45))
-            .unwrap_or(true);
-        if !at_end && !elapsed_ok {
-            return;
+        if let Some((clamped_done, clamped_total)) =
+            self.gate
+                .should_emit(percent, done_bytes, total_bytes, Instant::now())
+        {
+            self.send_raw("running", percent, clamped_done, clamped_total, detail, None);
         }
-        self.last_sent = Some(now);
-        self.last_percent = Some(percent);
-        self.send_raw("running", percent, done_bytes, total_bytes, detail, None);
     }
 
-    fn finish_ok(&self, detail: &str) {
-        self.send_raw("done", Some(100), 0, 0, detail, None);
+    fn update_transfer(&mut self, tp: fs_ops::TransferProgress<'_>) {
+        let pct = ((tp.done_bytes.saturating_mul(100)) / tp.total_bytes.max(1)).min(100) as u8;
+        self.update(Some(pct), tp.done_bytes, tp.total_bytes, tp.current_name);
     }
 
-    fn finish_err(&self, err: &str) {
-        self.send_raw("error", None, 0, 0, err, Some(err));
+    fn update_archive(&mut self, ap: archive::ArchiveProgress<'_>) {
+        self.update(ap.percent, ap.done_bytes, ap.total_bytes, ap.current_name);
+    }
+
+    fn finish_ok(&mut self, detail: &str) {
+        if !self.finished {
+            self.finished = true;
+            self.send_raw("done", Some(100), 0, 0, detail, None);
+        }
+    }
+
+    fn finish_err(&mut self, err: &str) {
+        if !self.finished {
+            self.finished = true;
+            self.send_raw("error", None, 0, 0, err, Some(err));
+        }
+    }
+
+    fn finish_path_result(&mut self, res: &Result<String, String>) {
+        match res {
+            Ok(p) => {
+                let name = Path::new(p)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Готово".into());
+                self.finish_ok(&name);
+            }
+            Err(e) => self.finish_err(e),
+        }
     }
 
     fn send_raw(
@@ -681,6 +746,14 @@ impl OpProgressEmitter {
             "error": error,
         });
         let _ = self.proxy.send_event(UserEvent::OpProgress(payload));
+    }
+}
+
+impl Drop for OpProgressEmitter {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finish_err("Операция прервана");
+        }
     }
 }
 
@@ -992,11 +1065,7 @@ fn dispatch_rpc(req: RpcIncoming, proxy: EventLoopProxy<UserEvent>, state: Share
                     &sources,
                     target_dir,
                     is_move,
-                    |tp| {
-                        let pct = ((tp.done_bytes.saturating_mul(100)) / tp.total_bytes.max(1))
-                            .min(100) as u8;
-                        em.update(Some(pct), tp.done_bytes, tp.total_bytes, &tp.current_name);
-                    },
+                    |tp| em.update_transfer(tp),
                 );
                 match &res {
                     Ok(created) => {
@@ -1026,9 +1095,7 @@ fn dispatch_rpc(req: RpcIncoming, proxy: EventLoopProxy<UserEvent>, state: Share
                     Some(0),
                 );
                 let res = fs_ops::duplicate_items_with_progress(&paths, |tp| {
-                    let pct = ((tp.done_bytes.saturating_mul(100)) / tp.total_bytes.max(1))
-                        .min(100) as u8;
-                    em.update(Some(pct), tp.done_bytes, tp.total_bytes, &tp.current_name);
+                    em.update_transfer(tp);
                 });
                 match &res {
                     Ok(created) => em.finish_ok(&format!("Создано копий: {}", created.len())),
@@ -1049,101 +1116,44 @@ fn dispatch_rpc(req: RpcIncoming, proxy: EventLoopProxy<UserEvent>, state: Share
                     Some(0),
                 );
                 let res = fs_ops::move_to_new_folder_with_progress(&paths, parent, |tp| {
-                    let pct = ((tp.done_bytes.saturating_mul(100)) / tp.total_bytes.max(1))
-                        .min(100) as u8;
-                    em.update(Some(pct), tp.done_bytes, tp.total_bytes, &tp.current_name);
+                    em.update_transfer(tp);
                 });
-                match &res {
-                    Ok(folder) => {
-                        let name = Path::new(folder)
-                            .file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "Готово".into());
-                        em.finish_ok(&name);
-                    }
-                    Err(e) => em.finish_err(e),
-                }
+                em.finish_path_result(&res);
                 res.map(|folder| json!({ "folder": folder }))
             }
-            "compress_zip" => {
+            "compress_zip" | "compress_7z" | "compress_rar" => {
                 let sources: Vec<String> =
                     serde_json::from_value(req.params["sources"].clone()).unwrap_or_default();
                 let target_dir = req.params["target_dir"].as_str().unwrap_or("");
+                let title = match req.method.as_str() {
+                    "compress_zip" => "Упаковка в ZIP",
+                    "compress_7z" => "Упаковка в 7Z",
+                    _ => "Упаковка в RAR",
+                };
                 let initial_detail = first_item_label(&sources);
                 let mut em = OpProgressEmitter::start(
                     proxy.clone(),
                     "compress",
-                    "Упаковка в ZIP",
+                    title,
                     &initial_detail,
                     Some(0),
                 );
-                let res = archive::compress_zip_with_progress(&sources, target_dir, |ap| {
-                    em.update(ap.percent, ap.done_bytes, ap.total_bytes, &ap.current_name);
-                });
-                match &res {
-                    Ok(p) => {
-                        let name = Path::new(p)
-                            .file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "Готово".into());
-                        em.finish_ok(&name);
+                let res = match req.method.as_str() {
+                    "compress_zip" => {
+                        archive::compress_zip_with_progress(&sources, target_dir, |ap| {
+                            em.update_archive(ap);
+                        })
                     }
-                    Err(e) => em.finish_err(e),
-                }
-                res.map(|p| json!({ "path": p }))
-            }
-            "compress_7z" => {
-                let sources: Vec<String> =
-                    serde_json::from_value(req.params["sources"].clone()).unwrap_or_default();
-                let target_dir = req.params["target_dir"].as_str().unwrap_or("");
-                let initial_detail = first_item_label(&sources);
-                let mut em = OpProgressEmitter::start(
-                    proxy.clone(),
-                    "compress",
-                    "Упаковка в 7Z",
-                    &initial_detail,
-                    Some(0),
-                );
-                let res = archive::compress_7z_with_progress(&sources, target_dir, |ap| {
-                    em.update(ap.percent, ap.done_bytes, ap.total_bytes, &ap.current_name);
-                });
-                match &res {
-                    Ok(p) => {
-                        let name = Path::new(p)
-                            .file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "Готово".into());
-                        em.finish_ok(&name);
+                    "compress_7z" => {
+                        archive::compress_7z_with_progress(&sources, target_dir, |ap| {
+                            em.update_archive(ap);
+                        })
                     }
-                    Err(e) => em.finish_err(e),
-                }
-                res.map(|p| json!({ "path": p }))
-            }
-            "compress_rar" => {
-                let sources: Vec<String> =
-                    serde_json::from_value(req.params["sources"].clone()).unwrap_or_default();
-                let target_dir = req.params["target_dir"].as_str().unwrap_or("");
-                let initial_detail = first_item_label(&sources);
-                let mut em = OpProgressEmitter::start(
-                    proxy.clone(),
-                    "compress",
-                    "Упаковка в RAR",
-                    &initial_detail,
-                    Some(0),
-                );
-                let res = archive::compress_rar_with_progress(&sources, target_dir, |ap| {
-                    em.update(ap.percent, ap.done_bytes, ap.total_bytes, &ap.current_name);
-                });
-                match &res {
-                    Ok(p) => {
-                        let name = Path::new(p)
-                            .file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "Готово".into());
-                        em.finish_ok(&name);
-                    }
-                    Err(e) => em.finish_err(e),
-                }
+                    _ => archive::compress_rar_with_progress(&sources, target_dir, |ap| {
+                        em.update_archive(ap);
+                    }),
+                };
+                em.finish_path_result(&res);
                 res.map(|p| json!({ "path": p }))
             }
             "extract_archive" => {
@@ -1161,18 +1171,9 @@ fn dispatch_rpc(req: RpcIncoming, proxy: EventLoopProxy<UserEvent>, state: Share
                     Some(0),
                 );
                 let res = archive::extract_archive_with_progress(path, into_subfolder, |ap| {
-                    em.update(ap.percent, ap.done_bytes, ap.total_bytes, &ap.current_name);
+                    em.update_archive(ap);
                 });
-                match &res {
-                    Ok(p) => {
-                        let name = Path::new(p)
-                            .file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "Готово".into());
-                        em.finish_ok(&name);
-                    }
-                    Err(e) => em.finish_err(e),
-                }
+                em.finish_path_result(&res);
                 res.map(|p| json!({ "path": p }))
             }
             "open_item" => {
@@ -1751,5 +1752,51 @@ mod tests {
 
         cfg.startup_mode = "pc".to_string();
         assert_eq!(resolve_initial_path(&cfg, false), "__PC__");
+    }
+
+    #[test]
+    fn test_op_progress_gate_transitions_and_clamp() {
+        let t0 = Instant::now();
+        let mut gate = OpProgressGate::new(Some(0), t0);
+
+        // Mode switch Some(0) -> None (GUI WinRAR indeterminate) MUST bypass 45ms throttle
+        assert_eq!(
+            gate.should_emit(None, 0, 0, t0 + Duration::from_millis(1)),
+            Some((0, 0))
+        );
+        // Repeated indeterminate tick within 45ms is throttled
+        assert_eq!(
+            gate.should_emit(None, 0, 0, t0 + Duration::from_millis(5)),
+            None
+        );
+        // Mode switch None -> Some(50) bypasses throttle
+        assert_eq!(
+            gate.should_emit(Some(50), 500, 1000, t0 + Duration::from_millis(10)),
+            Some((500, 1000))
+        );
+        // Ordinary tick within 45ms is throttled, >=45ms emits
+        assert_eq!(
+            gate.should_emit(Some(60), 600, 1000, t0 + Duration::from_millis(20)),
+            None
+        );
+        assert_eq!(
+            gate.should_emit(Some(80), 800, 1000, t0 + Duration::from_millis(60)),
+            Some((800, 1000))
+        );
+        // First arrival at Some(100) bypasses throttle AND clamps done_bytes <= total_bytes
+        assert_eq!(
+            gate.should_emit(Some(100), 2500, 1000, t0 + Duration::from_millis(65)),
+            Some((1000, 1000))
+        );
+        // Subsequent Some(100) within 45ms MUST be throttled to prevent IPC flooding
+        assert_eq!(
+            gate.should_emit(Some(100), 3000, 1000, t0 + Duration::from_millis(66)),
+            None
+        );
+        // After 45ms, clamped update is permitted again
+        assert_eq!(
+            gate.should_emit(Some(100), 3500, 1000, t0 + Duration::from_millis(120)),
+            Some((1000, 1000))
+        );
     }
 }

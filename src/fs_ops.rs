@@ -6,9 +6,10 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
-use walkdir::WalkDir;
+use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Storage::FileSystem::{
-    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+    CALLBACK_CHUNK_FINISHED, CALLBACK_STREAM_SWITCH, CopyFileExW, GetDiskFreeSpaceExW,
+    GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW, LPPROGRESS_ROUTINE_CALLBACK_REASON,
 };
 
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
@@ -530,102 +531,209 @@ pub fn delete_to_trash(paths: &[String]) -> Result<usize, String> {
     Ok(paths.len())
 }
 
-#[derive(Debug, Clone)]
-pub struct TransferProgress {
+#[derive(Debug, Clone, Copy)]
+pub struct TransferProgress<'a> {
     pub done_bytes: u64,
     pub total_bytes: u64,
-    pub current_name: String,
+    pub current_name: &'a str,
 }
 
-const COPY_BUF_SIZE: usize = 256 * 1024;
+const PROGRESS_CONTINUE: u32 = 0;
+const MAX_MEASURE_DIR_DEPTH: usize = 256;
+
+fn to_win_wide_path(path: &Path) -> Vec<u16> {
+    let raw_wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    // Prepend \\?\ verbatim prefix for long absolute paths (>= 248 UTF-16 units)
+    // so CopyFileExW handles >MAX_PATH paths just like std::fs::copy.
+    if raw_wide.len() >= 248 {
+        let s = path.to_string_lossy();
+        if !s.starts_with(r"\\?\") && !s.starts_with(r"\\.\") {
+            let norm = s.replace('/', "\\");
+            let verbatim = if let Some(unc) = norm.strip_prefix(r"\\") {
+                Some(format!(r"\\?\UNC\{unc}"))
+            } else if norm.len() >= 3
+                && norm.as_bytes()[0].is_ascii_alphabetic()
+                && norm.as_bytes()[1] == b':'
+                && norm.as_bytes()[2] == b'\\'
+            {
+                Some(format!(r"\\?\{norm}"))
+            } else {
+                None
+            };
+            if let Some(v) = verbatim {
+                return std::ffi::OsStr::new(&v)
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+            }
+        }
+    }
+    raw_wide.into_iter().chain(std::iter::once(0)).collect()
+}
+
+fn measure_dir_bytes(dir: &Path, depth: usize) -> u64 {
+    if depth >= MAX_MEASURE_DIR_DEPTH {
+        return 1;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 1;
+    };
+    let mut total = 0u64;
+    let mut had_copied_child = false;
+    for entry in entries.filter_map(Result::ok) {
+        let Ok(ty) = entry.file_type() else {
+            continue;
+        };
+        if ty.is_symlink() {
+            continue;
+        }
+        if ty.is_dir() {
+            had_copied_child = true;
+            total = total.saturating_add(measure_dir_bytes(&entry.path(), depth + 1));
+        } else if ty.is_file() {
+            had_copied_child = true;
+            let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            total = total.saturating_add(sz.max(1));
+        }
+    }
+    if !had_copied_child {
+        total = total.saturating_add(1);
+    }
+    total
+}
 
 fn measure_path_bytes(path: &Path) -> u64 {
-    let Ok(meta) = fs::symlink_metadata(path) else {
+    // Follow top-level symlinks (matching `src.exists()` / `src.is_dir()` / `CopyFileExW`),
+    // while `measure_dir_bytes` skips nested symlinks (matching `copy_dir_recursive_with_progress`).
+    let Ok(meta) = fs::metadata(path) else {
         return 0;
     };
-    if meta.file_type().is_symlink() {
-        return 0;
-    }
     if meta.is_file() {
         return meta.len().max(1);
     }
     if meta.is_dir() {
-        let mut total = 0u64;
-        for entry in WalkDir::new(path)
-            .follow_links(false)
-            .into_iter()
-            .filter_map(Result::ok)
-        {
-            if entry.file_type().is_file() {
-                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                total = total.saturating_add(sz.max(1));
-            }
-        }
-        return total.max(1);
+        return measure_dir_bytes(path, 0).max(1);
     }
     0
 }
 
-fn copy_file_with_progress(
+struct CopyProgressCtx<'a, F: FnMut(TransferProgress<'_>)> {
+    base_done: u64,
+    file_expected: u64,
+    total_bytes: u64,
+    name: &'a str,
+    last_file_bytes: u64,
+    emitted_any: bool,
+    on_progress: &'a mut F,
+}
+
+unsafe extern "system" fn copy_progress_routine<F: FnMut(TransferProgress<'_>)>(
+    _total_file_size: i64,
+    total_bytes_transferred: i64,
+    _stream_size: i64,
+    _stream_bytes_transferred: i64,
+    _dw_stream_number: u32,
+    dw_callback_reason: LPPROGRESS_ROUTINE_CALLBACK_REASON,
+    _h_source_file: HANDLE,
+    _h_destination_file: HANDLE,
+    lp_data: *const core::ffi::c_void,
+) -> u32 {
+    if lp_data.is_null() {
+        return PROGRESS_CONTINUE;
+    }
+    if dw_callback_reason != CALLBACK_CHUNK_FINISHED
+        && dw_callback_reason != CALLBACK_STREAM_SWITCH
+    {
+        return PROGRESS_CONTINUE;
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx = unsafe { &mut *(lp_data as *mut CopyProgressCtx<'_, F>) };
+        let transferred = (total_bytes_transferred.max(0) as u64).min(ctx.file_expected);
+        if transferred == 0 && ctx.emitted_any {
+            return;
+        }
+        ctx.last_file_bytes = ctx.last_file_bytes.max(transferred);
+        ctx.emitted_any = true;
+        let cur_done = ctx
+            .base_done
+            .saturating_add(ctx.last_file_bytes)
+            .min(ctx.total_bytes);
+        (ctx.on_progress)(TransferProgress {
+            done_bytes: cur_done,
+            total_bytes: ctx.total_bytes,
+            current_name: ctx.name,
+        });
+    }));
+    PROGRESS_CONTINUE
+}
+
+fn copy_file_with_progress<F: FnMut(TransferProgress<'_>)>(
     src: &Path,
     dst: &Path,
     done_bytes: &mut u64,
     total_bytes: u64,
-    on_progress: &mut dyn FnMut(TransferProgress),
+    on_progress: &mut F,
 ) -> Result<(), String> {
-    use std::io::{Read, Write};
-
     let name = src
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let file_expected = fs::metadata(src).map(|m| m.len().max(1)).unwrap_or(1);
+    let base_done = *done_bytes;
 
-    let mut reader = fs::File::open(src).map_err(|e| e.to_string())?;
-    let mut writer = fs::File::create(dst).map_err(|e| e.to_string())?;
-    let mut buf = vec![0u8; COPY_BUF_SIZE];
-    let mut copied_this_file = 0u64;
+    let src_w = to_win_wide_path(src);
+    let dst_w = to_win_wide_path(dst);
 
-    loop {
-        let n = reader.read(&mut buf).map_err(|e| {
-            let _ = fs::remove_file(dst);
-            e.to_string()
-        })?;
-        if n == 0 {
-            break;
-        }
-        writer.write_all(&buf[..n]).map_err(|e| {
-            let _ = fs::remove_file(dst);
-            e.to_string()
-        })?;
-        copied_this_file = copied_this_file.saturating_add(n as u64);
-        *done_bytes = done_bytes.saturating_add(n as u64);
-        on_progress(TransferProgress {
-            done_bytes: *done_bytes,
-            total_bytes,
-            current_name: name.clone(),
-        });
+    let mut ctx = CopyProgressCtx {
+        base_done,
+        file_expected,
+        total_bytes,
+        name: &name,
+        last_file_bytes: 0,
+        emitted_any: false,
+        on_progress,
+    };
+    let ctx_ptr: *mut CopyProgressCtx<'_, F> = &mut ctx;
+
+    // Win32 CopyFileExW preserves LastWriteTime, file attributes (Hidden/ReadOnly/System), ADS,
+    // sparse/compression flags, and kernel/SMB server-side copy optimizations; on failure Windows
+    // closes its handles and removes the partial destination file automatically.
+    let ok = unsafe {
+        CopyFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            Some(copy_progress_routine::<F>),
+            ctx_ptr as *const core::ffi::c_void,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        let _ = fs::remove_file(dst);
+        return Err(err.to_string());
     }
-    writer.flush().map_err(|e| e.to_string())?;
-    if copied_this_file == 0 {
-        *done_bytes = done_bytes.saturating_add(1);
-        on_progress(TransferProgress {
+
+    *done_bytes = base_done.saturating_add(file_expected).min(total_bytes);
+    if !ctx.emitted_any || ctx.last_file_bytes < file_expected {
+        (ctx.on_progress)(TransferProgress {
             done_bytes: *done_bytes,
             total_bytes,
-            current_name: name,
+            current_name: &name,
         });
     }
     Ok(())
 }
 
-fn copy_dir_recursive_with_progress(
+fn copy_dir_recursive_with_progress<F: FnMut(TransferProgress<'_>)>(
     src: &Path,
     dst: &Path,
     done_bytes: &mut u64,
     total_bytes: u64,
-    on_progress: &mut dyn FnMut(TransferProgress),
+    on_progress: &mut F,
 ) -> Result<(), String> {
     fs::create_dir_all(dst).map_err(|e| e.to_string())?;
-    let mut had_files = false;
+    let mut had_copied_child = false;
     for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let ty = entry.file_type().map_err(|e| e.to_string())?;
@@ -634,23 +742,29 @@ fn copy_dir_recursive_with_progress(
         }
         let target = dst.join(entry.file_name());
         if ty.is_dir() {
-            had_files = true;
-            copy_dir_recursive_with_progress(&entry.path(), &target, done_bytes, total_bytes, on_progress)?;
+            had_copied_child = true;
+            copy_dir_recursive_with_progress(
+                &entry.path(),
+                &target,
+                done_bytes,
+                total_bytes,
+                on_progress,
+            )?;
         } else if ty.is_file() {
-            had_files = true;
+            had_copied_child = true;
             copy_file_with_progress(&entry.path(), &target, done_bytes, total_bytes, on_progress)?;
         }
     }
-    if !had_files {
+    if !had_copied_child {
         let name = src
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        *done_bytes = done_bytes.saturating_add(1);
+        *done_bytes = done_bytes.saturating_add(1).min(total_bytes);
         on_progress(TransferProgress {
             done_bytes: *done_bytes,
             total_bytes,
-            current_name: name,
+            current_name: &name,
         });
     }
     Ok(())
@@ -688,6 +802,33 @@ fn is_same_or_subpath_ci(ancestor: &Path, candidate: &Path) -> bool {
     cand.starts_with(&prefix)
 }
 
+fn copy_entry_to_dst<F: FnMut(TransferProgress<'_>)>(
+    src: &Path,
+    dst: &Path,
+    fname: &str,
+    is_move_label: bool,
+    done_bytes: &mut u64,
+    total_bytes: u64,
+    on_progress: &mut F,
+) -> Result<(), String> {
+    if src.is_dir() {
+        if let Err(e) =
+            copy_dir_recursive_with_progress(src, dst, done_bytes, total_bytes, on_progress)
+        {
+            let _ = fs::remove_dir_all(dst);
+            let verb = if is_move_label { "перенести" } else { "скопировать" };
+            return Err(format!("Не удалось {verb} папку «{fname}»: {e}"));
+        }
+    } else if let Err(e) = copy_file_with_progress(src, dst, done_bytes, total_bytes, on_progress) {
+        let _ = fs::remove_file(dst);
+        if is_move_label {
+            return Err(format!("Не удалось перенести файл «{fname}»: {e}"));
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
 #[allow(dead_code)]
 pub fn copy_or_move_items(
     sources: &[String],
@@ -697,7 +838,7 @@ pub fn copy_or_move_items(
     copy_or_move_items_with_progress(sources, target_dir, is_move, |_| {})
 }
 
-pub fn copy_or_move_items_with_progress<F: FnMut(TransferProgress)>(
+pub fn copy_or_move_items_with_progress<F: FnMut(TransferProgress<'_>)>(
     sources: &[String],
     target_dir: &str,
     is_move: bool,
@@ -710,14 +851,8 @@ pub fn copy_or_move_items_with_progress<F: FnMut(TransferProgress)>(
     let dst_key = normalize_path_key(dst_root);
     let mut created = Vec::new();
 
-    let source_sizes: Vec<u64> = sources
-        .iter()
-        .map(|s| measure_path_bytes(Path::new(s)))
-        .collect();
-    let total_bytes: u64 = source_sizes.iter().copied().sum::<u64>().max(1);
-    let mut done_bytes: u64 = 0;
-
-    for (idx, s) in sources.iter().enumerate() {
+    let mut valid_items: Vec<(&Path, String)> = Vec::with_capacity(sources.len());
+    for s in sources {
         let src = Path::new(s);
         if !src.exists() {
             continue;
@@ -732,76 +867,103 @@ pub fn copy_or_move_items_with_progress<F: FnMut(TransferProgress)>(
         if src.is_dir() && is_same_or_subpath_ci(src, dst_root) {
             return Err(format!("Нельзя перенести «{fname}» внутрь самой себя"));
         }
+        valid_items.push((src, fname));
+    }
 
-        let item_bytes = source_sizes.get(idx).copied().unwrap_or(1);
+    if is_move {
+        // Fast O(1) pass: try instant same-volume `fs::rename` BEFORE walking any directory trees.
+        let mut cross_drive: Vec<(&Path, String, PathBuf)> = Vec::new();
+        let total_items = valid_items.len().max(1) as u64;
+        let mut instant_done = 0u64;
+        let mut last_renamed_name = String::new();
 
-        // Skip no-op move into the item's own parent directory
-        if is_move
-            && let Some(src_parent) = src.parent()
-            && normalize_path_key(src_parent) == dst_key
-        {
-            created.push(src.to_string_lossy().into_owned());
-            done_bytes = done_bytes.saturating_add(item_bytes);
-            on_progress(TransferProgress {
-                done_bytes: done_bytes.min(total_bytes),
-                total_bytes,
-                current_name: fname,
-            });
-            continue;
+        for (src, fname) in valid_items {
+            // Skip no-op move into the item's own parent directory
+            if let Some(src_parent) = src.parent()
+                && normalize_path_key(src_parent) == dst_key
+            {
+                created.push(src.to_string_lossy().into_owned());
+                instant_done += 1;
+                last_renamed_name = fname;
+                continue;
+            }
+
+            let dst = unique_target_path(dst_root, &fname);
+            if fs::rename(src, &dst).is_ok() {
+                created.push(dst.to_string_lossy().into_owned());
+                instant_done += 1;
+                last_renamed_name = fname;
+            } else {
+                cross_drive.push((src, fname, dst));
+            }
         }
 
-        let dst = unique_target_path(dst_root, &fname);
-        if is_move {
-            if fs::rename(src, &dst).is_ok() {
-                done_bytes = done_bytes.saturating_add(item_bytes);
+        if cross_drive.is_empty() {
+            if instant_done > 0 {
                 on_progress(TransferProgress {
-                    done_bytes: done_bytes.min(total_bytes),
-                    total_bytes,
-                    current_name: fname,
+                    done_bytes: instant_done.min(total_items),
+                    total_bytes: total_items,
+                    current_name: &last_renamed_name,
                 });
-            } else if src.is_dir() {
-                if let Err(e) = copy_dir_recursive_with_progress(
-                    src,
-                    &dst,
-                    &mut done_bytes,
-                    total_bytes,
-                    &mut on_progress,
-                ) {
-                    let _ = fs::remove_dir_all(&dst);
-                    return Err(format!("Не удалось перенести папку «{fname}»: {e}"));
-                }
+            }
+            return Ok(created);
+        }
+
+        // Only walk & measure items that actually require cross-volume copy + delete.
+        let total_bytes: u64 = cross_drive
+            .iter()
+            .map(|(src, _, _)| measure_path_bytes(src))
+            .sum::<u64>()
+            .max(1);
+        let mut done_bytes: u64 = 0;
+
+        for (src, fname, dst) in cross_drive {
+            let dst = if dst.exists() {
+                unique_target_path(dst_root, &fname)
+            } else {
+                dst
+            };
+            copy_entry_to_dst(
+                src,
+                &dst,
+                &fname,
+                true,
+                &mut done_bytes,
+                total_bytes,
+                &mut on_progress,
+            )?;
+            if src.is_dir() {
                 fs::remove_dir_all(src).map_err(|e| {
                     format!("Скопировано, но не удалось удалить исходную папку «{fname}»: {e}")
                 })?;
             } else {
-                if let Err(e) = copy_file_with_progress(
-                    src,
-                    &dst,
-                    &mut done_bytes,
-                    total_bytes,
-                    &mut on_progress,
-                ) {
-                    let _ = fs::remove_file(&dst);
-                    return Err(format!("Не удалось перенести файл «{fname}»: {e}"));
-                }
                 fs::remove_file(src).map_err(|e| {
                     format!("Скопировано, но не удалось удалить исходный файл «{fname}»: {e}")
                 })?;
             }
-        } else if src.is_dir() {
-            if let Err(e) = copy_dir_recursive_with_progress(
-                src,
-                &dst,
-                &mut done_bytes,
-                total_bytes,
-                &mut on_progress,
-            ) {
-                let _ = fs::remove_dir_all(&dst);
-                return Err(format!("Не удалось скопировать папку «{fname}»: {e}"));
-            }
-        } else {
-            copy_file_with_progress(src, &dst, &mut done_bytes, total_bytes, &mut on_progress)?;
+            created.push(dst.to_string_lossy().into_owned());
         }
+        return Ok(created);
+    }
+
+    let total_bytes: u64 = valid_items
+        .iter()
+        .map(|(src, _)| measure_path_bytes(src))
+        .sum::<u64>()
+        .max(1);
+    let mut done_bytes: u64 = 0;
+
+    for (src, fname) in valid_items {
+        let dst = unique_target_path(dst_root, &fname);
+        copy_entry_to_dst(
+            src,
+            &dst,
+            &fname,
+            false,
+            &mut done_bytes,
+            total_bytes,
+            &mut on_progress,
+        )?;
         created.push(dst.to_string_lossy().into_owned());
     }
     Ok(created)
@@ -812,37 +974,50 @@ pub fn duplicate_items(paths: &[String]) -> Result<Vec<String>, String> {
     duplicate_items_with_progress(paths, |_| {})
 }
 
-pub fn duplicate_items_with_progress<F: FnMut(TransferProgress)>(
+pub fn duplicate_items_with_progress<F: FnMut(TransferProgress<'_>)>(
     paths: &[String],
     mut on_progress: F,
 ) -> Result<Vec<String>, String> {
-    let source_sizes: Vec<u64> = paths
-        .iter()
-        .map(|s| measure_path_bytes(Path::new(s)))
-        .collect();
-    let total_bytes: u64 = source_sizes.iter().copied().sum::<u64>().max(1);
-    let mut completed_prefix = 0u64;
-    let mut out = Vec::new();
-    for (idx, s) in paths.iter().enumerate() {
-        let p = Path::new(s);
-        let item_bytes = source_sizes.get(idx).copied().unwrap_or(1);
-        if let Some(parent) = p.parent() {
-            let prefix = completed_prefix;
-            let res = copy_or_move_items_with_progress(
-                std::slice::from_ref(s),
-                &parent.to_string_lossy(),
-                false,
-                |tp| {
-                    on_progress(TransferProgress {
-                        done_bytes: prefix.saturating_add(tp.done_bytes).min(total_bytes),
-                        total_bytes,
-                        current_name: tp.current_name,
-                    });
-                },
-            )?;
-            out.extend(res);
+    let mut jobs: Vec<(&Path, &Path, String)> = Vec::with_capacity(paths.len());
+    for s in paths {
+        let src = Path::new(s);
+        if !src.exists() {
+            continue;
         }
-        completed_prefix = completed_prefix.saturating_add(item_bytes);
+        if let Some(parent) = src.parent() {
+            if !parent.is_dir() {
+                return Err("Целевая папка недоступна".into());
+            }
+            let fname = src
+                .file_name()
+                .ok_or("Некорректный путь источника")?
+                .to_string_lossy()
+                .into_owned();
+            jobs.push((src, parent, fname));
+        }
+    }
+
+    // Single measurement pass across all duplicated items (no double WalkDir).
+    let total_bytes: u64 = jobs
+        .iter()
+        .map(|(src, _, _)| measure_path_bytes(src))
+        .sum::<u64>()
+        .max(1);
+    let mut done_bytes: u64 = 0;
+    let mut out = Vec::with_capacity(jobs.len());
+
+    for (src, parent, fname) in jobs {
+        let dst = unique_target_path(parent, &fname);
+        copy_entry_to_dst(
+            src,
+            &dst,
+            &fname,
+            false,
+            &mut done_bytes,
+            total_bytes,
+            &mut on_progress,
+        )?;
+        out.push(dst.to_string_lossy().into_owned());
     }
     Ok(out)
 }
@@ -852,7 +1027,7 @@ pub fn move_to_new_folder(paths: &[String], parent_dir: &str) -> Result<String, 
     move_to_new_folder_with_progress(paths, parent_dir, |_| {})
 }
 
-pub fn move_to_new_folder_with_progress<F: FnMut(TransferProgress)>(
+pub fn move_to_new_folder_with_progress<F: FnMut(TransferProgress<'_>)>(
     paths: &[String],
     parent_dir: &str,
     on_progress: F,
@@ -1380,6 +1555,9 @@ mod tests {
 
     #[test]
     fn test_copy_and_move_progress_reporting() {
+        use std::io::Write;
+        use std::time::Duration;
+
         let base = std::env::temp_dir().join(format!("rika_prog_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let src_dir = base.join("src");
@@ -1388,21 +1566,79 @@ mod tests {
         fs::create_dir_all(&dst_dir).unwrap();
 
         let big_file = src_dir.join("payload.bin");
-        fs::write(&big_file, vec![0xABu8; 600 * 1024]).unwrap();
+        let old_mtime = UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        {
+            let mut f = fs::File::create(&big_file).unwrap();
+            f.write_all(&vec![0xABu8; 600 * 1024]).unwrap();
+            f.flush().unwrap();
+            f.set_modified(old_mtime).unwrap();
+        }
 
         let mut events = Vec::new();
         let copied = copy_or_move_items_with_progress(
             &[big_file.to_string_lossy().into_owned()],
             &dst_dir.to_string_lossy(),
             false,
-            |tp| events.push((tp.done_bytes, tp.total_bytes, tp.current_name)),
+            |tp| events.push((tp.done_bytes, tp.total_bytes, tp.current_name.to_string())),
         )
         .unwrap();
         assert_eq!(copied.len(), 1);
         assert!(events.len() >= 2, "expected multiple chunked progress events");
+        assert!(events.iter().all(|(d, t, _)| *d <= *t), "done_bytes must never exceed total_bytes");
         let last = events.last().unwrap();
         assert_eq!(last.0, last.1);
         assert_eq!(last.2, "payload.bin");
+
+        // Verify LastWriteTime (mtime) is preserved by CopyFileExW
+        let dst_mtime = fs::metadata(&copied[0]).unwrap().modified().unwrap();
+        let diff = dst_mtime
+            .duration_since(old_mtime)
+            .unwrap_or_else(|e| e.duration());
+        assert!(
+            diff <= Duration::from_secs(2),
+            "expected copied file mtime to be preserved, delta={diff:?}"
+        );
+
+        // Verify empty subfolders + regular file byte accounting never overshoots total_bytes
+        let tree = src_dir.join("tree");
+        fs::create_dir_all(tree.join("empty_a")).unwrap();
+        fs::create_dir_all(tree.join("empty_b").join("nested_empty")).unwrap();
+        fs::write(tree.join("tiny.txt"), b"hello").unwrap();
+
+        let mut tree_events = Vec::new();
+        let tree_copied = copy_or_move_items_with_progress(
+            &[tree.to_string_lossy().into_owned()],
+            &dst_dir.to_string_lossy(),
+            false,
+            |tp| tree_events.push((tp.done_bytes, tp.total_bytes)),
+        )
+        .unwrap();
+        assert_eq!(tree_copied.len(), 1);
+        assert!(!tree_events.is_empty());
+        assert!(
+            tree_events.iter().all(|(d, t)| *d <= *t),
+            "empty subdirs must not cause done_bytes > total_bytes"
+        );
+        let tree_last = tree_events.last().unwrap();
+        assert_eq!(tree_last.0, tree_last.1);
+
+        // Verify same-drive move succeeds and emits terminal progress
+        let move_src = src_dir.join("quick_move.txt");
+        fs::write(&move_src, b"move me").unwrap();
+        let mut move_events = Vec::new();
+        let moved = copy_or_move_items_with_progress(
+            &[move_src.to_string_lossy().into_owned()],
+            &dst_dir.to_string_lossy(),
+            true,
+            |tp| move_events.push((tp.done_bytes, tp.total_bytes, tp.current_name.to_string())),
+        )
+        .unwrap();
+        assert_eq!(moved.len(), 1);
+        assert!(!move_src.exists());
+        assert!(Path::new(&moved[0]).exists());
+        let mlast = move_events.last().unwrap();
+        assert_eq!(mlast.0, mlast.1);
+        assert_eq!(mlast.2, "quick_move.txt");
 
         let _ = fs::remove_dir_all(&base);
     }

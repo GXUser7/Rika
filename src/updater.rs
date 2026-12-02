@@ -971,7 +971,7 @@ impl UpdaterManager {
                exit /b 1\r\n\
              )\r\n\
              {dll_copy_cmd}\
-             ie4uinit.exe -show >nul 2>&1\r\n\
+             if exist \"%SystemRoot%\\System32\\ie4uinit.exe\" \"%SystemRoot%\\System32\\ie4uinit.exe\" -show >nul 2>&1\r\n\
              start \"\" \"%CUR%\"\r\n\
              timeout /t 2 /nobreak >nul\r\n\
              if exist \"%BAK%\" del /F /Q \"%BAK%\" >nul 2>&1\r\n\

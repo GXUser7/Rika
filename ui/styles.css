@@ -1080,60 +1080,6 @@ img { -webkit-user-drag: none; user-drag: none; }
 .fav-tile:hover .fav-tile-unpin { opacity: 0.88; }
 .fav-tile-unpin:hover { opacity: 1 !important; background: var(--danger-container); color: var(--on-danger-container); }
 
-/* Favorites Drag-and-Drop Reorder (Both Modern Grid & Classic List, Both Dark & Light Themes) */
-body.fav-reordering,
-body.fav-reordering * {
-  cursor: grabbing !important;
-  user-select: none !important;
-}
-.fav-draggable { position: relative; cursor: pointer; }
-.fav-tile.fav-dragging,
-.nav-row.fav-dragging {
-  opacity: 0.36;
-  transform: scale(0.95);
-  outline: 1.5px dashed var(--outline);
-  outline-offset: -1.5px;
-}
-.fav-tile.fav-drop-before,
-.fav-tile.fav-drop-after {
-  background: color-mix(in oklab, var(--primary) 14%, var(--surface-container));
-}
-.fav-tile.fav-drop-before::after,
-.fav-tile.fav-drop-after::after {
-  content: '';
-  position: absolute;
-  top: 6px;
-  bottom: 6px;
-  width: 3px;
-  border-radius: var(--r-full);
-  background: var(--primary);
-  box-shadow: 0 0 8px color-mix(in oklab, var(--primary) 55%, transparent);
-  pointer-events: none;
-  z-index: 4;
-}
-.fav-tile.fav-drop-before::after { left: -4px; }
-.fav-tile.fav-drop-after::after  { right: -4px; }
-
-.nav-row.fav-drop-before,
-.nav-row.fav-drop-after {
-  background: color-mix(in oklab, var(--primary) 12%, var(--sidebar-item-hover));
-}
-.nav-row.fav-drop-before::after,
-.nav-row.fav-drop-after::after {
-  content: '';
-  position: absolute;
-  left: 10px;
-  right: 10px;
-  height: 2.5px;
-  border-radius: var(--r-full);
-  background: var(--primary);
-  box-shadow: 0 0 8px color-mix(in oklab, var(--primary) 55%, transparent);
-  pointer-events: none;
-  z-index: 4;
-}
-.nav-row.fav-drop-before::after { top: -2px; }
-.nav-row.fav-drop-after::after  { bottom: -2px; }
-
 .nav-sep { height: 1px; background: var(--outline-soft); margin: 2px 8px; }
 .user-home-ico { color: var(--cat-lilac); display: grid; place-items: center; }
 
@@ -1162,6 +1108,71 @@ body.fav-reordering * {
 }
 .nav-row:hover .unpin-btn { opacity: 0.7; }
 .nav-row .unpin-btn:hover { opacity: 1; background: color-mix(in oklab, currentColor 16%, transparent); }
+
+/* Favorites Drag-and-Drop Reorder (Placed AFTER .nav-row states so drop/drag always win!) */
+body.fav-reordering,
+body.fav-reordering * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
+.fav-draggable { position: relative; cursor: pointer; }
+.fav-draggable.fav-drop-before,
+.fav-draggable.fav-drop-after {
+  overflow: visible;
+}
+.fav-tile.fav-dragging,
+.fav-tile.fav-dragging:active,
+.nav-row.fav-dragging,
+.nav-row.fav-dragging:active {
+  opacity: 0.36;
+  transform: scale(0.95);
+  outline: 1.5px dashed var(--outline);
+  outline-offset: -1.5px;
+}
+.fav-tile.fav-drop-before,
+.fav-tile.fav-drop-after,
+.fav-tile.fav-drop-before:hover,
+.fav-tile.fav-drop-after:hover {
+  background: color-mix(in oklab, var(--primary) 16%, var(--surface-container));
+}
+.fav-tile.fav-drop-before::after,
+.fav-tile.fav-drop-after::after {
+  content: '';
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  width: 3px;
+  border-radius: var(--r-full);
+  background: var(--primary);
+  pointer-events: none;
+  z-index: 4;
+}
+.fav-tile.fav-drop-before::after { left: -4px; }
+.fav-tile.fav-drop-after::after  { right: -4px; }
+
+.nav-row.fav-drop-before,
+.nav-row.fav-drop-after,
+.nav-row.fav-drop-before:hover,
+.nav-row.fav-drop-after:hover,
+.nav-row.active.fav-drop-before,
+.nav-row.active.fav-drop-after {
+  background: color-mix(in oklab, var(--primary) 16%, var(--sidebar-item-hover));
+  color: var(--on-surface);
+}
+.nav-row.fav-drop-before::after,
+.nav-row.fav-drop-after::after {
+  content: '';
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  height: 3px;
+  border-radius: var(--r-full);
+  background: var(--primary);
+  pointer-events: none;
+  z-index: 4;
+}
+.nav-row.fav-drop-before::after { top: -2.5px; }
+.nav-row.fav-drop-after::after  { bottom: -2.5px; }
 
 /* Modern Drive Row */
 .sb-drive-row {
@@ -1282,7 +1293,7 @@ body.fav-reordering * {
   display: flex; flex-direction: column;
   position: relative; overflow: hidden;
 }
-.center-canvas > :not(.scoped-bg-host):not(.floating-dock-slot) { position: relative; z-index: 2; }
+.center-canvas > :not(.scoped-bg-host):not(.floating-dock-slot):not(.op-progress-stack) { position: relative; z-index: 2; }
 .file-viewport {
   flex: 1; min-height: 0; overflow-y: auto;
   padding: 12px 14px 80px;
@@ -2204,29 +2215,30 @@ kbd {
 }
 .modal-footer { display: flex; justify-content: flex-end; gap: 8px; }
 
-/* Quick-Command Action Banner in Search (cmd / powershell / wt / code / > ...) */
+/* Quick-Command Action Banner in Search (Borderless M3E Tonal Card matching .trash-banner) */
 .quick-cmd-banner {
   width: 100%;
   margin-bottom: 10px;
-  padding: 10px 14px;
-  border-radius: 16px;
+  padding: 11px 14px;
+  border: none;
+  border-radius: var(--r-l);
   display: flex;
   align-items: center;
-  gap: 11px;
+  gap: 12px;
   text-align: left;
-  background: color-mix(in oklab, var(--primary-container) 56%, var(--surface-container));
-  border: 1px solid color-mix(in oklab, var(--primary) 30%, var(--outline-soft));
-  color: var(--on-surface);
-  transition: background var(--t-fast), border-color var(--t-fast), transform var(--t-fast);
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+  transition: background var(--t-fast) var(--ease-effects), border-radius var(--t-med) var(--ease-shape), transform 160ms var(--ease-shape);
 }
-.quick-cmd-banner:hover {
-  background: color-mix(in oklab, var(--primary-container) 78%, var(--surface-high));
-  border-color: color-mix(in oklab, var(--primary) 52%, var(--outline-soft));
+:root[data-has-bg="1"][data-bg-scope="canvas"] .quick-cmd-banner {
+  background: color-mix(in oklab, var(--primary-container) calc(min(96%, var(--surf-alpha) + 12%)), transparent);
+  backdrop-filter: blur(14px) saturate(1.18);
 }
-.quick-cmd-banner:active { transform: scale(0.992); }
+.quick-cmd-banner:hover { border-radius: 14px; }
+.quick-cmd-banner:active { border-radius: 12px; transform: scale(0.992); transition-duration: 110ms; }
 .quick-cmd-ico {
-  width: 32px;
-  height: 32px;
+  width: 34px;
+  height: 34px;
   border-radius: 10px;
   flex-shrink: 0;
   display: grid;
@@ -2243,85 +2255,98 @@ kbd {
   gap: 2px;
 }
 .quick-cmd-title {
-  font-size: 13px;
+  font-family: var(--font-display);
+  font-size: 12.5px;
   font-weight: 700;
-  color: var(--on-surface);
+  line-height: 1.25;
+  color: var(--on-primary-container);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .quick-cmd-sub {
   font-size: 11.5px;
-  color: var(--on-surface-variant);
+  color: color-mix(in oklab, var(--on-primary-container) 82%, transparent);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .quick-cmd-kbd {
   flex-shrink: 0;
-  padding: 4px 10px;
+  height: 26px;
+  padding: 0 11px;
   border-radius: var(--r-full);
-  background: var(--surface-high);
-  color: var(--primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--primary);
+  color: var(--on-primary);
   font-size: 11.5px;
   font-weight: 700;
+  line-height: 1;
 }
 
-/* Top-Right Compact Progress Notification Stack (Move/Copy/Compress/Extract) */
+/* Bottom-Right Live Operation Progress Stack (Anchored inside .center-canvas, Borderless M3E!) */
 .op-progress-stack {
   position: absolute;
-  top: 94px;
-  right: 16px;
-  z-index: 160;
-  width: 276px;
-  max-width: calc(100% - 32px);
+  right: 0;
+  bottom: 58px;
+  z-index: 80;
+  width: 348px;
+  max-width: 100%;
+  padding: 16px;
+  max-height: calc(100% - 108px);
+  overflow: hidden;
   display: flex;
-  flex-direction: column;
+  flex-direction: column-reverse;
   gap: 8px;
   pointer-events: none;
 }
+.rika-app > .op-progress-stack {
+  bottom: 28px;
+  right: 4px;
+}
 .op-toast {
   pointer-events: auto;
-  background: color-mix(in oklab, var(--surface-cont-solid) 94%, transparent);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
-  border: 1px solid var(--outline-soft);
-  border-radius: 16px;
-  padding: 10px 12px 11px;
+  background: var(--surface-highest-solid);
+  border: none;
+  border-radius: var(--r-l);
+  padding: 11px 12px 12px;
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  box-shadow: 0 12px 32px color-mix(in oklab, black 34%, transparent);
+  gap: 8px;
+  box-shadow: 0 12px 32px color-mix(in oklab, black calc(16% + 22% * var(--d)), transparent);
   color: var(--on-surface);
   opacity: 0;
-  transform: translateX(18px) scale(0.97);
-  transition: opacity 200ms var(--ease-effects), transform 260ms var(--spring-spatial), border-color 180ms;
+  transform: translateY(10px) scale(0.97);
+  transition: opacity 200ms var(--ease-effects), transform 220ms var(--ease-shape);
+}
+:root[data-has-bg="1"][data-bg-scope="window"] .op-toast,
+:root[data-has-bg="1"][data-bg-scope="canvas"] .op-toast {
+  background: color-mix(in oklab, var(--surface-highest-solid) 92%, transparent);
+  backdrop-filter: blur(24px) saturate(1.25);
+  -webkit-backdrop-filter: blur(24px) saturate(1.25);
 }
 .op-toast.show {
   opacity: 1;
-  transform: translateX(0) scale(1);
+  transform: translateY(0) scale(1);
 }
 .op-toast.leaving {
   opacity: 0;
-  transform: translateX(18px) scale(0.96);
+  transform: translateY(8px) scale(0.97);
+  transition: opacity 180ms var(--ease-effects), transform 180ms var(--ease-effects);
   pointer-events: none;
-}
-.op-toast.done {
-  border-color: color-mix(in oklab, var(--primary) 38%, var(--outline-soft));
-}
-.op-toast.error {
-  border-color: color-mix(in oklab, var(--danger) 48%, var(--outline-soft));
 }
 .op-toast-head {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 9px;
   min-width: 0;
 }
 .op-toast-ico {
-  width: 26px;
-  height: 26px;
-  border-radius: 9px;
+  width: 28px;
+  height: 28px;
+  border-radius: 10px;
   flex-shrink: 0;
   display: grid;
   place-items: center;
@@ -2330,8 +2355,8 @@ kbd {
 }
 .op-toast-ico svg { width: 15px; height: 15px; display: block; }
 .op-toast.done .op-toast-ico {
-  background: color-mix(in oklab, var(--primary) 22%, var(--surface-high-solid));
-  color: var(--primary);
+  background: var(--primary);
+  color: var(--on-primary);
 }
 .op-toast.error .op-toast-ico {
   background: var(--danger-container);
@@ -2348,10 +2373,10 @@ kbd {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
 }
 .op-toast-title {
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 700;
   line-height: 1.2;
   color: var(--on-surface);
@@ -2367,33 +2392,53 @@ kbd {
 }
 .op-toast.error .op-toast-pct { color: var(--danger); }
 .op-toast-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
   font-size: 11px;
   color: var(--on-surface-variant);
+}
+.op-toast-detail {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.op-toast-bytes {
+  flex-shrink: 0;
+  white-space: nowrap;
+  color: color-mix(in oklab, var(--on-surface) 78%, transparent);
+  font-weight: 600;
+}
+.op-toast-detail:empty,
+.op-toast-bytes:empty {
+  display: none;
+}
 .op-toast-close {
-  width: 20px;
-  height: 20px;
-  border-radius: var(--r-full);
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
   display: grid;
   place-items: center;
   flex-shrink: 0;
   color: var(--on-surface-variant);
-  opacity: 0.6;
-  transition: opacity var(--t-fast), background var(--t-fast), color var(--t-fast);
+  opacity: 0.65;
+  transition: opacity var(--t-fast), background var(--t-fast), color var(--t-fast), border-radius 180ms var(--ease-shape);
 }
 .op-toast-close:hover {
   opacity: 1;
-  background: var(--surface-high);
+  background: color-mix(in oklab, var(--on-surface) 12%, transparent);
   color: var(--on-surface);
+  border-radius: 34%;
 }
 .op-toast-close svg { width: 11px; height: 11px; }
 .op-toast-track {
   height: 4px;
   border-radius: var(--r-full);
-  background: color-mix(in oklab, var(--on-surface) 11%, transparent);
+  background: color-mix(in oklab, var(--on-surface) 12%, transparent);
   overflow: hidden;
   position: relative;
 }
@@ -2402,7 +2447,7 @@ kbd {
   width: 0%;
   border-radius: var(--r-full);
   background: var(--primary);
-  transition: width 120ms ease-out;
+  transition: width 120ms var(--ease-effects);
 }
 .op-toast.error .op-toast-fill { background: var(--danger); }
 .op-toast-fill.indeterminate {
@@ -2442,6 +2487,12 @@ kbd {
   outline-offset: -2px;
   background: color-mix(in oklab, var(--primary) 20%, var(--surface-high)) !important;
 }
+.drop-target-danger {
+  outline: 2px solid var(--danger) !important;
+  outline-offset: -2px;
+  background: var(--danger-container) !important;
+  color: var(--on-danger-container) !important;
+}
 .drag-ghost {
   position: fixed; z-index: 200; pointer-events: none;
   padding: 7px 14px; border-radius: var(--r-full);
@@ -2450,6 +2501,10 @@ kbd {
   display: none; align-items: center; gap: 7px;
   box-shadow: 0 12px 28px color-mix(in oklab, black 45%, transparent);
   white-space: nowrap;
+}
+.drag-ghost.danger {
+  background: var(--danger-container);
+  color: var(--on-danger-container);
 }
 .drag-ghost.show { display: inline-flex; }
 

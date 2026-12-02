@@ -10,13 +10,15 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 const ARCHIVE_BUF_SIZE: usize = 256 * 1024;
+const MAX_CLI_STDOUT_TAIL: usize = 4096;
+const MAX_CLI_LINE_BUF: usize = 16 * 1024;
 
-#[derive(Debug, Clone)]
-pub struct ArchiveProgress {
+#[derive(Debug, Clone, Copy)]
+pub struct ArchiveProgress<'a> {
     pub percent: Option<u8>,
     pub done_bytes: u64,
     pub total_bytes: u64,
-    pub current_name: String,
+    pub current_name: &'a str,
 }
 
 fn percent_from_bytes(done: u64, total: u64) -> u8 {
@@ -54,105 +56,207 @@ fn measure_archive_sources_bytes(sources: &[String]) -> u64 {
     total.max(1)
 }
 
-fn copy_stream_with_progress<R: Read + ?Sized, W: Write + ?Sized>(
+fn copy_stream_with_progress<R: Read + ?Sized, W: Write + ?Sized, F: FnMut(ArchiveProgress<'_>)>(
     reader: &mut R,
     writer: &mut W,
+    buf: &mut [u8],
     done_bytes: &mut u64,
     total_bytes: u64,
     name: &str,
-    on_progress: &mut dyn FnMut(ArchiveProgress),
+    on_progress: &mut F,
 ) -> io::Result<()> {
-    let mut buf = vec![0u8; ARCHIVE_BUF_SIZE];
     let mut copied = 0u64;
     loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
+        let n = match reader.read(buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         writer.write_all(&buf[..n])?;
         copied = copied.saturating_add(n as u64);
         *done_bytes = done_bytes.saturating_add(n as u64);
+        let clamped_done = (*done_bytes).min(total_bytes);
         on_progress(ArchiveProgress {
-            percent: Some(percent_from_bytes(*done_bytes, total_bytes)),
-            done_bytes: *done_bytes,
+            percent: Some(percent_from_bytes(clamped_done, total_bytes)),
+            done_bytes: clamped_done,
             total_bytes,
-            current_name: name.to_string(),
+            current_name: name,
         });
     }
     if copied == 0 {
         *done_bytes = done_bytes.saturating_add(1);
+        let clamped_done = (*done_bytes).min(total_bytes);
         on_progress(ArchiveProgress {
-            percent: Some(percent_from_bytes(*done_bytes, total_bytes)),
-            done_bytes: *done_bytes,
+            percent: Some(percent_from_bytes(clamped_done, total_bytes)),
+            done_bytes: clamped_done,
             total_bytes,
-            current_name: name.to_string(),
+            current_name: name,
         });
     }
     Ok(())
 }
 
-struct ProgressReader<'a, R: Read> {
+struct ProgressReader<'a, R: Read, F: FnMut(ArchiveProgress<'_>)> {
     inner: R,
     done_bytes: &'a mut u64,
     total_bytes: u64,
-    name: String,
+    name: &'a str,
     had_bytes: bool,
-    on_progress: &'a mut dyn FnMut(ArchiveProgress),
+    on_progress: &'a mut F,
 }
 
-impl<R: Read> Read for ProgressReader<'_, R> {
+impl<R: Read, F: FnMut(ArchiveProgress<'_>)> Read for ProgressReader<'_, R, F> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
         if n > 0 {
             self.had_bytes = true;
             *self.done_bytes = self.done_bytes.saturating_add(n as u64);
+            let clamped_done = (*self.done_bytes).min(self.total_bytes);
             (self.on_progress)(ArchiveProgress {
-                percent: Some(percent_from_bytes(*self.done_bytes, self.total_bytes)),
-                done_bytes: *self.done_bytes,
+                percent: Some(percent_from_bytes(clamped_done, self.total_bytes)),
+                done_bytes: clamped_done,
                 total_bytes: self.total_bytes,
-                current_name: self.name.clone(),
+                current_name: self.name,
             });
         } else if !self.had_bytes {
             self.had_bytes = true;
             *self.done_bytes = self.done_bytes.saturating_add(1);
+            let clamped_done = (*self.done_bytes).min(self.total_bytes);
             (self.on_progress)(ArchiveProgress {
-                percent: Some(percent_from_bytes(*self.done_bytes, self.total_bytes)),
-                done_bytes: *self.done_bytes,
+                percent: Some(percent_from_bytes(clamped_done, self.total_bytes)),
+                done_bytes: clamped_done,
                 total_bytes: self.total_bytes,
-                current_name: self.name.clone(),
+                current_name: self.name,
             });
         }
         Ok(n)
     }
 }
 
-/// Parses the latest `NN%` progress value (0..=100) from 7-Zip `-bsp1` or Rar/UnRAR CLI output.
-pub fn parse_cli_percent(chunk: &str) -> Option<u8> {
-    let bytes = chunk.as_bytes();
-    let mut found: Option<u8> = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i > 0 {
-            let mut start = i;
-            while start > 0 && bytes[start - 1].is_ascii_digit() {
-                start -= 1;
-            }
-            if start < i
-                && let Ok(val) = chunk[start..i].parse::<u32>()
-                && val <= 100
-            {
-                found = Some(val as u8);
-            }
-        }
-        i += 1;
+fn parse_pct_token(tok: &str) -> Option<u8> {
+    let digits = tok.strip_suffix('%')?;
+    if digits.is_empty() || digits.len() > 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    found
+    let val: u32 = digits.parse().ok()?;
+    if val <= 100 { Some(val as u8) } else { None }
 }
 
-fn run_cli_with_progress(
+/// Parses a CLI progress percentage (0..=100) from 7-Zip `-bsp1` or Rar/UnRAR output.
+/// Only accepts leading progress tokens (` 42% 3 + path`) or trailing standalone `%` on
+/// known Rar/UnRAR action lines (`Adding file.bin  73%`), ignoring `%` inside filenames
+/// and rejecting error/warning diagnostic lines.
+pub fn parse_cli_percent(chunk: &str) -> Option<u8> {
+    let trimmed = chunk.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut tokens = trimmed.split_whitespace();
+    let first = tokens.next()?;
+    let head_lc = first.to_lowercase();
+
+    if head_lc.starts_with("error")
+        || head_lc.starts_with("warning")
+        || head_lc.starts_with("cannot")
+        || head_lc.starts_with("fail")
+        || head_lc.starts_with("system")
+        || head_lc.starts_with("ошибка")
+    {
+        return None;
+    }
+
+    // Case 1: Leading `NN%` (7-Zip `-bsp1`: ` 42% 3 + dir/sale_99%.png`,
+    // or consecutive bare percentages: ` 0%  15% 100%`).
+    if let Some(first_pct) = parse_pct_token(first) {
+        let mut latest = first_pct;
+        for tok in tokens {
+            if let Some(p) = parse_pct_token(tok) {
+                latest = p;
+            } else {
+                break;
+            }
+        }
+        return Some(latest);
+    }
+
+    // Case 2: Console Rar/UnRAR action lines (`Adding <file>  73%`, `Extracting ... 42%`,
+    // plus localized Russian WinRAR verbs and continuation `...`) with trailing standalone `NN%`.
+    if matches!(
+        head_lc.as_str(),
+        "adding"
+            | "extracting"
+            | "updating"
+            | "creating"
+            | "testing"
+            | "compressing"
+            | "deleting"
+            | "добавление"
+            | "извлечение"
+            | "обновление"
+            | "создание"
+            | "тестирование"
+            | "..."
+    ) && let Some(last) = tokens.last()
+    {
+        return parse_pct_token(last);
+    }
+
+    None
+}
+
+fn push_stdout_tail(acc: &mut String, line: &str) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !acc.is_empty() {
+        acc.push('\n');
+    }
+    acc.push_str(trimmed);
+    if acc.len() > MAX_CLI_STDOUT_TAIL {
+        let mut cut = acc.len() - MAX_CLI_STDOUT_TAIL;
+        while cut < acc.len() && !acc.is_char_boundary(cut) {
+            cut += 1;
+        }
+        if let Some(nl) = acc[cut..].find('\n') {
+            cut += nl + 1;
+        }
+        acc.drain(..cut);
+    }
+}
+
+fn handle_cli_segment<F: FnMut(ArchiveProgress<'_>)>(
+    seg_bytes: &[u8],
+    fallback_name: &str,
+    last_pct: &mut Option<u8>,
+    stdout_acc: &mut String,
+    on_progress: &mut F,
+) {
+    if seg_bytes.is_empty() {
+        return;
+    }
+    let seg = String::from_utf8_lossy(seg_bytes);
+    if let Some(pct) = parse_cli_percent(&seg) {
+        if *last_pct != Some(pct) {
+            *last_pct = Some(pct);
+            on_progress(ArchiveProgress {
+                percent: Some(pct),
+                done_bytes: 0,
+                total_bytes: 0,
+                current_name: fallback_name,
+            });
+        }
+    } else {
+        push_stdout_tail(stdout_acc, &seg);
+    }
+}
+
+fn run_cli_with_progress<F: FnMut(ArchiveProgress<'_>)>(
     cmd: &mut Command,
     fallback_name: &str,
-    on_progress: &mut dyn FnMut(ArchiveProgress),
+    on_progress: &mut F,
 ) -> Result<(bool, String, String), String> {
     let mut child = cmd
         .stdin(Stdio::null())
@@ -176,35 +280,41 @@ fn run_cli_with_progress(
         let mut line_buf = Vec::<u8>::with_capacity(256);
         loop {
             match out_pipe.read(&mut raw) {
-                Ok(0) => break,
+                Ok(0) => {
+                    // Flush final unterminated segment at EOF so trailing ERROR lines aren't lost
+                    handle_cli_segment(
+                        &line_buf,
+                        fallback_name,
+                        &mut last_pct,
+                        &mut stdout_acc,
+                        on_progress,
+                    );
+                    line_buf.clear();
+                    break;
+                }
                 Ok(n) => {
                     for &b in &raw[..n] {
                         if b == b'\r' || b == b'\n' || b == 0x08 {
-                            if !line_buf.is_empty() {
-                                let seg = String::from_utf8_lossy(&line_buf);
-                                if let Some(pct) = parse_cli_percent(&seg) {
-                                    if last_pct != Some(pct) {
-                                        last_pct = Some(pct);
-                                        on_progress(ArchiveProgress {
-                                            percent: Some(pct),
-                                            done_bytes: 0,
-                                            total_bytes: 0,
-                                            current_name: fallback_name.to_string(),
-                                        });
-                                    }
-                                } else if stdout_acc.len() < 4096 {
-                                    let trimmed = seg.trim();
-                                    if !trimmed.is_empty() {
-                                        if !stdout_acc.is_empty() {
-                                            stdout_acc.push('\n');
-                                        }
-                                        stdout_acc.push_str(trimmed);
-                                    }
-                                }
-                                line_buf.clear();
-                            }
+                            handle_cli_segment(
+                                &line_buf,
+                                fallback_name,
+                                &mut last_pct,
+                                &mut stdout_acc,
+                                on_progress,
+                            );
+                            line_buf.clear();
                         } else {
                             line_buf.push(b);
+                            if line_buf.len() >= MAX_CLI_LINE_BUF {
+                                handle_cli_segment(
+                                    &line_buf,
+                                    fallback_name,
+                                    &mut last_pct,
+                                    &mut stdout_acc,
+                                    on_progress,
+                                );
+                                line_buf.clear();
+                            }
                         }
                     }
                     // Also check partial buffer for immediate `NN%` updates without trailing CR
@@ -218,12 +328,23 @@ fn run_cli_with_progress(
                                 percent: Some(pct),
                                 done_bytes: 0,
                                 total_bytes: 0,
-                                current_name: fallback_name.to_string(),
+                                current_name: fallback_name,
                             });
                         }
                     }
                 }
-                Err(_) => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    handle_cli_segment(
+                        &line_buf,
+                        fallback_name,
+                        &mut last_pct,
+                        &mut stdout_acc,
+                        on_progress,
+                    );
+                    line_buf.clear();
+                    break;
+                }
             }
         }
     }
@@ -385,7 +506,7 @@ pub fn extract_zip_safe(zip_path: &Path, dest_dir: &Path) -> Result<(), String> 
     extract_zip_safe_with_progress(zip_path, dest_dir, |_| {})
 }
 
-pub fn extract_zip_safe_with_progress<F: FnMut(ArchiveProgress)>(
+pub fn extract_zip_safe_with_progress<F: FnMut(ArchiveProgress<'_>)>(
     zip_path: &Path,
     dest_dir: &Path,
     mut on_progress: F,
@@ -405,6 +526,7 @@ pub fn extract_zip_safe_with_progress<F: FnMut(ArchiveProgress)>(
     }
     let total_bytes = total_bytes.max(1);
     let mut done_bytes = 0u64;
+    let mut copy_buf = vec![0u8; ARCHIVE_BUF_SIZE];
 
     for i in 0..archive.len() {
         let mut item = archive.by_index(i).map_err(|e| e.to_string())?;
@@ -421,21 +543,27 @@ pub fn extract_zip_safe_with_progress<F: FnMut(ArchiveProgress)>(
             }
         } else {
             verify_parent_within(&dest_canon, &out_file)?;
-            let mut writer = File::create(&out_file).map_err(|e| e.to_string())?;
             let display_name = out_file
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| raw_name.clone());
-            copy_stream_with_progress(
-                &mut item,
-                &mut writer,
-                &mut done_bytes,
-                total_bytes,
-                &display_name,
-                &mut on_progress,
-            )
-            .map_err(|e| e.to_string())?;
-            let _ = writer.flush();
+            let write_res = (|| -> io::Result<()> {
+                let mut writer = File::create(&out_file)?;
+                copy_stream_with_progress(
+                    &mut item,
+                    &mut writer,
+                    &mut copy_buf,
+                    &mut done_bytes,
+                    total_bytes,
+                    &display_name,
+                    &mut on_progress,
+                )?;
+                writer.flush()
+            })();
+            if let Err(e) = write_res {
+                let _ = fs::remove_file(&out_file);
+                return Err(e.to_string());
+            }
         }
     }
     Ok(())
@@ -446,7 +574,7 @@ pub fn extract_7z_rust_safe(arc_path: &Path, dest_dir: &Path) -> Result<(), Stri
     extract_7z_rust_safe_with_progress(arc_path, dest_dir, |_| {})
 }
 
-pub fn extract_7z_rust_safe_with_progress<F: FnMut(ArchiveProgress)>(
+pub fn extract_7z_rust_safe_with_progress<F: FnMut(ArchiveProgress<'_>)>(
     arc_path: &Path,
     dest_dir: &Path,
     mut on_progress: F,
@@ -472,6 +600,7 @@ pub fn extract_7z_rust_safe_with_progress<F: FnMut(ArchiveProgress)>(
         .sum::<u64>()
         .max(1);
     let mut done_bytes = 0u64;
+    let mut copy_buf = vec![0u8; ARCHIVE_BUF_SIZE];
 
     seven
         .for_each_entries(|entry, reader| {
@@ -491,21 +620,27 @@ pub fn extract_7z_rust_safe_with_progress<F: FnMut(ArchiveProgress)>(
                 }
             } else {
                 verify_parent_within(&dest_canon, &out_path).map_err(sevenz_rust::Error::other)?;
-                let mut writer = File::create(&out_path).map_err(sevenz_rust::Error::io)?;
                 let display_name = out_path
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| raw_name.to_string());
-                copy_stream_with_progress(
-                    reader,
-                    &mut writer,
-                    &mut done_bytes,
-                    total_bytes,
-                    &display_name,
-                    &mut on_progress,
-                )
-                .map_err(sevenz_rust::Error::io)?;
-                let _ = writer.flush();
+                let write_res = (|| -> io::Result<()> {
+                    let mut writer = File::create(&out_path)?;
+                    copy_stream_with_progress(
+                        reader,
+                        &mut writer,
+                        &mut copy_buf,
+                        &mut done_bytes,
+                        total_bytes,
+                        &display_name,
+                        &mut on_progress,
+                    )?;
+                    writer.flush()
+                })();
+                if let Err(e) = write_res {
+                    let _ = fs::remove_file(&out_path);
+                    return Err(sevenz_rust::Error::io(e));
+                }
             }
             Ok(true)
         })
@@ -554,7 +689,7 @@ pub fn compress_zip(sources: &[String], target_dir_str: &str) -> Result<String, 
     compress_zip_with_progress(sources, target_dir_str, |_| {})
 }
 
-pub fn compress_zip_with_progress<F: FnMut(ArchiveProgress)>(
+pub fn compress_zip_with_progress<F: FnMut(ArchiveProgress<'_>)>(
     sources: &[String],
     target_dir_str: &str,
     mut on_progress: F,
@@ -567,6 +702,7 @@ pub fn compress_zip_with_progress<F: FnMut(ArchiveProgress)>(
     let out_path = unique_target_path(target_dir, &format!("{base}.zip"));
     let total_bytes = measure_archive_sources_bytes(sources);
     let mut done_bytes = 0u64;
+    let mut copy_buf = vec![0u8; ARCHIVE_BUF_SIZE];
 
     let res = (|| -> Result<(), String> {
         let file = File::create(&out_path).map_err(|e| format!("Не удалось создать ZIP: {e}"))?;
@@ -612,6 +748,7 @@ pub fn compress_zip_with_progress<F: FnMut(ArchiveProgress)>(
                         copy_stream_with_progress(
                             &mut f,
                             &mut zip,
+                            &mut copy_buf,
                             &mut done_bytes,
                             total_bytes,
                             &display_name,
@@ -631,6 +768,7 @@ pub fn compress_zip_with_progress<F: FnMut(ArchiveProgress)>(
                 copy_stream_with_progress(
                     &mut f,
                     &mut zip,
+                    &mut copy_buf,
                     &mut done_bytes,
                     total_bytes,
                     &name,
@@ -657,7 +795,7 @@ pub fn compress_7z(sources: &[String], target_dir_str: &str) -> Result<String, S
     compress_7z_with_progress(sources, target_dir_str, |_| {})
 }
 
-pub fn compress_7z_with_progress<F: FnMut(ArchiveProgress)>(
+pub fn compress_7z_with_progress<F: FnMut(ArchiveProgress<'_>)>(
     sources: &[String],
     target_dir_str: &str,
     mut on_progress: F,
@@ -669,6 +807,10 @@ pub fn compress_7z_with_progress<F: FnMut(ArchiveProgress)>(
     let base = archive_base_name(sources, target_dir);
     let out_name = format!("{base}.7z");
     let out_path = unique_target_path(target_dir, &out_name);
+    let actual_out_name = out_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or(out_name);
 
     // Prefer native 7z.exe if installed (fastest multithreaded LZMA2, live -bsp1 progress)
     if let Some(sevenz_exe) = find_7zip_exe() {
@@ -691,7 +833,8 @@ pub fn compress_7z_with_progress<F: FnMut(ArchiveProgress)>(
         for s in &canon_sources {
             cmd.arg(s);
         }
-        let (ok, stdout, stderr) = run_cli_with_progress(&mut cmd, &out_name, &mut on_progress)?;
+        let (ok, stdout, stderr) =
+            run_cli_with_progress(&mut cmd, &actual_out_name, &mut on_progress)?;
         if ok {
             return Ok(out_path.to_string_lossy().into_owned());
         }
@@ -752,7 +895,7 @@ pub fn compress_7z_with_progress<F: FnMut(ArchiveProgress)>(
                             inner: f,
                             done_bytes: &mut done_bytes,
                             total_bytes,
-                            name: display_name,
+                            name: &display_name,
                             had_bytes: false,
                             on_progress: &mut on_progress,
                         };
@@ -772,7 +915,7 @@ pub fn compress_7z_with_progress<F: FnMut(ArchiveProgress)>(
                     inner: f,
                     done_bytes: &mut done_bytes,
                     total_bytes,
-                    name,
+                    name: &name,
                     had_bytes: false,
                     on_progress: &mut on_progress,
                 };
@@ -800,7 +943,7 @@ pub fn compress_rar(sources: &[String], target_dir_str: &str) -> Result<String, 
     compress_rar_with_progress(sources, target_dir_str, |_| {})
 }
 
-pub fn compress_rar_with_progress<F: FnMut(ArchiveProgress)>(
+pub fn compress_rar_with_progress<F: FnMut(ArchiveProgress<'_>)>(
     sources: &[String],
     target_dir_str: &str,
     mut on_progress: F,
@@ -815,6 +958,10 @@ pub fn compress_rar_with_progress<F: FnMut(ArchiveProgress)>(
     let base = archive_base_name(sources, target_dir);
     let out_name = format!("{base}.rar");
     let out_path = unique_target_path(target_dir, &out_name);
+    let actual_out_name = out_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or(out_name);
     let canon_out = canonical_cli_output_path(&out_path)?;
 
     let mut canon_sources = Vec::with_capacity(sources.len());
@@ -842,7 +989,7 @@ pub fn compress_rar_with_progress<F: FnMut(ArchiveProgress)>(
             percent: None,
             done_bytes: 0,
             total_bytes: 0,
-            current_name: out_name.clone(),
+            current_name: &actual_out_name,
         });
         cmd.args(["a", "-@", "-ep1", "-r", "-m3", "-idq", "-ibck", "-y", "--"]);
     }
@@ -851,20 +998,30 @@ pub fn compress_rar_with_progress<F: FnMut(ArchiveProgress)>(
         cmd.arg(s);
     }
 
-    let (ok, _stdout, stderr) = run_cli_with_progress(&mut cmd, &out_name, &mut on_progress)?;
+    let (ok, stdout, stderr) =
+        run_cli_with_progress(&mut cmd, &actual_out_name, &mut on_progress)?;
     if !ok {
         let _ = fs::remove_file(&out_path);
-        return Err(format!("WinRAR вернул ошибку: {}", stderr.trim()));
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        return Err(if detail.is_empty() {
+            "WinRAR завершил упаковку с ошибкой".into()
+        } else {
+            format!("WinRAR вернул ошибку: {detail}")
+        });
     }
 
     Ok(out_path.to_string_lossy().into_owned())
 }
 
-fn run_7z_extract(
+fn run_7z_extract<F: FnMut(ArchiveProgress<'_>)>(
     sevenz_exe: &Path,
     arc_canon: &Path,
     dest_canon: &Path,
-    on_progress: &mut dyn FnMut(ArchiveProgress),
+    on_progress: &mut F,
 ) -> Result<(), String> {
     let out_arg = format!("-o{}", dest_canon.to_string_lossy());
     let arc_name = arc_canon
@@ -891,11 +1048,11 @@ fn run_7z_extract(
     })
 }
 
-fn run_unrar_extract(
+fn run_unrar_extract<F: FnMut(ArchiveProgress<'_>)>(
     tool: &Path,
     arc_canon: &Path,
     dest_canon: &Path,
-    on_progress: &mut dyn FnMut(ArchiveProgress),
+    on_progress: &mut F,
 ) -> Result<(), String> {
     let mut dest_arg = dest_canon.to_string_lossy().into_owned();
     if !dest_arg.ends_with('\\') {
@@ -919,19 +1076,24 @@ fn run_unrar_extract(
             percent: None,
             done_bytes: 0,
             total_bytes: 0,
-            current_name: arc_name.clone(),
+            current_name: &arc_name,
         });
         cmd.args(["x", "-@", "-o+", "-idq", "-ibck", "-y", "--"]);
     }
     cmd.arg(arc_canon).arg(&dest_arg);
-    let (ok, _stdout, stderr) = run_cli_with_progress(&mut cmd, &arc_name, on_progress)?;
+    let (ok, stdout, stderr) = run_cli_with_progress(&mut cmd, &arc_name, on_progress)?;
     if ok {
         return Ok(());
     }
-    Err(if stderr.trim().is_empty() {
+    let detail = if !stderr.trim().is_empty() {
+        stderr.trim()
+    } else {
+        stdout.trim()
+    };
+    Err(if detail.is_empty() {
         "WinRAR / UnRAR не смог распаковать архив".into()
     } else {
-        format!("Ошибка UnRAR: {}", stderr.trim())
+        format!("Ошибка UnRAR: {detail}")
     })
 }
 
@@ -951,7 +1113,7 @@ pub fn extract_archive(archive_path_str: &str, into_subfolder: bool) -> Result<S
     extract_archive_with_progress(archive_path_str, into_subfolder, |_| {})
 }
 
-pub fn extract_archive_with_progress<F: FnMut(ArchiveProgress)>(
+pub fn extract_archive_with_progress<F: FnMut(ArchiveProgress<'_>)>(
     archive_path_str: &str,
     into_subfolder: bool,
     mut on_progress: F,
@@ -1127,9 +1289,24 @@ mod tests {
     #[test]
     fn test_cli_percent_parser_and_zip_progress() {
         assert_eq!(parse_cli_percent("  42% 3 + folder/file.txt"), Some(42));
+        assert_eq!(parse_cli_percent("  12% 3 + dir/sale_99%.png"), Some(12));
+        assert_eq!(parse_cli_percent("  12% 3 + dir/report 99% final.txt"), Some(12));
         assert_eq!(parse_cli_percent(" 0%  15% 100%"), Some(100));
         assert_eq!(parse_cli_percent("Adding file.bin   73%"), Some(73));
+        assert_eq!(parse_cli_percent("Adding dir/sale_99%.png   42%"), Some(42));
+        assert_eq!(parse_cli_percent("Добавление archive.bin   64%"), Some(64));
+        assert_eq!(parse_cli_percent("ERROR: Cannot open file 50%"), None);
+        assert_eq!(parse_cli_percent("WARNING: disk 100% full"), None);
         assert_eq!(parse_cli_percent("no percent here 105%"), None);
+
+        // Verify stdout tail buffer keeps the latest lines (where ERROR messages appear)
+        let mut tail = String::new();
+        for i in 0..300 {
+            push_stdout_tail(&mut tail, &format!("+ file_{i:04}_with_some_padding_name.bin"));
+        }
+        push_stdout_tail(&mut tail, "ERROR: Access is denied.");
+        assert!(tail.len() <= MAX_CLI_STDOUT_TAIL);
+        assert!(tail.ends_with("ERROR: Access is denied."));
 
         let tmp = std::env::temp_dir().join(format!("rika_arc_prog_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);

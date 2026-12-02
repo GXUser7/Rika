@@ -94,9 +94,33 @@
   });
 
   /* =====================================================================
-     TOP-RIGHT LIVE OPERATION PROGRESS TOASTS (MOVE / COPY / ARCHIVES)
+     LIVE OPERATION PROGRESS TOASTS (HOSTED INSIDE .center-canvas)
      ===================================================================== */
   const opProgressCards = new Map();
+  const dismissedOpIds = new Set();
+  let opProgressStackEl = null;
+
+  function getOpProgressStack() {
+    if (!opProgressStackEl) {
+      opProgressStackEl = document.getElementById('opProgressStack');
+    }
+    if (!opProgressStackEl) {
+      opProgressStackEl = document.createElement('div');
+      opProgressStackEl.className = 'op-progress-stack';
+      opProgressStackEl.id = 'opProgressStack';
+      opProgressStackEl.setAttribute('aria-live', 'polite');
+    }
+    return opProgressStackEl;
+  }
+
+  function mountOpProgressStack() {
+    const stack = getOpProgressStack();
+    if (!stack) return;
+    const host = document.querySelector('#workspace .center-canvas') || document.getElementById('rikaApp');
+    if (host && stack.parentElement !== host) {
+      host.appendChild(stack);
+    }
+  }
 
   function iconForOpProgress(kind, status) {
     if (status === 'done') return ICONS.check;
@@ -107,19 +131,30 @@
     return ICONS.refresh;
   }
 
-  function dismissOpProgressCard(id) {
+  function dismissOpProgressCard(id, manual = false) {
+    if (manual) dismissedOpIds.add(id);
     const rec = opProgressCards.get(id);
     if (!rec) return;
     if (rec.timer) { clearTimeout(rec.timer); rec.timer = null; }
     opProgressCards.delete(id);
     rec.el.classList.add('leaving');
-    setTimeout(() => { rec.el.remove(); }, 220);
+    setTimeout(() => { rec.el.remove(); }, 200);
   }
 
   window.__rikaOpProgress = (ev) => {
     if (!ev || !ev.id) return;
-    const stack = document.getElementById('opProgressStack');
+    const status = ev.status || 'running';
+
+    if (dismissedOpIds.has(ev.id)) {
+      if (status === 'done' || status === 'error') {
+        dismissedOpIds.delete(ev.id);
+      }
+      return;
+    }
+
+    const stack = getOpProgressStack();
     if (!stack) return;
+    mountOpProgressStack();
 
     let rec = opProgressCards.get(ev.id);
     if (!rec) {
@@ -133,12 +168,15 @@
               <span class="op-toast-title"></span>
               <span class="op-toast-pct num"></span>
             </div>
-            <div class="op-toast-sub num"></div>
+            <div class="op-toast-sub num">
+              <span class="op-toast-detail"></span>
+              <span class="op-toast-bytes"></span>
+            </div>
           </div>
           <button type="button" class="op-toast-close" title="Скрыть">${ICONS.close}</button>
         </div>
         <div class="op-toast-track"><div class="op-toast-fill"></div></div>`;
-      el.querySelector('.op-toast-close').onclick = () => dismissOpProgressCard(ev.id);
+      el.querySelector('.op-toast-close').onclick = () => dismissOpProgressCard(ev.id, true);
       stack.appendChild(el);
       rec = {
         el,
@@ -146,6 +184,8 @@
         titleEl: el.querySelector('.op-toast-title'),
         pctEl: el.querySelector('.op-toast-pct'),
         subEl: el.querySelector('.op-toast-sub'),
+        detailEl: el.querySelector('.op-toast-detail'),
+        bytesEl: el.querySelector('.op-toast-bytes'),
         fillEl: el.querySelector('.op-toast-fill'),
         lastIconKey: '',
         timer: null
@@ -154,7 +194,6 @@
       requestAnimationFrame(() => el.classList.add('show'));
     }
 
-    const status = ev.status || 'running';
     const kind = ev.kind || 'copy';
     rec.el.classList.toggle('done', status === 'done');
     rec.el.classList.toggle('error', status === 'error');
@@ -187,21 +226,27 @@
       rec.fillEl.classList.add('indeterminate');
     }
 
-    let subText = ev.detail || '';
+    let detailText = ev.detail || '';
+    let bytesText = '';
     if (status === 'running' && ev.total_bytes > 1024) {
-      const sizePart = `${formatSize(ev.done_bytes || 0)} / ${formatSize(ev.total_bytes)}`;
-      subText = subText ? `${subText} · ${sizePart}` : sizePart;
+      bytesText = `${formatSize(ev.done_bytes || 0)} / ${formatSize(ev.total_bytes)}`;
     } else if (status === 'error' && ev.error) {
-      subText = ev.error;
+      detailText = ev.error;
     }
-    rec.subEl.textContent = subText || (status === 'done' ? 'Готово' : 'Выполняется…');
-    rec.subEl.title = rec.subEl.textContent;
+    if (!detailText && !bytesText) {
+      detailText = status === 'done' ? 'Готово' : 'Выполняется…';
+    }
+    rec.detailEl.textContent = detailText;
+    rec.bytesEl.textContent = bytesText;
+    rec.subEl.title = detailText && bytesText ? `${detailText} · ${bytesText}` : (detailText || bytesText);
 
     if (rec.timer) { clearTimeout(rec.timer); rec.timer = null; }
     if (status === 'done') {
-      rec.timer = setTimeout(() => dismissOpProgressCard(ev.id), 2200);
+      dismissedOpIds.delete(ev.id);
+      rec.timer = setTimeout(() => dismissOpProgressCard(ev.id, false), 2200);
     } else if (status === 'error') {
-      rec.timer = setTimeout(() => dismissOpProgressCard(ev.id), 4500);
+      dismissedOpIds.delete(ev.id);
+      rec.timer = setTimeout(() => dismissOpProgressCard(ev.id, false), 4500);
     }
   };
 
@@ -382,10 +427,10 @@
     defaultFmStatus: { is_default: false, registered_command: null, current_exe: '', needs_path_update: false },
 
     // GitHub Releases Auto-Updater live state
-    appVersion: '1.1.0',
+    appVersion: '1.2.0',
     updater: {
       status: 'idle',
-      current_version: '1.1.0',
+      current_version: '1.2.0',
       latest_version: null,
       release_notes: '',
       release_url: 'https://github.com/GXUser7/Rika/releases',
@@ -619,9 +664,16 @@
     }
     const trimmed = String(p).replace(/\//g, '\\').replace(/\\+$/, '');
     if (/^[A-Za-z]:$/.test(trimmed)) return '';
+    if (trimmed.startsWith('\\\\')) {
+      const parts = trimmed.slice(2).split('\\').filter(Boolean);
+      if (parts.length <= 2) return '';
+      if (parts[0] === '?' && parts.length === 3 && /^[A-Za-z]:$/.test(parts[1])) {
+        return `\\\\?\\${parts[1]}\\`;
+      }
+      return '\\\\' + parts.slice(0, -1).join('\\');
+    }
     const idx = trimmed.lastIndexOf('\\');
     if (idx < 0) return '';
-    if (trimmed.startsWith('\\\\') && idx <= 1) return '';
     if (idx === 2 && trimmed[1] === ':') return trimmed.slice(0, 3);
     return trimmed.slice(0, idx);
   }
@@ -878,6 +930,15 @@
     if (!Array.isArray(cfg.hidden_clouds)) cfg.hidden_clouds = [];
     cfg.hidden_clouds = [...new Set(cfg.hidden_clouds.map(x => String(x || '').toLowerCase()).filter(Boolean))];
     if (!Array.isArray(cfg.pinned_paths)) cfg.pinned_paths = [];
+    cfg.pinned_paths = cfg.pinned_paths.filter(p =>
+      typeof p === 'string' &&
+      p.trim() &&
+      p !== '__PC__' &&
+      p !== '__TRASH__' &&
+      p !== '__SETTINGS__' &&
+      !isGDrivePath(p) &&
+      !isTrashPath(p)
+    );
     if (!Array.isArray(cfg.network_shortcuts)) cfg.network_shortcuts = [];
     if (!Array.isArray(cfg.cloud_drives)) cfg.cloud_drives = [];
     if (!Array.isArray(cfg.visible_columns)) cfg.visible_columns = ['modified', 'type', 'size'];
@@ -1158,6 +1219,9 @@
   async function refreshCurrentDir(silent = false) {
     const p = currentPath();
     applyFolderViewPref(p);
+    if (!silent && state.listing && !pathEq(state.listing.path, p)) {
+      state.listing = null;
+    }
 
     if (p === '__SETTINGS__') {
       await refreshNetworkAndCloud();
@@ -3176,7 +3240,7 @@
     const cfg = state.config;
     const u = state.updater || {};
     const status = u.status || 'idle';
-    const curVer = u.current_version || state.appVersion || '1.1.0';
+    const curVer = u.current_version || state.appVersion || '1.2.0';
     const latVer = u.latest_version || '';
     const pct = Math.max(0, Math.min(100, Math.round(Number(u.percent) || 0)));
 
@@ -4183,7 +4247,7 @@
 
         <div class="breadcrumbs-wrap" id="breadcrumbsWrap" title="${inSet ? 'Раздел настроек' : 'Кликните для ввода пути (Ctrl+L)'}">
           ${state.editingPath && !inSet ? `
-            <input class="path-edit-input" id="pathEditInput" value="${escapeHtml(cur === '__PC__' || cur === '__TRASH__' ? '' : cur)}" placeholder="Введите путь, например C:\\Users или \\\\server\\share" />
+            <input class="path-edit-input" id="pathEditInput" value="${escapeHtml(cur === '__PC__' || cur === '__TRASH__' ? '' : cur)}" placeholder="Введите путь (C:\\Users, \\\\server\\share) или команду (cmd, wt, &gt; ...)" />
           ` : `
             <div class="breadcrumbs" id="breadcrumbsTrack">
               ${allCrumbs.map((c, idx, arr) => `
@@ -4394,7 +4458,7 @@
               </div>
               <div class="nav-list">
                 ${cfg.pinned_paths.map((pp, idx) => `
-                  <div class="nav-row fav-draggable sl ${pathEq(pp, cur) ? 'active' : ''}" data-goto="${escapeHtml(pp)}" data-fav-idx="${idx}" data-fav-label="${escapeHtml(baseNameOf(pp))}" role="button" tabindex="0" title="${escapeHtml(pp)} (перетащите для изменения порядка)">
+                  <div class="nav-row fav-draggable sl ${pathEq(pp, cur) ? 'active' : ''}" data-goto="${escapeHtml(pp)}" data-fav-idx="${idx}" data-fav-label="${escapeHtml(baseNameOf(pp))}" role="button" tabindex="0" title="${escapeHtml(pp)}${cfg.pinned_paths.length > 1 ? ' (перетащите для изменения порядка)' : ''}">
                     ${ICONS.pinFill}
                     <span class="nr-label">${escapeHtml(baseNameOf(pp))}</span>
                     <button class="unpin-btn" data-unpin-idx="${idx}" title="Открепить">${ICONS.close}</button>
@@ -4490,7 +4554,7 @@
               ${favPaths.map((pp, idx) => {
                 const m = favTileMeta(pp);
                 return `
-                  <div class="fav-tile fav-draggable sl ${pathEq(pp, cur) ? 'active' : ''}" data-goto="${escapeHtml(pp)}" data-fav-idx="${idx}" data-fav-label="${escapeHtml(m.label)}" role="button" tabindex="0" title="${escapeHtml(pp)} (перетащите для изменения порядка)">
+                  <div class="fav-tile fav-draggable sl ${pathEq(pp, cur) ? 'active' : ''}" data-goto="${escapeHtml(pp)}" data-fav-idx="${idx}" data-fav-label="${escapeHtml(m.label)}" role="button" tabindex="0" title="${escapeHtml(pp)}${favPaths.length > 1 ? ' (перетащите для изменения порядка)' : ''}">
                     <div class="fav-tile-ico ${m.cls}">${m.svg}</div>
                     <span class="fav-tile-label">${escapeHtml(m.label)}</span>
                     ${cfg.pinned_paths.length ? `<button class="fav-tile-unpin" data-unpin-idx="${idx}" title="Открепить">${ICONS.close}</button>` : ''}
@@ -4580,7 +4644,7 @@
     if (trimmed.startsWith('>')) {
       const cmd = trimmed.slice(1).trim();
       if (!cmd) return null;
-      return { raw: trimmed, label: `Выполнить в cmd: ${cmd}` };
+      return { raw: trimmed, label: `Выполнить в cmd: ${cmd}`, explicit: true };
     }
     const parts = trimmed.split(/\s+/);
     const head = (parts[0] || '').toLowerCase();
@@ -4619,13 +4683,21 @@
       regedit: 'Открыть Редактор реестра',
       'regedit.exe': 'Открыть Редактор реестра',
       msconfig: 'Открыть Конфигурацию системы',
+      'msconfig.exe': 'Открыть Конфигурацию системы',
       dxdiag: 'Запустить DxDiag',
+      'dxdiag.exe': 'Запустить DxDiag',
       winver: 'Открыть сведения о Windows',
+      'winver.exe': 'Открыть сведения о Windows',
       resmon: 'Открыть Монитор ресурсов',
+      'resmon.exe': 'Открыть Монитор ресурсов',
       perfmon: 'Открыть Системный монитор',
+      'perfmon.exe': 'Открыть Системный монитор',
       mstsc: 'Подключение к удалённому рабочему столу',
+      'mstsc.exe': 'Подключение к удалённому рабочему столу',
       snippingtool: 'Открыть Ножницы',
+      'snippingtool.exe': 'Открыть Ножницы',
       charmap: 'Открыть Таблицу символов',
+      'charmap.exe': 'Открыть Таблицу символов',
       'services.msc': 'Открыть Службы Windows',
       'devmgmt.msc': 'Открыть Диспетчер устройств',
       'diskmgmt.msc': 'Открыть Управление дисками',
@@ -4644,12 +4716,14 @@
     const allowsArgs = ['cmd', 'cmd.exe', 'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe', 'wt', 'wt.exe', 'wsl', 'wsl.exe'].includes(head);
     const allowsDot = ['code', 'cursor', 'explorer', 'explorer.exe'].includes(head);
     if (rest && !allowsArgs && !(allowsDot && rest === '.')) return null;
-    return { raw: trimmed, label };
+    return { raw: trimmed, label, explicit: false };
   }
 
-  async function tryRunQuickCommand(raw, source = 'search') {
+  let quickCmdRunning = false;
+  async function tryRunQuickCommand(raw, source = 'search', showNotFound = false) {
     const trimmed = String(raw || '').trim();
-    if (!trimmed) return false;
+    if (!trimmed || quickCmdRunning) return false;
+    quickCmdRunning = true;
     try {
       const res = await rika('run_quick_command', { command: trimmed, dir: currentPath() });
       if (res && res.launched) {
@@ -4658,9 +4732,15 @@
         showToast(dirName ? `Запущено: ${res.label} (${dirName})` : `Запущено: ${res.label}`);
         return true;
       }
+      if (showNotFound) {
+        showToast('Команда не найдена на ПК');
+        return true;
+      }
     } catch (err) {
       showToast(err.message);
       return true;
+    } finally {
+      quickCmdRunning = false;
     }
     return false;
   }
@@ -4741,8 +4821,17 @@
       return `<div style="padding:64px 20px;text-align:center;color:var(--on-surface-variant)">Загрузка…</div>`;
     }
 
-    const quickCmd = state.search.trim() ? matchQuickCommandHint(state.search) : null;
-    const quickCmdDir = (cur !== '__PC__' && cur !== '__TRASH__' && cur !== '__SETTINGS__' && !isGDrivePath(cur))
+    const qTrim = state.search.trim();
+    const quickCmd = qTrim ? matchQuickCommandHint(state.search) : null;
+    const isRegularLocalDir = cur !== '__PC__' && cur !== '__TRASH__' && cur !== '__SETTINGS__' && !isGDrivePath(cur);
+    const items = state.subSearchLoading ? [] : getVisibleEntries();
+    const quickCmdOnEnter = Boolean(
+      quickCmd && (
+        quickCmd.explicit ||
+        (state.config.search_live && isRegularLocalDir && !state.subSearchLoading && items.length === 0)
+      )
+    );
+    const quickCmdDir = isRegularLocalDir
       ? `В папке «${baseNameOf(cur)}»`
       : 'В домашней папке пользователя';
     const quickCmdBannerHtml = quickCmd ? `
@@ -4752,14 +4841,19 @@
           <span class="quick-cmd-title">${escapeHtml(quickCmd.label)}</span>
           <span class="quick-cmd-sub">${escapeHtml(quickCmdDir)}</span>
         </span>
-        <span class="quick-cmd-kbd">Enter ↵</span>
+        <span class="quick-cmd-kbd">${quickCmdOnEnter ? 'Enter ↵' : 'Ctrl+Enter'}</span>
       </button>` : '';
+
+    if (qTrim.startsWith('>')) {
+      if (quickCmd) {
+        return `${quickCmdBannerHtml}<div style="padding:36px 20px;text-align:center;color:var(--on-surface-variant);font-size:12.5px">Режим быстрой команды: нажмите <strong>Enter</strong> или кликните по карточке выше.</div>`;
+      }
+      return `<div style="padding:48px 20px;text-align:center;color:var(--on-surface-variant);font-size:12.5px">Введите команду после <code>&gt;</code>, например <code>&gt; dir</code> или <code>&gt; git status</code>.</div>`;
+    }
 
     if (state.subSearchLoading) {
       return `${quickCmdBannerHtml}<div style="padding:64px 20px;text-align:center;color:var(--on-surface-variant)">${isInGDrive() ? 'Поиск на Google Диске…' : (cur === '__PC__' ? 'Поиск по компьютеру…' : 'Поиск во вложенных папках…')}</div>`;
     }
-
-    const items = getVisibleEntries();
 
     const trashBannerHtml = isInTrash() ? (() => {
       const allTrash = state.listing?.entries || [];
@@ -4782,7 +4876,6 @@
     })() : '';
 
     if (!items.length) {
-      const qTrim = state.search.trim();
       if (qTrim) {
         const csOn = Boolean(state.config.search_case_sensitive && !isInGDrive());
         const subOff = !state.config.search_subfolders && cur !== '__PC__' && cur !== '__TRASH__' && !isInGDrive();
@@ -5230,6 +5323,10 @@
   function renderWorkspace() {
     const sc = captureScrollState();
     const ws = document.getElementById('workspace');
+    const opStack = getOpProgressStack();
+    if (opStack && ws && ws.contains(opStack)) {
+      opStack.remove();
+    }
 
     if (isInSettings()) {
       const updDot = state.updater.status === 'available' || state.updater.status === 'ready';
@@ -5255,6 +5352,7 @@
           <div id="settingsMainBody">${renderSettingsMainHtml()}</div>
         </section>
       `;
+      mountOpProgressStack();
       restoreScrollState(sc);
       return;
     }
@@ -5271,6 +5369,7 @@
       </section>
       ${renderRightPaneHtml()}
     `;
+    mountOpProgressStack();
     restoreScrollState(sc);
   }
 
@@ -5846,7 +5945,7 @@
     if (!vp) return;
 
     const btnQuickCmd = vp.querySelector('#quickCmdLaunchBtn');
-    if (btnQuickCmd) btnQuickCmd.onclick = () => tryRunQuickCommand(btnQuickCmd.dataset.quickCmd || state.search, 'search');
+    if (btnQuickCmd) btnQuickCmd.onclick = () => tryRunQuickCommand(btnQuickCmd.dataset.quickCmd || state.search, 'search', true);
 
     const btnTrashAll = vp.querySelector('#trashRestoreAllBtn');
     if (btnTrashAll) btnTrashAll.onclick = () => doTrashRestore((state.listing?.entries || []).map(e => e.path));
@@ -5936,7 +6035,10 @@
         const ghost = document.getElementById('dragGhost');
 
         const clearHighlight = () => {
-          if (lastTargetEl) { lastTargetEl.classList.remove('drop-target'); lastTargetEl = null; }
+          if (lastTargetEl) {
+            lastTargetEl.classList.remove('drop-target', 'drop-target-danger');
+            lastTargetEl = null;
+          }
         };
 
         const cleanupDrag = (disarmExternal = true) => {
@@ -5947,7 +6049,7 @@
           document.removeEventListener('mouseleave', onDocLeave);
           window.__rikaOnNativeDragStart = null;
           clearHighlight();
-          ghost.classList.remove('show');
+          ghost.classList.remove('show', 'danger');
           if (disarmExternal && externalArmed) {
             externalArmed = false;
             rika('drag_disarm_external').catch(() => {});
@@ -6025,7 +6127,7 @@
             }
           }
           const favZone = hit.closest('#favGridDrop');
-          if (favZone && dragEntries.some(x => x.is_dir && !isGDrivePath(x.path))) {
+          if (favZone && dragEntries.some(x => x.is_dir && !isGDrivePath(x.path) && !isTrashPath(x.path))) {
             return { el: favZone, kind: 'pin', label: 'Избранное' };
           }
           const crumbEl = hit.closest('[data-crumb-path]');
@@ -6071,19 +6173,25 @@
           clearHighlight();
           const tgt = resolveDropTarget(mv.clientX, mv.clientY);
           if (tgt) {
-            tgt.el.classList.add('drop-target');
+            tgt.el.classList.add(tgt.kind === 'trash' ? 'drop-target-danger' : 'drop-target');
             lastTargetEl = tgt.el;
           }
           const isCopy = mv.ctrlKey || mv.metaKey;
           const cntLabel = dragPaths.length === 1 ? baseNameOf(dragPaths[0]) : `${dragPaths.length} эл.`;
-          let actionTxt = isCopy ? 'Копировать' : 'Переместить';
-          if (tgt?.kind === 'pin') actionTxt = 'Закрепить в Избранном:';
-          else if (tgt?.kind === 'trash') actionTxt = 'Удалить в Корзину:';
-          else if (tgt?.kind === 'shelf') actionTxt = 'На полку:';
-          else if (tgt && isInGDrive() && isGDrivePath(tgt.path)) actionTxt = 'Переместить в Google Диске:';
-          else if (tgt && !isInGDrive() && isGDrivePath(tgt.path)) actionTxt = 'Загрузить в Google Диск:';
-          else if (tgt && isInGDrive() && !isGDrivePath(tgt.path)) actionTxt = 'Скачать в папку:';
-          ghost.innerHTML = `${ICONS.moveFolder} <span>${actionTxt} ${escapeHtml(cntLabel)}${tgt ? ' → ' + escapeHtml(tgt.label) : ''}</span>`;
+          const isTrashDrop = tgt?.kind === 'trash';
+          ghost.classList.toggle('danger', isTrashDrop);
+          if (isTrashDrop) {
+            ghost.innerHTML = `${ICONS.trash} <span>Удалить в Корзину: ${escapeHtml(cntLabel)}</span>`;
+          } else {
+            let actionTxt = isCopy ? 'Копировать' : 'Переместить';
+            let ghostIcon = ICONS.moveFolder;
+            if (tgt?.kind === 'pin') { actionTxt = 'Закрепить в Избранном:'; ghostIcon = ICONS.pinFill; }
+            else if (tgt?.kind === 'shelf') actionTxt = 'На полку:';
+            else if (tgt && isInGDrive() && isGDrivePath(tgt.path)) actionTxt = 'Переместить в Google Диске:';
+            else if (tgt && !isInGDrive() && isGDrivePath(tgt.path)) actionTxt = 'Загрузить в Google Диск:';
+            else if (tgt && isInGDrive() && !isGDrivePath(tgt.path)) actionTxt = 'Скачать в папку:';
+            ghost.innerHTML = `${ghostIcon} <span>${actionTxt} ${escapeHtml(cntLabel)}${tgt ? ' → ' + escapeHtml(tgt.label) : ''}</span>`;
+          }
           ghost.style.left = (mv.clientX + 14) + 'px';
           ghost.style.top  = (mv.clientY + 14) + 'px';
           ghost.classList.add('show');
@@ -6100,7 +6208,7 @@
           if (tgt.kind === 'pin') {
             let added = 0;
             for (const de of dragEntries) {
-              if (de.is_dir && !isGDrivePath(de.path) && !isPinned(de.path)) {
+              if (de.is_dir && !isGDrivePath(de.path) && !isTrashPath(de.path) && !isPinned(de.path)) {
                 state.config.pinned_paths.push(normPath(de.path));
                 added++;
               }
@@ -6615,8 +6723,15 @@
           const v = pi.value.trim();
           state.editingPath = false;
           if (!v) { render(); return; }
-          const looksLikePath = v.includes('\\') || v.includes('/') || v.includes(':');
-          if (!looksLikePath && await tryRunQuickCommand(v, 'path')) {
+          const isExplicitCmd = v.startsWith('>');
+          const matchedCmd = matchQuickCommandHint(v);
+          const looksLikePath = /^[A-Za-z]:/.test(v) || v.startsWith('\\\\') || v.startsWith('/');
+          if ((isExplicitCmd || matchedCmd || !looksLikePath) && await tryRunQuickCommand(v, 'path', Boolean(matchedCmd))) {
+            renderTopRibbon();
+            bindEvents();
+            return;
+          }
+          if (isExplicitCmd) {
             renderTopRibbon();
             bindEvents();
             return;
@@ -6664,7 +6779,7 @@
           return;
         }
         state.search = val;
-        if (!val.trim()) {
+        if (!val.trim() || val.trim().startsWith('>')) {
           clearTimeout(subSearchTimer);
           state.subSearchResults = null;
           state.subSearchLoading = false;
@@ -6690,8 +6805,23 @@
           }
           if (!isInSettings()) {
             e.preventDefault();
-            if (await tryRunQuickCommand(raw, 'search')) return;
-            if (state.config.search_subfolders || isInGDrive() || currentPath() === '__PC__') triggerRecursiveOrCloudSearch();
+            const cur = currentPath();
+            const isExplicitCmd = raw.startsWith('>');
+            const qc = matchQuickCommandHint(raw);
+            const isRegularLocalDir = cur !== '__PC__' && cur !== '__TRASH__' && !isGDrivePath(cur);
+            const zeroFileMatches = Boolean(
+              state.config.search_live &&
+              qc &&
+              isRegularLocalDir &&
+              !state.subSearchLoading &&
+              getVisibleEntries().length === 0
+            );
+            const forceQuickCmd = isExplicitCmd || e.ctrlKey || e.metaKey;
+            if (forceQuickCmd || zeroFileMatches) {
+              if (await tryRunQuickCommand(raw, 'search', Boolean(qc))) return;
+            }
+            if (isExplicitCmd) return;
+            if (state.config.search_subfolders || isInGDrive() || cur === '__PC__') triggerRecursiveOrCloudSearch();
             else updateFileListOnly();
           }
         } else if (e.key === 'Escape') {

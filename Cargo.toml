@@ -1,6 +1,6 @@
 [package]
 name = "rika"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 description = "Fast, lightweight Material 3 Expressive file explorer for Windows written in Rust"
 
