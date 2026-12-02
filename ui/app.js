@@ -355,6 +355,16 @@
     max: `<svg class="ico" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>`
   };
 
+  if (window.RIKA_UI_ACTION_ICONS && typeof window.RIKA_UI_ACTION_ICONS === 'object') {
+    Object.assign(ICONS, window.RIKA_UI_ACTION_ICONS);
+  }
+  if (!ICONS.shieldAdmin) ICONS.shieldAdmin = `<svg class="ico" viewBox="0 0 24 24"><path d="M12 3 5 6v6c0 4.5 3 7.8 7 9 4-1.2 7-4.5 7-9V6z"/><path d="M12 8v5m0 3h.01"/></svg>`;
+  if (!ICONS.eject) ICONS.eject = `<svg class="ico" viewBox="0 0 24 24"><path d="M12 5 5 14h14zM5 18h14"/></svg>`;
+  if (!ICONS.formatDrive) ICONS.formatDrive = `<svg class="ico" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="3"/><path d="M8 12h8"/></svg>`;
+  if (!ICONS.newWindow) ICONS.newWindow = `<svg class="ico" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4 10 14"/><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/></svg>`;
+  if (!ICONS.openWith) ICONS.openWith = ICONS.apps;
+  if (!ICONS.trashForever) ICONS.trashForever = ICONS.trash;
+
   /* =====================================================================
      APPLICATION STATE (CLEAN SCHEMA SYNCED WITH src/config.rs)
      ===================================================================== */
@@ -427,10 +437,10 @@
     defaultFmStatus: { is_default: false, registered_command: null, current_exe: '', needs_path_update: false },
 
     // GitHub Releases Auto-Updater live state
-    appVersion: '1.2.1',
+    appVersion: '1.3.0',
     updater: {
       status: 'idle',
-      current_version: '1.2.1',
+      current_version: '1.3.0',
       latest_version: null,
       release_notes: '',
       release_url: 'https://github.com/GXUser7/Rika/releases',
@@ -491,6 +501,36 @@
     collapsedGroups: new Set(),
     bgCacheBust: 1
   };
+
+  let refreshActiveDragVisuals = null;
+  const springDnd = window.RikaSpringDnd ? window.RikaSpringDnd.create({
+    dwellMs: 2800,
+    edgeZonePx: 60,
+    getCurrentPath: () => currentPath(),
+    getActiveTabId: () => state.activeTabId,
+    getTabs: () => state.tabs,
+    getVisibleEntries: () => getVisibleEntries(),
+    getDualPath: () => (state.config.right_mode === 'dual' ? state.dualPath : null),
+    getDualEntries: () => (state.dualPath === '__PC__'
+      ? state.drives.map(d => ({ path: d.path, name: `${d.letter} ${d.label}`, is_dir: true }))
+      : (state.dualListing?.entries || [])),
+    getRectScaleFactor: () => getRectScaleFactor(),
+    baseNameOf: (p, t) => baseNameOf(p, t),
+    onSwitchTab: (tabId) => {
+      if (state.activeTabId === tabId) return;
+      state.activeTabId = tabId;
+      state.selected.clear();
+      return refreshCurrentDir(false);
+    },
+    onNavigateTo: (p, label) => navigateTo(p, true, label || null),
+    onGoBack: () => { if (isInSettings()) exitSettingsToFiles(); else goBack(); },
+    onGoForward: () => goForward(),
+    onGoUp: () => goUp(),
+    onDualNavigate: (p) => loadDualDir(p),
+    onDualGoUp: () => loadDualDir(state.dualListing?.parent || '__PC__'),
+    onAutoScroll: () => refreshActiveDragVisuals?.(),
+    onStateChange: () => refreshActiveDragVisuals?.()
+  }) : null;
 
   /* =====================================================================
      UTILITIES & REAL sRGB <-> OKLab <-> OKLCH CONVERSION
@@ -684,7 +724,8 @@
     if (bytes < k) return bytes + ' Б';
     if (bytes < k * k) return (bytes / k).toFixed(1) + ' КБ';
     if (bytes < k * k * k) return (bytes / (k * k)).toFixed(2) + ' МБ';
-    return (bytes / (k * k * k)).toFixed(2) + ' ГБ';
+    if (bytes < k * k * k * k) return (bytes / (k * k * k)).toFixed(2) + ' ГБ';
+    return (bytes / (k * k * k * k)).toFixed(2) + ' ТБ';
   }
 
   function formatSizeCompactGb(bytes) {
@@ -692,7 +733,7 @@
     const k = state.config.size_units === 'si' ? 1000 : 1024;
     const mb = bytes / (k * k);
     const gb = mb / k;
-    if (gb >= 1000) return (gb / 1000).toFixed(1) + ' ТБ';
+    if (gb >= k) return (gb / k).toFixed(1) + ' ТБ';
     if (gb >= 10) return Math.round(gb) + ' ГБ';
     if (gb >= 0.1) return gb.toFixed(1) + ' ГБ';
     if (mb >= 1) return Math.round(mb) + ' МБ';
@@ -761,7 +802,52 @@
     persistConfig();
   }
 
+  function isDriveRootPath(p) {
+    return typeof p === 'string' && /^[A-Za-z]:\\?$/.test(p.trim());
+  }
+
+  function normalizeDriveRoot(p) {
+    const s = String(p || '').trim();
+    return s.length >= 2 ? s.slice(0, 2).toUpperCase() + '\\' : s;
+  }
+
+  function findDriveMeta(drivePath) {
+    if (!isDriveRootPath(drivePath)) return null;
+    const root = normalizeDriveRoot(drivePath);
+    const letter = root.slice(0, 2).toUpperCase();
+    return (state.drives || []).find(d =>
+      (d.letter && d.letter.toUpperCase() === letter) ||
+      (d.path && isDriveRootPath(d.path) && normalizeDriveRoot(d.path) === root)
+    ) || null;
+  }
+
+  function isSameOrDescendantPath(candidatePath, ancestorPath) {
+    if (!candidatePath || !ancestorPath) return false;
+    if (pathEq(candidatePath, ancestorPath)) return true;
+    if (isGDrivePath(candidatePath) || isGDrivePath(ancestorPath) || isTrashPath(candidatePath) || isTrashPath(ancestorPath)) {
+      return false;
+    }
+    const c = normPath(candidatePath).toLowerCase();
+    const a = normPath(ancestorPath).toLowerCase();
+    const prefix = a.endsWith('\\') ? a : (a + '\\');
+    return c.startsWith(prefix);
+  }
+
+  const ADMIN_RUNNABLE_EXTS = new Set(['exe', 'msi', 'bat', 'cmd', 'ps1', 'msc', 'com', 'vbs', 'reg', 'lnk']);
+  function canRunAsAdmin(entry) {
+    if (!entry || entry.is_dir) return false;
+    let ext = String(entry.ext || '').trim().replace(/^\.+/, '').toLowerCase();
+    if (!ext && typeof entry.name === 'string') {
+      const dot = entry.name.lastIndexOf('.');
+      if (dot > 0 && dot < entry.name.length - 1) ext = entry.name.slice(dot + 1).toLowerCase();
+    }
+    return ADMIN_RUNNABLE_EXTS.has(ext);
+  }
+
   function iconForEntry(e) {
+    if (typeof window.RIKA_RESOLVE_FILE_ICON === 'function') {
+      return window.RIKA_RESOLVE_FILE_ICON(e);
+    }
     if (e.is_dir) return { svg: ICONS.folder, cls: 'folder', label: 'Папка' };
     const ext = (e.ext || '').toUpperCase();
     switch (e.kind) {
@@ -1033,22 +1119,25 @@
      SNACKBAR & MODAL HELPERS
      ===================================================================== */
   let toastTimer = null;
-  function showToast(msg) {
+  function showToast(msg, durationMs = 2800) {
     const el = document.getElementById('rikaSnackbar');
     const txt = document.getElementById('snackbarMsg');
     if (!el || !txt) return;
     txt.textContent = msg;
     el.classList.add('show');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.remove('show'), 2800);
+    toastTimer = setTimeout(() => el.classList.remove('show'), Math.max(1800, Number(durationMs) || 2800));
   }
 
+  let propsModalReqSeq = 0;
   function openModal(html) {
     const bd = document.getElementById('modalBackdrop');
     bd.innerHTML = html;
     bd.classList.add('open');
   }
   function closeModal() {
+    propsModalReqSeq++;
+    rika('cancel_properties_scan', { scope: 'modal' }).catch(() => {});
     document.getElementById('modalBackdrop').classList.remove('open');
   }
 
@@ -1177,6 +1266,7 @@
     state.previewPath = null;
     state.previewData = null;
     state.folderMiniStats = null;
+    rika('cancel_properties_scan', { scope: 'preview' }).catch(() => {});
     state.listing = null;
     state.dirError = null;
     hideContextMenu();
@@ -1659,7 +1749,7 @@
         renderRightPaneOnly();
         const mySeq = ++previewReqSeq;
         try {
-          const stats = await rika('analyze_properties', { path: item.path, sha256: false });
+          const stats = await rika('analyze_properties', { path: item.path, sha256: false, scope: 'preview' });
           if (mySeq !== previewReqSeq) return;
           state.folderMiniStats = stats;
           renderRightPaneOnly();
@@ -1667,6 +1757,7 @@
         return;
       }
 
+      rika('cancel_properties_scan', { scope: 'preview' }).catch(() => {});
       if (state.previewPath === item.path && state.previewData) return;
       state.previewPath = item.path;
       state.previewLoading = true;
@@ -1767,46 +1858,287 @@
     }
   }
 
-  async function doDelete(pathsOverride) {
-    const paths = pathsOverride || [...state.selected];
-    if (!paths.length) return;
-    if (isInTrash() || paths.every(isTrashPath)) {
-      await doTrashPurge(paths);
+  let deleteInFlight = false;
+
+  async function pruneDeletedPathsFromState(deletedPaths) {
+    if (!Array.isArray(deletedPaths) || !deletedPaths.length) return;
+    for (const sp of [...state.selected]) {
+      if (deletedPaths.some(dp => isSameOrDescendantPath(sp, dp))) {
+        state.selected.delete(sp);
+      }
+    }
+    if (state.lastSelectedPath && deletedPaths.some(dp => isSameOrDescendantPath(state.lastSelectedPath, dp))) {
+      state.lastSelectedPath = null;
+    }
+    if (Array.isArray(state.subSearchResults)) {
+      state.subSearchResults = state.subSearchResults.filter(
+        e => !deletedPaths.some(dp => isSameOrDescendantPath(e.path, dp))
+      );
+    }
+    if (state.previewPath && deletedPaths.some(dp => isSameOrDescendantPath(state.previewPath, dp))) {
+      state.previewPath = null;
+      state.previewData = null;
+      state.folderMiniStats = null;
+    }
+    if (state.config.right_mode === 'dual' && state.dualPath && state.dualPath !== '__PC__') {
+      if (deletedPaths.some(dp => isSameOrDescendantPath(state.dualPath, dp))) {
+        await loadDualDir('__PC__');
+      } else if (deletedPaths.some(dp => pathEq(parentOf(dp), state.dualPath))) {
+        await loadDualDir(state.dualPath);
+      }
+    }
+  }
+
+  function renderDeletePreviewListHtml(paths) {
+    const shown = paths.slice(0, 6);
+    const extra = paths.length - shown.length;
+    return `
+      <div class="del-items-preview">
+        ${shown.map(p => `<div class="del-item-pill" title="${escapeHtml(p)}">${escapeHtml(baseNameOf(p))}</div>`).join('')}
+        ${extra > 0 ? `<div class="del-item-pill" style="color:var(--on-surface-variant)">и ещё ${extra}…</div>` : ''}
+      </div>`;
+  }
+
+  function openDeleteFailedModal(failed, isPermanent, partialDeleted = 0) {
+    const items = Array.isArray(failed) ? failed : [];
+    if (!items.length) return;
+    const retryPaths = items.map(f => f.path).filter(Boolean);
+    const title = items.length === 1 ? 'Не удалось удалить элемент' : `Не удалось удалить (${items.length})`;
+    openModal(`
+      <div class="simple-modal" style="width:468px">
+        <div class="modal-head">
+          <h3>${escapeHtml(title)}</h3>
+          <button class="pill-btn icon sm sl" id="delFailClose">${ICONS.close}</button>
+        </div>
+        ${partialDeleted > 0 ? `<div style="font-size:12.5px;color:var(--on-surface-variant)">Успешно удалено: <strong>${partialDeleted}</strong>. Остальные элементы не удалось удалить:</div>` : ''}
+        <div class="del-fail-list">
+          ${items.map(f => `
+            <div class="del-fail-item">
+              <div class="del-fail-name" title="${escapeHtml(f.path)}">${escapeHtml(baseNameOf(f.path))}</div>
+              <div class="del-fail-msg">${escapeHtml(f.message || 'Ошибка удаления')}</div>
+              ${f.path ? `<div class="del-fail-path" title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</div>` : ''}
+            </div>`).join('')}
+        </div>
+        <div class="modal-footer">
+          <button class="pill-btn sm sl" id="delFailOk">Закрыть</button>
+          ${retryPaths.length ? `<button class="pill-btn sm primary sl" id="delFailRetry">${ICONS.refresh} Повторить</button>` : ''}
+        </div>
+      </div>`);
+    document.getElementById('delFailClose').onclick = closeModal;
+    document.getElementById('delFailOk').onclick = closeModal;
+    const retryBtn = document.getElementById('delFailRetry');
+    if (retryBtn) {
+      retryBtn.onclick = () => {
+        closeModal();
+        executeLocalDelete(retryPaths, isPermanent);
+      };
+    }
+  }
+
+  function handleDeleteFailures(failed, isPermanent, partialDeleted = 0) {
+    if (!Array.isArray(failed) || !failed.length) return;
+    const f0 = failed[0];
+    const needsModal = failed.length > 1 || ['in_use', 'access_denied', 'dir_not_empty'].includes(f0?.code);
+    if (!needsModal && f0?.message) {
+      showToast(f0.message, 5200);
       return;
     }
-    const isCloud = isInGDrive() || paths.every(isGDrivePath);
-    const exec = async () => {
-      try {
-        if (isCloud) {
-          const ids = paths.map(p => gdriveFolderIdOf(p));
-          const res = await rika('gdrive_delete', { ids });
-          state.selected.clear();
-          showToast(`Удалено в корзину Google Диска: ${res.count}`);
-          await refreshCurrentDir(true);
-          return;
-        }
-        const res = await rika('delete_items', { paths });
-        state.selected.clear();
-        showToast(`Отправлено в Корзину: ${res.count}`);
-        await refreshCurrentDir(true);
-      } catch (err) {
-        showToast(err.message);
+    openDeleteFailedModal(failed, isPermanent, partialDeleted);
+  }
+
+  function openPermanentConfirmModal(paths, opts = {}) {
+    const isFallback = opts.reason === 'recycle_fallback';
+    const remainingFailed = Array.isArray(opts.remainingFailed) ? opts.remainingFailed : [];
+    const partialDeleted = Number(opts.partialDeleted) || 0;
+    const heading = isFallback ? 'Невозможно переместить в Корзину' : 'Удалить навсегда?';
+    const desc = isFallback
+      ? 'Невозможно переместить в Корзину (папка слишком велика, диск без Корзины или слишком длинный путь). Удалить навсегда?'
+      : (paths.length === 1
+        ? `Элемент «${baseNameOf(paths[0])}» будет удалён безвозвратно.`
+        : `Выбрано элементов: ${paths.length}. Они будут удалены безвозвратно.`);
+    openModal(`
+      <div class="simple-modal" style="width:456px">
+        <div class="modal-head">
+          <h3>${escapeHtml(heading)}</h3>
+          <button class="pill-btn icon sm sl" id="delPermClose">${ICONS.close}</button>
+        </div>
+        <div class="del-modal-warn">
+          <div>${escapeHtml(desc)}</div>
+          <div style="font-size:11.5px;color:var(--on-surface-variant)">Без перемещения в Корзину. Действие нельзя отменить.</div>
+        </div>
+        ${paths.length > 1 || isFallback ? renderDeletePreviewListHtml(paths) : ''}
+        <div class="modal-footer">
+          <button class="pill-btn sm sl" id="delPermCancel">Отмена</button>
+          <button class="pill-btn sm danger sl" id="delPermOk">${ICONS.trashForever} Удалить навсегда</button>
+        </div>
+      </div>`);
+    const cancel = () => {
+      closeModal();
+      if (remainingFailed.length > 0) {
+        handleDeleteFailures(remainingFailed, false, partialDeleted);
       }
     };
+    document.getElementById('delPermClose').onclick = cancel;
+    document.getElementById('delPermCancel').onclick = cancel;
+    document.getElementById('delPermOk').onclick = () => {
+      closeModal();
+      executeLocalDelete(paths, true, remainingFailed, partialDeleted);
+    };
+  }
+
+  async function executeLocalDelete(targetPaths, isPermanent, priorFailed = [], priorDeleted = 0) {
+    if (deleteInFlight || !Array.isArray(targetPaths) || !targetPaths.length) return;
+    deleteInFlight = true;
+    let totalDeleted = priorDeleted;
+    let combinedFailed = [...priorFailed];
+    let needsPerm = [];
+    let rpcError = null;
+
+    try {
+      await rika('cancel_properties_scan', { scope: 'all' }).catch(() => {});
+      const method = isPermanent ? 'delete_items_permanent' : 'delete_items';
+      const rawRes = await rika(method, { paths: targetPaths });
+      const deleted = typeof rawRes?.deleted === 'number'
+        ? rawRes.deleted
+        : (typeof rawRes?.count === 'number' ? rawRes.count : 0);
+      const failed = Array.isArray(rawRes?.failed) ? rawRes.failed : [];
+      needsPerm = Array.isArray(rawRes?.needs_permanent_confirm) ? rawRes.needs_permanent_confirm : [];
+      totalDeleted += deleted;
+      combinedFailed = [...priorFailed, ...failed];
+
+      if (deleted > 0) {
+        const unsucceeded = new Set([
+          ...failed.map(f => normPath(f.path).toLowerCase()),
+          ...needsPerm.map(p => normPath(p).toLowerCase())
+        ]);
+        const succeeded = targetPaths.filter(p => !unsucceeded.has(normPath(p).toLowerCase()));
+        await pruneDeletedPathsFromState(succeeded.length ? succeeded : targetPaths);
+        await refreshCurrentDir(true);
+      }
+    } catch (err) {
+      rpcError = err;
+    } finally {
+      deleteInFlight = false;
+    }
+
+    if (rpcError) {
+      showToast(rpcError.message, 4800);
+      return;
+    }
+
+    if (needsPerm.length > 0) {
+      openPermanentConfirmModal(needsPerm, {
+        reason: 'recycle_fallback',
+        partialDeleted: totalDeleted,
+        remainingFailed: combinedFailed
+      });
+      return;
+    }
+
+    if (combinedFailed.length > 0) {
+      handleDeleteFailures(combinedFailed, isPermanent, totalDeleted);
+      return;
+    }
+
+    if (totalDeleted > 0) {
+      showToast(isPermanent ? `Удалено навсегда: ${totalDeleted}` : `Отправлено в Корзину: ${totalDeleted}`);
+    }
+  }
+
+  async function doDelete(pathsOverride, opts = { permanent: false }) {
+    if (deleteInFlight) return;
+    const permanent = Boolean(opts?.permanent);
+    const rawPaths = Array.isArray(pathsOverride) ? pathsOverride : [...state.selected];
+    if (!rawPaths.length) return;
+
+    if (isInTrash() || rawPaths.every(isTrashPath)) {
+      await doTrashPurge(rawPaths);
+      return;
+    }
+
+    const validPaths = rawPaths.filter(p =>
+      typeof p === 'string' &&
+      p.trim() !== '' &&
+      p !== '__PC__' &&
+      p !== '__SETTINGS__' &&
+      p !== '__TRASH__' &&
+      p !== '__RICO_BG__'
+    );
+    if (!validPaths.length) return;
+
+    const isCloud = isInGDrive() || validPaths.every(isGDrivePath);
+    if (isCloud) {
+      const execCloud = async () => {
+        if (deleteInFlight) return;
+        deleteInFlight = true;
+        try {
+          await rika('cancel_properties_scan', { scope: 'all' }).catch(() => {});
+          const ids = validPaths.map(p => gdriveFolderIdOf(p));
+          const res = await rika('gdrive_delete', { ids });
+          await pruneDeletedPathsFromState(validPaths);
+          showToast(`Удалено в корзину Google Диска: ${res.count}`);
+          await refreshCurrentDir(true);
+        } catch (err) {
+          showToast(err.message, 4800);
+        } finally {
+          deleteInFlight = false;
+        }
+      };
+      if (state.config.confirm_delete || permanent) {
+        openModal(`
+          <div class="simple-modal">
+            <div class="modal-head">
+              <h3>Удалить в корзину Google Диска?</h3>
+              <button class="pill-btn icon sm sl" id="delClose">${ICONS.close}</button>
+            </div>
+            <div style="font-size:13px;color:var(--on-surface-variant)">Выбрано элементов: <strong>${validPaths.length}</strong></div>
+            <div class="modal-footer">
+              <button class="pill-btn sm sl" id="delCancel">Отмена</button>
+              <button class="pill-btn sm danger sl" id="delOk">Удалить</button>
+            </div>
+          </div>`);
+        document.getElementById('delClose').onclick = closeModal;
+        document.getElementById('delCancel').onclick = closeModal;
+        document.getElementById('delOk').onclick = () => { closeModal(); execCloud(); };
+      } else {
+        await execCloud();
+      }
+      return;
+    }
+
+    const paths = validPaths.filter(p => !isDriveRootPath(p));
+    if (!paths.length) {
+      showToast('Нельзя удалить корневой диск');
+      return;
+    }
+
+    if (permanent) {
+      openPermanentConfirmModal(paths, { reason: 'explicit' });
+      return;
+    }
+
     if (state.config.confirm_delete) {
       openModal(`
         <div class="simple-modal">
-          <h3>${isCloud ? 'Удалить в корзину Google Диска?' : 'Удалить в Корзину?'}</h3>
-          <div style="font-size:13px;color:var(--on-surface-variant)">Выбрано элементов: <strong>${paths.length}</strong></div>
+          <div class="modal-head">
+            <h3>Удалить в Корзину?</h3>
+            <button class="pill-btn icon sm sl" id="delClose">${ICONS.close}</button>
+          </div>
+          <div style="font-size:13px;color:var(--on-surface-variant)">
+            ${paths.length === 1
+              ? `Переместить «<strong>${escapeHtml(baseNameOf(paths[0]))}</strong>» в Корзину?`
+              : `Выбрано элементов: <strong>${paths.length}</strong>`}
+          </div>
           <div class="modal-footer">
             <button class="pill-btn sm sl" id="delCancel">Отмена</button>
             <button class="pill-btn sm danger sl" id="delOk">Удалить</button>
           </div>
         </div>`);
+      document.getElementById('delClose').onclick = closeModal;
       document.getElementById('delCancel').onclick = closeModal;
-      document.getElementById('delOk').onclick = () => { closeModal(); exec(); };
+      document.getElementById('delOk').onclick = () => { closeModal(); executeLocalDelete(paths, false); };
     } else {
-      await exec();
+      await executeLocalDelete(paths, false);
     }
   }
 
@@ -2471,9 +2803,10 @@
       </div>
     `);
 
+    const myModalSeq = ++propsModalReqSeq;
     try {
-      const p = await rika('analyze_properties', { path: targetPath, sha256: true });
-      if (!document.getElementById('modalBackdrop').classList.contains('open')) return;
+      const p = await rika('analyze_properties', { path: targetPath, sha256: true, scope: 'modal' });
+      if (myModalSeq !== propsModalReqSeq || !document.getElementById('modalBackdrop').classList.contains('open')) return;
 
       if (p.is_dir) {
         const maxHeavy = p.top_heavy[0]?.size || 1;
@@ -2524,7 +2857,7 @@
                           <div class="cat-row-head">
                             <span class="cat-dot" style="background:${col}"></span>
                             <span class="cat-name">${escapeHtml(c.label)}</span>
-                            <span class="cat-count">${c.count} шт. · ${pct}%</span>
+                            <span class="cat-count">${c.count.toLocaleString('ru-RU')} шт. · ${pct}%</span>
                             <span class="cat-size">${formatSize(c.bytes)}</span>
                           </div>
                           <div class="cat-track"><div class="cat-fill" style="width:${Math.max(3, pct)}%;background:${col}"></div></div>
@@ -2542,7 +2875,7 @@
                 </div>
                 <div class="heavy-list num">
                   ${p.top_heavy.map(h => {
-                    const ic = iconForEntry({ is_dir: false, kind: h.kind, ext: '' });
+                    const ic = iconForEntry({ is_dir: false, kind: h.kind, ext: '', name: h.rel_path });
                     const w = Math.max(6, Math.round((h.size / maxHeavy) * 100));
                     return `
                       <div class="heavy-row" data-jump-file="${escapeHtml(h.full_path)}">
@@ -2594,7 +2927,7 @@
         openModal(`
           <div class="props-dialog" style="width:520px">
             <div class="props-header">
-              <div class="props-hero-ico">${ICONS.fileText}</div>
+              <div class="props-hero-ico">${iconForEntry({ is_dir: false, name: p.name, ext: p.ext }).svg}</div>
               <div class="props-title-box">
                 <h2 title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</h2>
                 <div class="props-path" title="${escapeHtml(p.path)}">${escapeHtml(p.path)}</div>
@@ -2634,6 +2967,7 @@
       const cp = document.getElementById('pCopyPath');
       if (cp) cp.onclick = () => { rika('clipboard_set_text', { text: p.path }); showToast('Путь скопирован'); };
     } catch (err) {
+      if (myModalSeq !== propsModalReqSeq || err?.message === 'cancelled') return;
       closeModal();
       showToast(err.message);
     }
@@ -2643,6 +2977,7 @@
      SPLIT-ISLAND CONTEXT MENU + ROCK-SOLID JS SUBMENU HOVER CONTROLLER
      ===================================================================== */
   const ctxSubCloseTimers = new Map();
+  let ctxMenuOpenSeq = 0;
 
   function clearAllCtxSubTimers() {
     for (const t of ctxSubCloseTimers.values()) clearTimeout(t);
@@ -2730,8 +3065,174 @@
     menu.style.top  = Math.max(8, Math.min(zy, vh - mh - 10)) + 'px';
   }
 
+  function openRenameDriveModal(driveRoot, driveMeta) {
+    const root = normalizeDriveRoot(driveRoot);
+    const letter = root.slice(0, 2);
+    const currentLabel = driveMeta?.label || '';
+    const fsHint = driveMeta?.fs_name
+      ? (/fat/i.test(driveMeta.fs_name) ? `${driveMeta.fs_name}: до 11 символов` : `${driveMeta.fs_name}: до 32 символов`)
+      : 'NTFS до 32 символов, FAT/exFAT до 11 символов';
+    openModal(`
+      <div class="simple-modal">
+        <div class="modal-head">
+          <h3>Переименовать диск ${escapeHtml(letter)}</h3>
+          <button class="pill-btn icon sm sl" id="rdClose">${ICONS.close}</button>
+        </div>
+        <div style="font-size:12px;color:var(--on-surface-variant)">Новая метка тома (${escapeHtml(fsHint)}). Оставьте пустым, чтобы сбросить метку.</div>
+        <input class="modal-input" id="rdInput" value="${escapeHtml(currentLabel)}" maxlength="32" placeholder="Локальный диск" />
+        <div class="modal-footer">
+          <button class="pill-btn sm sl" id="rdCancel">Отмена</button>
+          <button class="pill-btn sm primary sl" id="rdOk">Сохранить</button>
+        </div>
+      </div>
+    `);
+    const inp = document.getElementById('rdInput');
+    inp.focus();
+    inp.select();
+    let submitted = false;
+    const go = async () => {
+      if (submitted) return;
+      submitted = true;
+      const label = inp.value.trim();
+      closeModal();
+      try {
+        await rika('rename_volume_label', { path: root, label });
+        await refreshNetworkAndCloud();
+        render();
+        showToast(label ? `Диск ${letter} переименован в «${label}»` : `Метка диска ${letter} очищена`);
+      } catch (err) {
+        showToast(err.message, 4800);
+      }
+    };
+    document.getElementById('rdClose').onclick = closeModal;
+    document.getElementById('rdCancel').onclick = closeModal;
+    document.getElementById('rdOk').onclick = go;
+    inp.onkeydown = e => {
+      e.stopPropagation();
+      if (e.key === 'Enter') { e.preventDefault(); go(); }
+      if (e.key === 'Escape') { e.preventDefault(); closeModal(); }
+    };
+  }
+
+  function showDriveContextMenu(drivePath, x, y) {
+    if (!isDriveRootPath(drivePath)) return;
+    const menu = document.getElementById('ctxMenu');
+    if (!menu) return;
+    ctxMenuOpenSeq++;
+    clearAllCtxSubTimers();
+
+    const root = normalizeDriveRoot(drivePath);
+    const letter = root.slice(0, 2).toUpperCase();
+    const drive = findDriveMeta(root);
+    const isSystemC = letter === 'C:';
+    const fav = isPinned(root);
+    const vscodeApp = (state.installedApps || []).find(a => /visual studio code|code\.exe/i.test(`${a.name || ''} ${a.exe || ''}`));
+    const driveTitle = drive ? `${drive.label} (${drive.letter})` : `Локальный диск (${letter})`;
+    const driveSub = (drive && drive.free_bytes != null && drive.total_bytes != null)
+      ? `${formatSize(drive.free_bytes)} свободно из ${formatSize(drive.total_bytes)}`
+      : root;
+
+    const createSub = `
+      <div class="ctx-sub-wrap">
+        <button class="ctx-item has-sub sl">${ICONS.plus} <span>Создать</span></button>
+        <div class="ctx-submenu">
+          <button class="ctx-item sl" data-dctx="new-folder">${ICONS.newFolder} <span>Папку</span></button>
+          <button class="ctx-item sl" data-dctx="new-txt">${ICONS.fileText} <span>Текстовый файл</span></button>
+        </div>
+      </div>`;
+
+    const hasManageItems = !drive?.is_network || Boolean(drive?.is_removable) || !isSystemC;
+
+    menu.innerHTML = `
+      <div class="ctx-island">
+        <div class="ctx-target-head drive-head">
+          <span class="ctx-drive-ico">${drive?.is_network ? ICONS.globe : ICONS.drive}</span>
+          <div class="ctx-drive-meta">
+            <span class="ctx-drive-title">${escapeHtml(driveTitle)}</span>
+            <span class="ctx-drive-sub num">${escapeHtml(driveSub)}</span>
+          </div>
+        </div>
+        <button class="ctx-item accent sl" data-dctx="open">${ICONS.folderOpen} <span>Открыть</span></button>
+        <button class="ctx-item sl" data-dctx="open-tab">${ICONS.plus} <span>Открыть в новой вкладке</span></button>
+        <button class="ctx-item sl" data-dctx="new-win">${ICONS.newWindow} <span>Открыть в новом окне</span></button>
+        <button class="ctx-item sl" data-dctx="pin">${fav ? ICONS.pinFill : ICONS.pin} <span>${fav ? 'Открепить из избранного' : 'Закрепить в избранном'}</span></button>
+      </div>
+
+      <div class="ctx-island">
+        <button class="ctx-item sl" data-dctx="terminal">${ICONS.terminal} <span>Открыть в терминале</span></button>
+        <button class="ctx-item sl" data-dctx="terminal-admin">${ICONS.shieldAdmin} <span>Терминал от администратора</span></button>
+        ${vscodeApp ? `<button class="ctx-item sl" data-dctx="vscode">${ICONS.fileCode} <span>Открыть в VS Code</span></button>` : ''}
+        ${createSub}
+      </div>
+
+      ${hasManageItems ? `
+        <div class="ctx-island">
+          ${!drive?.is_network ? `<button class="ctx-item sl" data-dctx="rename-vol">${ICONS.rename} <span>Переименовать диск…</span></button>` : ''}
+          ${drive?.is_removable ? `<button class="ctx-item sl" data-dctx="eject">${ICONS.eject} <span>Извлечь</span></button>` : ''}
+          ${!isSystemC && !drive?.is_network ? `<button class="ctx-item danger sl" data-dctx="format">${ICONS.formatDrive} <span>Форматировать…</span></button>` : ''}
+        </div>` : ''}
+
+      <div class="ctx-island">
+        <button class="ctx-item sl" data-dctx="copy-path">${ICONS.link} <span>Копировать путь</span></button>
+        <button class="ctx-item sl" data-dctx="show-explorer">${ICONS.explorer} <span>Открыть в Проводнике Windows</span></button>
+        <button class="ctx-item props-highlight sl" data-dctx="props-rika">${ICONS.chart} <span>Анализ места (Свойства Rika)</span></button>
+        <button class="ctx-item sl" data-dctx="props-win">${ICONS.explorer} <span>Свойства Windows</span></button>
+      </div>
+    `;
+
+    menu.classList.add('open');
+    positionContextMenu(menu, x, y);
+    bindContextSubmenus(menu);
+
+    menu.querySelectorAll('[data-dctx]').forEach(btn => {
+      btn.onclick = async () => {
+        const a = btn.dataset.dctx;
+        hideContextMenu();
+        if (a === 'open') navigateTo(root);
+        else if (a === 'open-tab') openInNewTab(root);
+        else if (a === 'new-win') rika('open_new_window', { path: root }).catch(e => showToast(e.message));
+        else if (a === 'pin') togglePin(root);
+        else if (a === 'terminal') rika('open_in_terminal', { path: root }).catch(e => showToast(e.message));
+        else if (a === 'terminal-admin') rika('open_terminal_as_admin', { path: root }).catch(e => showToast(e.message));
+        else if (a === 'vscode' && vscodeApp) {
+          rika('launch_open_with', { path: root, exe_path: vscodeApp.exe, command: '' })
+            .catch(() => rika('open_with_app', { exe: vscodeApp.exe, path: root }))
+            .catch(e => showToast(e.message));
+        }
+        else if (a === 'new-folder') openNewFolderModal(root);
+        else if (a === 'new-txt') {
+          try {
+            const res = await rika('create_file', { parent: root, name: 'Новый документ.txt', content: '' });
+            showToast(`Создан файл: ${baseNameOf(res.path)}`);
+            if (pathEq(root, currentPath())) await refreshCurrentDir(true);
+          } catch (e) { showToast(e.message); }
+        }
+        else if (a === 'rename-vol') openRenameDriveModal(root, drive);
+        else if (a === 'eject') {
+          try {
+            await rika('eject_drive', { path: root });
+            if (isSameOrDescendantPath(currentPath(), root)) {
+              await navigateTo('__PC__');
+            }
+            await refreshNetworkAndCloud();
+            render();
+            showToast(`Диск ${letter} безопасно извлечён`);
+          } catch (e) { showToast(e.message, 4800); }
+        }
+        else if (a === 'format') rika('format_drive_dialog', { path: root }).catch(e => showToast(e.message, 4800));
+        else if (a === 'copy-path') {
+          rika('clipboard_set_text', { text: root }).then(() => showToast('Путь скопирован')).catch(e => showToast(e.message));
+        }
+        else if (a === 'show-explorer') rika('show_in_explorer', { path: root }).catch(e => showToast(e.message));
+        else if (a === 'props-rika') openPropertiesDialog(root);
+        else if (a === 'props-win') rika('show_drive_properties', { path: root }).catch(e => showToast(e.message));
+      };
+    });
+  }
+
   function showContextMenu(x, y, entry) {
     const menu = document.getElementById('ctxMenu');
+    const myCtxSeq = ++ctxMenuOpenSeq;
     clearAllCtxSubTimers();
     const curDir = currentPath();
     const cfg = state.config;
@@ -2747,17 +3248,17 @@
             <div class="ctx-target-head">${iconForEntry(entry).svg} <span>${escapeHtml(entry.name)}</span></div>
             <button class="ctx-item accent sl" data-ctx="trash-restore">${ICONS.refresh} <span>Восстановить${selTrash.length > 1 ? ` (${selTrash.length})` : ''}</span></button>
             ${entry.original_parent ? `<button class="ctx-item sl" data-ctx="trash-orig">${ICONS.folderOpen} <span>Открыть исходную папку</span></button>` : ''}
-            <button class="ctx-item sl" style="color:var(--danger)" data-ctx="trash-purge">${ICONS.trash} <span>Удалить навсегда</span></button>
+            <button class="ctx-item danger sl" data-ctx="trash-purge">${ICONS.trashForever} <span>Удалить навсегда</span></button>
           </div>
           <div class="ctx-island">
-            <button class="ctx-item sl" style="color:var(--danger)" data-ctx="trash-empty">${ICONS.trash} <span>Очистить всю Корзину</span></button>
+            <button class="ctx-item danger sl" data-ctx="trash-empty">${ICONS.trash} <span>Очистить всю Корзину</span></button>
           </div>`;
       } else {
         menu.innerHTML = `
           <div class="ctx-island">
             <button class="ctx-item accent sl" data-ctx="trash-restore-all">${ICONS.refresh} <span>Восстановить всё</span></button>
             <button class="ctx-item sl" data-ctx="refresh">${ICONS.refresh} <span>Обновить (F5)</span></button>
-            <button class="ctx-item sl" style="color:var(--danger)" data-ctx="trash-empty">${ICONS.trash} <span>Очистить Корзину</span></button>
+            <button class="ctx-item danger sl" data-ctx="trash-empty">${ICONS.trash} <span>Очистить Корзину</span></button>
           </div>`;
       }
       menu.classList.add('open');
@@ -2789,7 +3290,7 @@
             ${entry.web_view_link ? `<button class="ctx-item sl" data-ctx="gd-web">${ICONS.globe} <span>Открыть в браузере</span></button>` : ''}
             <button class="ctx-item sl" data-ctx="rename">${ICONS.rename} <span>Переименовать (F2)</span></button>
             <button class="ctx-item sl" data-ctx="props">${ICONS.info} <span>Сведения</span></button>
-            <button class="ctx-item sl" style="color:var(--danger)" data-ctx="delete">${ICONS.trash} <span>Удалить в корзину Диска</span></button>
+            <button class="ctx-item danger sl" data-ctx="delete">${ICONS.trash} <span>Удалить в корзину Диска</span></button>
           </div>`;
       } else {
         menu.innerHTML = `
@@ -2821,24 +3322,23 @@
       return;
     }
 
+    const isSingleLocalFile = Boolean(entry && !entry.is_dir);
+
     if (entry) {
       const isFolder = entry.is_dir;
       const isArchive = !isFolder && ['zip', '7z', 'rar', 'tar', 'gz', 'tgz', 'xz', 'bz2', 'iso', 'cab'].includes(entry.ext);
       const fav = isFolder && isPinned(entry.path);
-
-      const openWithItems = state.installedApps.map(app => `
-        <button class="ctx-item sl" data-ctx-app="${escapeHtml(app.exe)}">
-          ${app.icon === 'code' ? ICONS.fileCode : app.icon === 'archive' ? ICONS.fileArchive : app.icon === 'image' ? ICONS.fileImage : ICONS.fileText}
-          <span>${escapeHtml(app.name)}</span>
-        </button>`).join('');
+      const runnableAdmin = !isFolder && canRunAsAdmin(entry);
 
       const openWithSub = `
         <div class="ctx-sub-wrap">
-          <button class="ctx-item has-sub sl">${ICONS.apps} <span>Открыть с помощью</span></button>
-          <div class="ctx-submenu">
-            ${openWithItems}
-            ${openWithItems ? '<div class="ctx-sep"></div>' : ''}
-            <button class="ctx-item sl" data-ctx="open-with-win">${ICONS.newWindow} <span>Выбрать программу…</span></button>
+          <button class="ctx-item has-sub sl">${ICONS.openWith} <span>Открыть с помощью</span></button>
+          <div class="ctx-submenu" id="openWithSubmenu">
+            <div class="ctx-sub-scroll" id="openWithDynamicList">
+              <div class="ctx-sub-loading">Загрузка приложений…</div>
+            </div>
+            <div class="ctx-sep"></div>
+            <button class="ctx-item sl" data-ctx="open-with-dialog">${ICONS.newWindow} <span>Выбрать другое приложение…</span></button>
           </div>
         </div>`;
 
@@ -2879,7 +3379,7 @@
             <button class="ctx-qbtn sl" data-ctx="copy" title="Копировать (Ctrl+C)">${ICONS.copy}</button>
             <button class="ctx-qbtn sl" data-ctx="move-new" title="В новую папку">${ICONS.moveFolder}</button>
             <button class="ctx-qbtn sl" data-ctx="rename" title="Переименовать (F2)">${ICONS.rename}</button>
-            <button class="ctx-qbtn danger sl" data-ctx="delete" title="Удалить в корзину (Del)">${ICONS.trash}</button>
+            <button class="ctx-qbtn danger sl" data-ctx="delete" title="Удалить в корзину (Del · Shift+клик — навсегда)">${ICONS.trash}</button>
           </div>
         </div>
 
@@ -2894,10 +3394,14 @@
               </div>
             </div>
             <button class="ctx-item sl" data-ctx="pin">${fav ? ICONS.pinFill : ICONS.pin} <span>${fav ? 'Убрать из избранного' : 'В избранное'}</span></button>
-            ${cfg.ctx_show_terminal ? `<button class="ctx-item sl" data-ctx="terminal">${ICONS.terminal} <span>Открыть в Терминале</span></button>` : ''}
+            ${cfg.ctx_show_terminal ? `
+              <button class="ctx-item sl" data-ctx="terminal">${ICONS.terminal} <span>Открыть в Терминале</span></button>
+              <button class="ctx-item sl" data-ctx="terminal-admin">${ICONS.shieldAdmin} <span>Терминал от администратора</span></button>
+            ` : ''}
             ${createSub}
           ` : `
             <button class="ctx-item accent sl" data-ctx="open">${ICONS.folderOpen} <span>Открыть</span></button>
+            ${runnableAdmin ? `<button class="ctx-item sl" data-ctx="run-admin">${ICONS.shieldAdmin} <span>Запуск от имени администратора</span></button>` : ''}
             ${openWithSub}
           `}
           ${archiveRow}
@@ -2924,6 +3428,8 @@
               <button class="ctx-item sl" data-ctx="win-props">${ICONS.explorer} <span>Свойства Windows</span></button>
             </div>
           </div>
+          <div class="ctx-sep"></div>
+          <button class="ctx-item danger sl" data-ctx="delete-permanent">${ICONS.trashForever} <span>Удалить навсегда (Shift+Del)</span></button>
         </div>
       `;
     } else {
@@ -2935,7 +3441,10 @@
             <button class="ctx-item sl" data-ctx="new-txt">${ICONS.fileText} <span>Создать текстовый файл</span></button>
             <button class="ctx-item sl" data-ctx="paste">${ICONS.paste} <span>Вставить (Ctrl+V)</span></button>
             <button class="ctx-item sl" data-ctx="pin-cur">${isPinned(curDir) ? ICONS.pinFill : ICONS.pin} <span>${isPinned(curDir) ? 'Убрать из избранного' : 'Закрепить в избранном'}</span></button>
-            ${cfg.ctx_show_terminal ? `<button class="ctx-item sl" data-ctx="terminal">${ICONS.terminal} <span>Открыть в Терминале</span></button>` : ''}
+            ${cfg.ctx_show_terminal ? `
+              <button class="ctx-item sl" data-ctx="terminal">${ICONS.terminal} <span>Открыть в Терминале</span></button>
+              <button class="ctx-item sl" data-ctx="terminal-admin">${ICONS.shieldAdmin} <span>Терминал от администратора</span></button>
+            ` : ''}
           ` : ''}
           <button class="ctx-item sl" data-ctx="refresh">${ICONS.refresh} <span>Обновить (F5)</span></button>
         </div>
@@ -2951,16 +3460,91 @@
     positionContextMenu(menu, x, y);
     bindContextSubmenus(menu);
 
-    menu.querySelectorAll('[data-ctx-app]').forEach(btn => {
-      btn.onclick = () => {
-        const exe = btn.dataset.ctxApp;
-        hideContextMenu();
-        rika('open_with_app', { exe, path: entry.path }).catch(e => showToast(e.message));
+    // Asynchronously load real Windows Open-With registered apps for single local files
+    if (isSingleLocalFile) {
+      const populateFallbackApps = (listEl) => {
+        const fallbackApps = state.installedApps || [];
+        if (!fallbackApps.length) {
+          listEl.innerHTML = `<div class="ctx-sub-loading">Нет зарегистрированных приложений</div>`;
+          return;
+        }
+        listEl.innerHTML = fallbackApps.map((app, idx) => `
+          <button class="ctx-item sl" data-ow-fb="${idx}">
+            ${app.icon === 'code' ? ICONS.fileCode : app.icon === 'archive' ? ICONS.fileArchive : app.icon === 'image' ? ICONS.fileImage : ICONS.fileText}
+            <span>${escapeHtml(app.name)}</span>
+          </button>`).join('');
+        listEl.querySelectorAll('[data-ow-fb]').forEach(btn => {
+          btn.onclick = () => {
+            const app = fallbackApps[Number(btn.dataset.owFb)];
+            hideContextMenu();
+            if (!app) return;
+            rika('launch_open_with', { path: entry.path, exe_path: app.exe, command: '' })
+              .catch(() => rika('open_with_app', { exe: app.exe, path: entry.path }))
+              .catch(err => showToast(err.message));
+          };
+        });
       };
-    });
+
+      const reclampOpenWithSub = (listEl) => {
+        const sub = listEl.closest('#openWithSubmenu');
+        const wrap = sub?.closest('.ctx-sub-wrap');
+        if (!sub || !wrap || !wrap.classList.contains('sub-open')) return;
+        const z = getUiZoom();
+        sub.style.top = '-6px';
+        const sr = sub.getBoundingClientRect();
+        if (sr.bottom > window.innerHeight - 10) {
+          const over = (sr.bottom - (window.innerHeight - 10)) / z;
+          const maxUp = (sr.top - 8) / z;
+          sub.style.top = `${-6 - Math.ceil(Math.min(over, Math.max(0, maxUp)))}px`;
+        }
+      };
+
+      rika('list_open_with', { path: entry.path }).then(apps => {
+        if (myCtxSeq !== ctxMenuOpenSeq) return;
+        const listEl = document.getElementById('openWithDynamicList');
+        const liveMenu = document.getElementById('ctxMenu');
+        if (!listEl || !liveMenu || !liveMenu.classList.contains('open')) return;
+        const items = Array.isArray(apps) ? apps : [];
+        if (!items.length) {
+          populateFallbackApps(listEl);
+          reclampOpenWithSub(listEl);
+          return;
+        }
+        listEl.innerHTML = items.map((app, idx) => `
+          <button class="ctx-item sl" data-ow-idx="${idx}" title="${escapeHtml(app.exe_path || app.name)}">
+            ${app.icon_key
+              ? `<img class="ctx-app-ico" src="/app-icon?src=${encodeURIComponent(app.icon_key)}" width="16" height="16" alt="">`
+              : ICONS.apps}
+            <span>${escapeHtml(app.name)}</span>
+          </button>`).join('');
+        // CSP-safe error handler for app icons (never inline onerror=!)
+        listEl.querySelectorAll('img.ctx-app-ico').forEach(img => {
+          img.addEventListener('error', () => { img.style.display = 'none'; }, { once: true });
+        });
+        listEl.querySelectorAll('[data-ow-idx]').forEach(btn => {
+          btn.onclick = () => {
+            const app = items[Number(btn.dataset.owIdx)];
+            hideContextMenu();
+            if (!app) return;
+            rika('launch_open_with', {
+              path: entry.path,
+              exe_path: app.exe_path || '',
+              command: app.command || ''
+            }).catch(err => showToast(err.message, 4200));
+          };
+        });
+        reclampOpenWithSub(listEl);
+      }).catch(() => {
+        if (myCtxSeq !== ctxMenuOpenSeq) return;
+        const listEl = document.getElementById('openWithDynamicList');
+        if (!listEl) return;
+        populateFallbackApps(listEl);
+        reclampOpenWithSub(listEl);
+      });
+    }
 
     menu.querySelectorAll('[data-ctx]').forEach(btn => {
-      btn.onclick = async () => {
+      btn.onclick = async (ev) => {
         const a = btn.dataset.ctx;
         hideContextMenu();
         const selPaths = [...state.selected];
@@ -2968,12 +3552,14 @@
         const entries = getVisibleEntries();
 
         if (a === 'open') openEntry(entry);
+        else if (a === 'run-admin') rika('run_as_admin', { path: entry.path }).catch(e => showToast(e.message, 4200));
         else if (a === 'open-tab') openInNewTab(entry.path);
         else if (a === 'new-win') rika('open_new_window', { path: entry.path }).catch(e => showToast(e.message));
-        else if (a === 'open-with-win') rika('open_with_dialog', { path: entry.path }).catch(e => showToast(e.message));
+        else if (a === 'open-with-dialog' || a === 'open-with-win') rika('open_with_dialog', { path: entry.path }).catch(e => showToast(e.message));
         else if (a === 'pin') togglePin(entry.path);
         else if (a === 'pin-cur') togglePin(curDir);
         else if (a === 'terminal') rika('open_in_terminal', { path: entry ? entry.path : curDir }).catch(e => showToast(e.message));
+        else if (a === 'terminal-admin') rika('open_terminal_as_admin', { path: entry ? entry.path : curDir }).catch(e => showToast(e.message, 4200));
         else if (a === 'new-folder') openNewFolderModal(curDir);
         else if (a === 'new-folder-in') openNewFolderModal(entry.path);
         else if (a === 'new-txt' || a === 'new-txt-in' || a === 'new-md-in') {
@@ -3020,13 +3606,15 @@
         else if (a === 'copy') doClipboardCopy(false, activePaths);
         else if (a === 'paste') doClipboardPaste();
         else if (a === 'rename') startRename();
-        else if (a === 'delete') doDelete(activePaths);
+        else if (a === 'delete') doDelete(activePaths, { permanent: Boolean(ev?.shiftKey) });
+        else if (a === 'delete-permanent') doDelete(activePaths, { permanent: true });
         else if (a === 'refresh') refreshCurrentDir(false);
       };
     });
   }
 
   function hideContextMenu() {
+    ctxMenuOpenSeq++;
     clearAllCtxSubTimers();
     const menu = document.getElementById('ctxMenu');
     if (!menu) return;
@@ -3244,7 +3832,7 @@
     const cfg = state.config;
     const u = state.updater || {};
     const status = u.status || 'idle';
-    const curVer = u.current_version || state.appVersion || '1.2.1';
+    const curVer = u.current_version || state.appVersion || '1.3.0';
     const latVer = u.latest_version || '';
     const pct = Math.max(0, Math.min(100, Math.round(Number(u.percent) || 0)));
 
@@ -3917,7 +4505,8 @@
         ['На уровень вверх', 'Alt + ↑'],
         ['Свойства и график', 'Alt + Enter'],
         ['Предпросмотр файла', 'Пробел'],
-        ['Удалить в Корзину', 'Delete']
+        ['Удалить в Корзину', 'Delete'],
+        ['Удалить навсегда', 'Shift + Delete']
       ];
       return `
         <div class="st-inner">
@@ -4634,7 +5223,7 @@
     const cols = [];
     if (vis.includes('modified')) cols.push({ key: 'modified', label: 'Изменён', width: '124px', right: true, sort: 'modified' });
     if (vis.includes('created'))  cols.push({ key: 'created',  label: 'Создан',  width: '124px', right: true, sort: null });
-    if (vis.includes('type'))     cols.push({ key: 'type',     label: 'Тип',     width: '104px', right: false, sort: 'type' });
+    if (vis.includes('type'))     cols.push({ key: 'type',     label: 'Тип',     width: '124px', right: false, sort: 'type' });
     if (vis.includes('size'))     cols.push({ key: 'size',     label: 'Размер',  width: '90px',  right: true, sort: 'size' });
     if (vis.includes('ext'))      cols.push({ key: 'ext',      label: 'Расш.',   width: '72px',  right: false, sort: null });
     if (vis.includes('attrs'))    cols.push({ key: 'attrs',    label: 'Атриб.',  width: '66px',  right: true, sort: null });
@@ -4985,7 +5574,7 @@
             ${cols.map(c => {
               if (c.key === 'modified') return `<div class="f-col right num">${escapeHtml(formatDateMs(item.modified_ms, item.modified_str))}</div>`;
               if (c.key === 'created')  return `<div class="f-col right num">${escapeHtml(formatDateMs(item.created_ms, item.created_str))}</div>`;
-              if (c.key === 'type')     return `<div class="f-col">${item.is_dir ? 'Папка' : escapeHtml(ic.label) + '-файл'}</div>`;
+              if (c.key === 'type')     return `<div class="f-col">${item.is_dir ? 'Папка' : escapeHtml(ic.label)}</div>`;
               if (c.key === 'size')     return `<div class="f-col right num">${item.is_dir ? '—' : formatSize(item.size)}</div>`;
               if (c.key === 'ext')      return `<div class="f-col">${item.ext ? '.' + escapeHtml(item.ext) : '—'}</div>`;
               if (c.key === 'attrs')    return `<div class="f-col right num">${escapeHtml(item.attributes_str || '—')}</div>`;
@@ -5104,7 +5693,7 @@
           </div>
           <button class="pill-btn icon sm sl" data-act="shelf-sel" title="Добавить на полку">${ICONS.shelf}</button>
           <button class="pill-btn icon sm sl" data-act="props-sel" title="Свойства и график">${ICONS.chart}</button>
-          <button class="pill-btn icon sm danger sl" data-act="delete" title="Удалить в корзину">${ICONS.trash}</button>
+          <button class="pill-btn icon sm danger sl" data-act="delete" title="Удалить в корзину (Shift+клик — навсегда)">${ICONS.trash}</button>
           <button class="pill-btn icon sm sl" data-act="clear-sel" title="Снять выделение">${ICONS.close}</button>
         </div>`;
     }
@@ -5164,7 +5753,7 @@
 
     const prev = state.previewData;
     if (prev && prev.mode === 'trash') {
-      const ic = iconForEntry({ is_dir: prev.is_dir, kind: 'doc', ext: prev.ext });
+      const ic = iconForEntry({ is_dir: prev.is_dir, kind: 'doc', ext: prev.ext, name: prev.name });
       return `
         <aside class="right-pane" id="rightPane">
           <div class="preview-head">
@@ -5192,7 +5781,7 @@
     }
 
     if (prev && prev.mode === 'cloud') {
-      const ic = iconForEntry({ is_dir: prev.is_dir, kind: 'doc', ext: prev.ext });
+      const ic = iconForEntry({ is_dir: prev.is_dir, kind: 'doc', ext: prev.ext, name: prev.name });
       return `
         <aside class="right-pane" id="rightPane">
           <div class="preview-head">
@@ -5221,7 +5810,7 @@
     }
 
     if (prev) {
-      const ic = iconForEntry({ is_dir: false, kind: prev.mode === 'image' ? 'image' : 'doc', ext: prev.ext });
+      const ic = iconForEntry({ is_dir: false, kind: prev.mode === 'image' ? 'image' : 'doc', ext: prev.ext, name: prev.name });
       return `
         <aside class="right-pane" id="rightPane">
           <div class="preview-head">
@@ -5265,7 +5854,7 @@
           <div class="f-icon-box folder">${isGDrivePath(focusPath) ? ICONS.gdrive : ICONS.folder}</div>
           <div class="preview-title-wrap">
             <div class="preview-title">${escapeHtml(baseNameOf(focusPath))}</div>
-            <div class="preview-sub">${fStats ? `${fStats.file_count} файлов · ${fStats.dir_count} папок` : 'Предпросмотр файлов'}</div>
+            <div class="preview-sub">${fStats ? `${fStats.file_count.toLocaleString('ru-RU')} файлов · ${fStats.dir_count.toLocaleString('ru-RU')} папок` : 'Предпросмотр файлов'}</div>
           </div>
           <button class="pill-btn icon sm sl" data-rmode="hidden" title="Скрыть">${ICONS.close}</button>
         </div>
@@ -5392,6 +5981,7 @@
     renderStatusbar();
     bindFileViewportEvents();
     bindDockActionEvents();
+    springDnd?.onDomUpdated();
   }
 
   function renderStatusbar() {
@@ -5443,10 +6033,16 @@
     const rp = document.getElementById('rightPane');
     if (!rp) return;
     rp.querySelectorAll('[data-rmode]').forEach(el => {
-      el.onclick = () => { state.config.right_mode = 'hidden'; persistConfig(); render(); };
+      el.onclick = () => {
+        rika('cancel_properties_scan', { scope: 'preview' }).catch(() => {});
+        state.config.right_mode = 'hidden';
+        persistConfig();
+        render();
+      };
     });
     rp.querySelectorAll('[data-dual-up]').forEach(el => {
       el.onclick = () => {
+        if (springDnd?.shouldSuppressClick()) return;
         if (state.dualListing?.parent) loadDualDir(state.dualListing.parent);
         else loadDualDir('__PC__');
       };
@@ -5456,6 +6052,13 @@
         if (el.dataset.dualIsdir === '1') loadDualDir(el.dataset.dualOpen);
         else rika('open_item', { path: el.dataset.dualOpen });
       };
+      if (isDriveRootPath(el.dataset.dualOpen)) {
+        el.oncontextmenu = e => {
+          e.preventDefault();
+          e.stopPropagation();
+          showDriveContextMenu(el.dataset.dualOpen, e.clientX, e.clientY);
+        };
+      }
     });
     rp.querySelectorAll('[data-act]').forEach(el => {
       el.onclick = async () => {
@@ -5930,7 +6533,7 @@
         else if (a === 'cut') doClipboardCopy(true);
         else if (a === 'copy') doClipboardCopy(false);
         else if (a === 'paste') doClipboardPaste();
-        else if (a === 'delete') doDelete();
+        else if (a === 'delete') doDelete(undefined, { permanent: Boolean(e.shiftKey) });
         else if (a === 'arc-zip') doCompress('zip');
         else if (a === 'arc-7z') doCompress('7z');
         else if (a === 'arc-rar') doCompress('rar');
@@ -5981,7 +6584,17 @@
       el.onclick = () => openConnectModal(el.dataset.openConnect || 'network');
     });
     vp.querySelectorAll('[data-drive-open]').forEach(el => {
-      el.onclick = () => navigateTo(el.dataset.driveOpen);
+      el.onclick = () => {
+        if (springDnd?.shouldSuppressClick()) return;
+        navigateTo(el.dataset.driveOpen);
+      };
+      if (isDriveRootPath(el.dataset.driveOpen)) {
+        el.oncontextmenu = e => {
+          e.preventDefault();
+          e.stopPropagation();
+          showDriveContextMenu(el.dataset.driveOpen, e.clientX, e.clientY);
+        };
+      }
     });
     vp.querySelectorAll('[data-sort]').forEach(el => {
       el.onclick = () => {
@@ -6029,7 +6642,7 @@
       }
     };
 
-    // File Entries + Internal Pointer Drag & Drop (cloud move + self-drop guard + blur/Esc cleanup!)
+    // File Entries + Internal Pointer Drag & Drop (spring-loaded 3s dwell + edge auto-scroll + cloud move + blur/Esc cleanup!)
     let suppressNextClick = false;
     vp.querySelectorAll('[data-entry-path]').forEach(el => {
       const p = el.dataset.entryPath;
@@ -6040,18 +6653,23 @@
         if (isInTrash()) return;
         e.preventDefault();
         const sx = e.clientX, sy = e.clientY;
+        const dragOriginPath = currentPath();
         const dragPaths = state.selected.has(p) ? [...state.selected] : [p];
         const dragEntries = entries.filter(x => dragPaths.includes(x.path));
-        const localDragPaths = !isInGDrive() ? dragPaths.filter(dp => dp && !dp.startsWith('__')) : [];
+        const dragFromGDrive = dragPaths.some(isGDrivePath);
+        const localDragPaths = !dragFromGDrive ? dragPaths.filter(dp => dp && !dp.startsWith('__')) : [];
         let dragging = false;
         let externalArmed = false;
         let nativeDragStarted = false;
         let lastTargetEl = null;
+        let lastClientX = sx;
+        let lastClientY = sy;
+        let lastIsCopy = Boolean(e.ctrlKey || e.metaKey);
         const ghost = document.getElementById('dragGhost');
 
         const clearHighlight = () => {
           if (lastTargetEl) {
-            lastTargetEl.classList.remove('drop-target', 'drop-target-danger');
+            lastTargetEl.classList.remove('drop-target', 'drop-target-danger', 'drop-target-viewport');
             lastTargetEl = null;
           }
         };
@@ -6060,11 +6678,14 @@
           window.removeEventListener('mousemove', onMove);
           window.removeEventListener('mouseup', onUp);
           window.removeEventListener('blur', onCancel);
-          window.removeEventListener('keydown', onEscKey);
+          window.removeEventListener('keydown', onDragKey);
+          window.removeEventListener('keyup', onDragKey);
           document.removeEventListener('mouseleave', onDocLeave);
           window.__rikaOnNativeDragStart = null;
+          refreshActiveDragVisuals = null;
+          springDnd?.endSession();
           clearHighlight();
-          ghost.classList.remove('show', 'danger');
+          if (ghost) ghost.classList.remove('show', 'danger', 'spring-dwelling');
           if (disarmExternal && externalArmed) {
             externalArmed = false;
             rika('drag_disarm_external').catch(() => {});
@@ -6104,10 +6725,17 @@
           setTimeout(() => { suppressNextClick = false; }, 40);
         };
 
-        const onEscKey = (ke) => {
-          if (ke.key === 'Escape') {
+        const onDragKey = (ke) => {
+          if (ke.type === 'keydown' && ke.key === 'Escape') {
             ke.preventDefault();
             onCancel();
+            return;
+          }
+          if (!dragging || nativeDragStarted) return;
+          const nextCopy = Boolean(ke.ctrlKey || ke.metaKey);
+          if (nextCopy !== lastIsCopy) {
+            lastIsCopy = nextCopy;
+            refreshDragVisuals(lastClientX, lastClientY, lastIsCopy);
           }
         };
 
@@ -6119,12 +6747,17 @@
         };
 
         const resolveDropTarget = (x, y) => {
+          if (springDnd) {
+            return springDnd.resolveDropTarget(x, y);
+          }
           const hit = document.elementFromPoint(x, y);
           if (!hit) return null;
+          const curNow = currentPath();
+          const liveEntries = getVisibleEntries();
           const entryEl = hit.closest('[data-entry-path]');
           if (entryEl) {
             const tp = entryEl.dataset.entryPath;
-            const te = entries.find(q => q.path === tp);
+            const te = liveEntries.find(q => q.path === tp);
             if (te && te.is_dir && !dragPaths.some(dp => pathEq(dp, tp))) {
               return { el: entryEl, kind: 'folder', path: tp, label: te.name };
             }
@@ -6133,11 +6766,10 @@
           if (gotoEl && gotoEl.dataset.goto !== '__PC__' && gotoEl.dataset.goto !== '__SETTINGS__') {
             const gp = gotoEl.dataset.goto;
             if (gp === '__TRASH__') {
-              if (!isInGDrive() && !isInTrash()) {
+              if (!dragFromGDrive && !isInTrash()) {
                 return { el: gotoEl, kind: 'trash', path: '__TRASH__', label: 'Корзину' };
               }
-            } else if (!dragPaths.some(dp => pathEq(dp, gp)) && !pathEq(gp, currentPath())) {
-              // Block self-drop & dropping onto already-active current directory!
+            } else if (!dragPaths.some(dp => pathEq(dp, gp)) && !pathEq(gp, curNow)) {
               return { el: gotoEl, kind: 'folder', path: gp, label: baseNameOf(gp) };
             }
           }
@@ -6146,25 +6778,82 @@
             return { el: favZone, kind: 'pin', label: 'Избранное' };
           }
           const crumbEl = hit.closest('[data-crumb-path]');
-          if (crumbEl && crumbEl.dataset.crumbPath !== '__PC__' && crumbEl.dataset.crumbPath !== '__SETTINGS__' && !pathEq(crumbEl.dataset.crumbPath, currentPath())) {
+          if (crumbEl && crumbEl.dataset.crumbPath !== '__PC__' && crumbEl.dataset.crumbPath !== '__SETTINGS__' && !pathEq(crumbEl.dataset.crumbPath, curNow)) {
             return { el: crumbEl, kind: 'folder', path: crumbEl.dataset.crumbPath, label: baseNameOf(crumbEl.dataset.crumbPath) };
           }
           const shelfEl = hit.closest('#shelfDrop');
-          if (shelfEl && !isInGDrive()) {
+          if (shelfEl && !dragFromGDrive) {
             return { el: shelfEl, kind: 'shelf', label: 'Полку' };
           }
           const rpEl = hit.closest('#rightPane');
-          if (rpEl && state.config.right_mode === 'dual' && state.dualPath !== '__PC__' && !pathEq(state.dualPath, currentPath())) {
+          if (rpEl && state.config.right_mode === 'dual' && state.dualPath !== '__PC__' && !pathEq(state.dualPath, curNow)) {
             return { el: rpEl, kind: 'dual', path: state.dualPath, label: baseNameOf(state.dualPath) };
           }
           return null;
         };
 
+        const refreshDragVisuals = (x, y, isCopy) => {
+          if (!dragging || nativeDragStarted || !ghost) return;
+          clearHighlight();
+          const tgt = resolveDropTarget(x, y);
+          const springSnap = springDnd ? springDnd.getSnapshot() : null;
+          if (tgt) {
+            const cls = tgt.kind === 'trash'
+              ? 'drop-target-danger'
+              : (tgt.kind === 'viewport' ? 'drop-target-viewport' : 'drop-target');
+            tgt.el.classList.add(cls);
+            lastTargetEl = tgt.el;
+          }
+          const cntLabel = dragPaths.length === 1 ? baseNameOf(dragPaths[0]) : `${dragPaths.length} эл.`;
+          const isTrashDrop = tgt?.kind === 'trash';
+          ghost.classList.toggle('danger', isTrashDrop);
+          if (isTrashDrop) {
+            ghost.innerHTML = `${ICONS.trash}<span class="drag-ghost-body"><span>Удалить в Корзину: ${escapeHtml(cntLabel)}</span></span>`;
+          } else if (!tgt && springSnap?.springTarget?.ghostLabel) {
+            const sp = springSnap.springTarget;
+            const spIcon = sp.kind === 'back' ? ICONS.back
+              : (sp.kind === 'forward' ? ICONS.forward
+                : ((sp.kind === 'up' || sp.kind === 'dual-up') ? ICONS.up : ICONS.moveFolder));
+            ghost.innerHTML = `${spIcon}<span class="drag-ghost-body"><span>${escapeHtml(sp.ghostLabel)}</span></span>`;
+          } else {
+            let actionTxt = isCopy ? 'Копировать' : 'Переместить';
+            let ghostIcon = ICONS.moveFolder;
+            if (tgt?.kind === 'pin') { actionTxt = 'Закрепить в Избранном:'; ghostIcon = ICONS.pinFill; }
+            else if (tgt?.kind === 'shelf') actionTxt = 'На полку:';
+            else if (tgt && dragFromGDrive && isGDrivePath(tgt.path)) actionTxt = 'Переместить в Google Диске:';
+            else if (tgt && !dragFromGDrive && isGDrivePath(tgt.path)) actionTxt = 'Загрузить в Google Диск:';
+            else if (tgt && dragFromGDrive && !isGDrivePath(tgt.path)) actionTxt = 'Скачать в папку:';
+            ghost.innerHTML = `${ghostIcon}<span class="drag-ghost-body"><span>${actionTxt} ${escapeHtml(cntLabel)}${tgt ? ' → ' + escapeHtml(tgt.label) : ''}</span></span>`;
+          }
+          ghost.classList.add('show');
+          if (springDnd) {
+            springDnd.syncGhost(ghost);
+            springDnd.positionGhost(ghost, x, y);
+          } else {
+            ghost.style.left = (x + 14) + 'px';
+            ghost.style.top  = (y + 14) + 'px';
+          }
+        };
+
         const onMove = mv => {
           const dist = Math.hypot(mv.clientX - sx, mv.clientY - sy);
           if (!dragging && dist < 8) return;
+          const justStarted = !dragging;
           dragging = true;
           suppressNextClick = true;
+          lastClientX = mv.clientX;
+          lastClientY = mv.clientY;
+          lastIsCopy = Boolean(mv.ctrlKey || mv.metaKey);
+
+          if (justStarted) {
+            refreshActiveDragVisuals = () => refreshDragVisuals(lastClientX, lastClientY, lastIsCopy);
+            springDnd?.startSession({
+              dragPaths,
+              dragEntries,
+              originPath: dragOriginPath,
+              fromGDrive: dragFromGDrive
+            });
+          }
 
           // Arm Win32 WindowFromPoint watcher ONCE so dragging onto ANY overlapping window
           // (like Telegram floating over Rika) or Windows Taskbar hands off to SHDoDragDrop in <=16ms!
@@ -6173,51 +6862,33 @@
             rika('drag_arm_external', { paths: localDragPaths }).catch(() => {});
           }
 
-          // Edge fallback in case cursor jumps straight past outer border
+          // Edge fallback in case cursor jumps straight past outer border.
+          // Soften top edge near #winTitlebar so hovering `.win-tab` never prematurely hands off to OLE!
           const edge = 4;
+          const topEdge = mv.target?.closest?.('#winTitlebar') ? 1 : edge;
           if (
             !nativeDragStarted &&
             localDragPaths.length &&
             (mv.buttons & 1) === 1 &&
-            (mv.clientX <= edge || mv.clientY <= edge || mv.clientX >= window.innerWidth - edge || mv.clientY >= window.innerHeight - edge)
+            (mv.clientX <= edge || mv.clientY <= topEdge || mv.clientX >= window.innerWidth - edge || mv.clientY >= window.innerHeight - edge)
           ) {
             startNativeOsDrag();
             return;
           }
 
-          clearHighlight();
-          const tgt = resolveDropTarget(mv.clientX, mv.clientY);
-          if (tgt) {
-            tgt.el.classList.add(tgt.kind === 'trash' ? 'drop-target-danger' : 'drop-target');
-            lastTargetEl = tgt.el;
-          }
-          const isCopy = mv.ctrlKey || mv.metaKey;
-          const cntLabel = dragPaths.length === 1 ? baseNameOf(dragPaths[0]) : `${dragPaths.length} эл.`;
-          const isTrashDrop = tgt?.kind === 'trash';
-          ghost.classList.toggle('danger', isTrashDrop);
-          if (isTrashDrop) {
-            ghost.innerHTML = `${ICONS.trash} <span>Удалить в Корзину: ${escapeHtml(cntLabel)}</span>`;
-          } else {
-            let actionTxt = isCopy ? 'Копировать' : 'Переместить';
-            let ghostIcon = ICONS.moveFolder;
-            if (tgt?.kind === 'pin') { actionTxt = 'Закрепить в Избранном:'; ghostIcon = ICONS.pinFill; }
-            else if (tgt?.kind === 'shelf') actionTxt = 'На полку:';
-            else if (tgt && isInGDrive() && isGDrivePath(tgt.path)) actionTxt = 'Переместить в Google Диске:';
-            else if (tgt && !isInGDrive() && isGDrivePath(tgt.path)) actionTxt = 'Загрузить в Google Диск:';
-            else if (tgt && isInGDrive() && !isGDrivePath(tgt.path)) actionTxt = 'Скачать в папку:';
-            ghost.innerHTML = `${ghostIcon} <span>${actionTxt} ${escapeHtml(cntLabel)}${tgt ? ' → ' + escapeHtml(tgt.label) : ''}</span>`;
-          }
-          ghost.style.left = (mv.clientX + 14) + 'px';
-          ghost.style.top  = (mv.clientY + 14) + 'px';
-          ghost.classList.add('show');
+          springDnd?.updatePointer(mv.clientX, mv.clientY);
+          refreshDragVisuals(mv.clientX, mv.clientY, lastIsCopy);
         };
 
         const onUp = async up => {
+          const wasDragging = dragging;
+          // Resolve drop target BEFORE cleanupDrag() clears springDnd session!
+          const tgt = wasDragging ? resolveDropTarget(up.clientX, up.clientY) : null;
           cleanupDrag();
-          if (!dragging) return;
+          dragging = false;
+          if (!wasDragging) return;
           setTimeout(() => { suppressNextClick = false; }, 50);
 
-          const tgt = resolveDropTarget(up.clientX, up.clientY);
           if (!tgt) return;
 
           if (tgt.kind === 'pin') {
@@ -6232,7 +6903,7 @@
             return;
           }
           if (tgt.kind === 'trash') {
-            await doDelete(dragPaths);
+            await doDelete(dragPaths, { permanent: Boolean(up.shiftKey) });
             return;
           }
           if (tgt.kind === 'shelf') {
@@ -6240,7 +6911,7 @@
             return;
           }
           // Cloud-to-cloud move inside Google Drive via gdrive_move!
-          if (isInGDrive() && isGDrivePath(tgt.path)) {
+          if (dragFromGDrive && isGDrivePath(tgt.path)) {
             const targetId = gdriveFolderIdOf(tgt.path);
             let moved = 0;
             showToast(`Перемещаем в «${tgt.label}»…`);
@@ -6260,33 +6931,44 @@
             return;
           }
           // Upload local files to Google Drive cloud
-          if (isGDrivePath(tgt.path) && !isInGDrive()) {
+          if (isGDrivePath(tgt.path) && !dragFromGDrive) {
             const fid = gdriveFolderIdOf(tgt.path);
             showToast(`Загружаем в Google Диск (${dragPaths.length})…`);
             try {
               const res = await rika('gdrive_upload', { paths: dragPaths, folder_id: fid });
               showToast(`Загружено на Google Диск: ${res.count}`);
+              if (tgt.kind === 'viewport' || pathEq(tgt.path, currentPath())) {
+                await refreshCurrentDir(true);
+              }
             } catch (err) { showToast(err.message); }
             return;
           }
           // Download Google Drive cloud files to local folder
-          if (isInGDrive() && !isGDrivePath(tgt.path)) {
+          if (dragFromGDrive && !isGDrivePath(tgt.path)) {
             const filesOnly = dragEntries.filter(x => !x.is_dir);
             if (!filesOnly.length) { showToast('Выберите файлы для скачивания с Google Диска'); return; }
             for (const f of filesOnly) {
               await downloadGDriveEntry(f, tgt.path);
             }
+            if (tgt.kind === 'viewport' || pathEq(tgt.path, currentPath())) {
+              await refreshCurrentDir(true);
+            }
             if (tgt.kind === 'dual') await loadDualDir(state.dualPath);
             return;
           }
-          // Standard local move / copy (Ctrl = copy)
-          if (!isInGDrive() && !isGDrivePath(tgt.path)) {
+          // Standard local move / copy (Ctrl = copy; supports spring-opened viewport drop too!)
+          if (!dragFromGDrive && !isGDrivePath(tgt.path)) {
             const isCopy = up.ctrlKey || up.metaKey;
             try {
               const res = await rika('copy_or_move', { sources: dragPaths, target_dir: tgt.path, is_move: !isCopy });
               showToast(`${isCopy ? 'Скопировано' : 'Перемещено'} в «${tgt.label}»: ${(res.created || []).length}`);
-              if (!isCopy) await refreshCurrentDir(true);
-              if (tgt.kind === 'dual') await loadDualDir(state.dualPath);
+              if (!isCopy) state.selected.clear();
+              if (!isCopy || tgt.kind === 'viewport' || pathEq(tgt.path, currentPath())) {
+                await refreshCurrentDir(true);
+              }
+              if (tgt.kind === 'dual' || (state.config.right_mode === 'dual' && pathEq(tgt.path, state.dualPath))) {
+                await loadDualDir(state.dualPath);
+              }
             } catch (err) { showToast(err.message); }
           }
         };
@@ -6294,12 +6976,13 @@
         window.addEventListener('mousemove', onMove);
         window.addEventListener('mouseup', onUp);
         window.addEventListener('blur', onCancel);
-        window.addEventListener('keydown', onEscKey);
+        window.addEventListener('keydown', onDragKey);
+        window.addEventListener('keyup', onDragKey);
         document.addEventListener('mouseleave', onDocLeave);
       };
 
       el.onclick = e => {
-        if (suppressNextClick) return;
+        if (suppressNextClick || springDnd?.shouldSuppressClick()) return;
         e.stopPropagation();
         hideContextMenu();
         if (state.config.single_click_open && !e.ctrlKey && !e.shiftKey && !e.metaKey) {
@@ -6662,6 +7345,7 @@
     // Tabs
     app.querySelectorAll('.win-tab').forEach(b => {
       b.onclick = e => {
+        if (springDnd?.shouldSuppressClick()) return;
         const cid = e.target.closest('[data-close-tab]')?.dataset.closeTab;
         if (cid) { closeTab(cid); return; }
         if (state.activeTabId !== b.dataset.tabId) {
@@ -6681,6 +7365,7 @@
     app.querySelectorAll('[data-act]').forEach(el => {
       if (el.closest('#rightPane') || el.closest('#floatingDockSlot')) return;
       el.onclick = async e => {
+        if (springDnd?.shouldSuppressClick()) return;
         e.stopPropagation();
         const a = el.dataset.act;
         if (a === 'back') { if (isInSettings()) exitSettingsToFiles(); else goBack(); }
@@ -6715,10 +7400,18 @@
     // Breadcrumbs & inline path editor
     app.querySelectorAll('[data-crumb-path]').forEach(el => {
       el.onclick = e => {
+        if (springDnd?.shouldSuppressClick()) return;
         e.stopPropagation();
         if (el.dataset.crumbPath === '__SETTINGS__') { state.settingsSearch = ''; render(); }
         else navigateTo(el.dataset.crumbPath);
       };
+      if (isDriveRootPath(el.dataset.crumbPath)) {
+        el.oncontextmenu = e => {
+          e.preventDefault();
+          e.stopPropagation();
+          showDriveContextMenu(el.dataset.crumbPath, e.clientX, e.clientY);
+        };
+      }
     });
     const bw = document.getElementById('breadcrumbsWrap');
     if (bw && !state.editingPath && !isInSettings()) {
@@ -6962,6 +7655,7 @@
     // Sidebar navigation & unpin / disconnect / hide cloud (hidden_clouds single source of truth!)
     app.querySelectorAll('[data-goto]').forEach(el => {
       el.onclick = async e => {
+        if (springDnd?.shouldSuppressClick()) return;
         if (el.hasAttribute('data-fav-idx') && performance.now() < suppressFavClickUntil) {
           e.preventDefault();
           e.stopPropagation();
@@ -7005,6 +7699,13 @@
         }
         navigateTo(el.dataset.goto);
       };
+      if (isDriveRootPath(el.dataset.goto)) {
+        el.oncontextmenu = e => {
+          e.preventDefault();
+          e.stopPropagation();
+          showDriveContextMenu(el.dataset.goto, e.clientX, e.clientY);
+        };
+      }
     });
 
     if (isInSettings()) {
@@ -7024,6 +7725,7 @@
     renderWorkspace();
     renderStatusbar();
     bindEvents();
+    springDnd?.onDomUpdated();
   }
 
   /* =====================================================================
@@ -7295,9 +7997,13 @@
       e.preventDefault();
       doClipboardPaste();
     }
-    else if (!isInSettings() && noMod && (code === 'Delete' || key === 'Delete')) {
+    else if (!isInSettings() && noMod && !e.shiftKey && (code === 'Delete' || key === 'Delete')) {
       e.preventDefault();
-      doDelete();
+      doDelete(undefined, { permanent: false });
+    }
+    else if (!isInSettings() && noMod && e.shiftKey && (code === 'Delete' || key === 'Delete')) {
+      e.preventDefault();
+      doDelete(undefined, { permanent: true });
     }
     else if (!isInSettings() && noMod && !e.shiftKey && (code === 'F2' || key === 'F2')) {
       e.preventDefault();

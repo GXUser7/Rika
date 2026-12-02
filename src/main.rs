@@ -3,10 +3,12 @@
 mod analytics;
 mod archive;
 mod config;
+mod delete_ops;
 mod fs_ops;
 mod gdrive;
 mod network;
 mod preview;
+mod shell_actions;
 mod updater;
 mod win_shell;
 
@@ -15,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -29,6 +31,9 @@ use wry::{DragDropEvent, WebContext, WebViewBuilder};
 const INDEX_HTML: &[u8] = include_bytes!("../ui/index.html");
 const STYLES_CSS: &[u8] = include_bytes!("../ui/styles.css");
 const APP_JS: &[u8] = include_bytes!("../ui/app.js");
+const ICONS_DOCS_MEDIA_JS: &[u8] = include_bytes!("../ui/icons_docs_media.js");
+const ICONS_CODE_SYS_JS: &[u8] = include_bytes!("../ui/icons_code_sys.js");
+const DND_SPRING_JS: &[u8] = include_bytes!("../ui/dnd_spring.js");
 const FONT_UNBOUNDED: &[u8] = include_bytes!("../assets/fonts/unbounded.ttf");
 const FONT_ONEST: &[u8] = include_bytes!("../assets/fonts/onest.ttf");
 const ICON_PNG: &[u8] = include_bytes!("../assets/rika.png");
@@ -113,6 +118,9 @@ struct SharedState {
     active_dirs: Arc<Mutex<Vec<PathBuf>>>,
     updater: Arc<updater::UpdaterManager>,
     search_gen: Arc<AtomicU64>,
+    props_modal_gen: Arc<AtomicU64>,
+    props_preview_gen: Arc<AtomicU64>,
+    hwnd: Arc<AtomicIsize>,
 }
 
 impl Clone for SharedState {
@@ -124,6 +132,9 @@ impl Clone for SharedState {
             active_dirs: Arc::clone(&self.active_dirs),
             updater: Arc::clone(&self.updater),
             search_gen: Arc::clone(&self.search_gen),
+            props_modal_gen: Arc::clone(&self.props_modal_gen),
+            props_preview_gen: Arc::clone(&self.props_preview_gen),
+            hwnd: Arc::clone(&self.hwnd),
         }
     }
 }
@@ -316,6 +327,78 @@ fn handle_custom_protocol(
             None,
             true,
         ),
+        "/icons_docs_media.js" => build_response(
+            StatusCode::OK,
+            "application/javascript; charset=utf-8",
+            ICONS_DOCS_MEDIA_JS.into(),
+            None,
+            true,
+        ),
+        "/icons_code_sys.js" => build_response(
+            StatusCode::OK,
+            "application/javascript; charset=utf-8",
+            ICONS_CODE_SYS_JS.into(),
+            None,
+            true,
+        ),
+        "/dnd_spring.js" => build_response(
+            StatusCode::OK,
+            "application/javascript; charset=utf-8",
+            DND_SPRING_JS.into(),
+            None,
+            true,
+        ),
+        "/app-icon" => {
+            let query = uri.query().unwrap_or("");
+            let src = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("src="))
+                .map(|raw| {
+                    percent_encoding::percent_decode_str(raw)
+                        .decode_utf8_lossy()
+                        .into_owned()
+                })
+                .unwrap_or_default();
+
+            if src.is_empty() || src.contains('\0') {
+                return build_response(
+                    StatusCode::BAD_REQUEST,
+                    "text/plain",
+                    b"Bad icon source".as_slice().into(),
+                    None,
+                    true,
+                );
+            }
+
+            if !shell_actions::is_safe_icon_source(&src) {
+                return build_response(
+                    StatusCode::FORBIDDEN,
+                    "text/plain",
+                    b"Unsafe icon source".as_slice().into(),
+                    None,
+                    true,
+                );
+            }
+
+            match shell_actions::get_app_icon_png(&src) {
+                Some(bytes) => Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "image/png")
+                    .header(header::CACHE_CONTROL, "public, max-age=3600")
+                    .header("X-Content-Type-Options", "nosniff")
+                    .body(bytes.into())
+                    .unwrap_or_else(|_| {
+                        Response::new(Cow::Borrowed(b"Response build error".as_slice()))
+                    }),
+                None => build_response(
+                    StatusCode::NOT_FOUND,
+                    "text/plain",
+                    b"Icon not found".as_slice().into(),
+                    None,
+                    true,
+                ),
+            }
+        }
         "/fonts/unbounded.ttf" => {
             build_response(StatusCode::OK, "font/ttf", FONT_UNBOUNDED.into(), None, true)
         }
@@ -590,6 +673,76 @@ fn update_watcher(
             guard.watcher = Some(w);
             guard.watched_path = new_path.to_string();
         }
+    }
+}
+
+fn prepare_for_delete(state: &SharedState, paths: &[String]) -> Option<String> {
+    // 1. Cancel active preview/modal analytics & recursive search scans immediately so
+    //    Rayon FindFirstFileExW / read_dir handles inside target folders close ASAP.
+    state.props_preview_gen.fetch_add(1, Ordering::SeqCst);
+    state.props_modal_gen.fetch_add(1, Ordering::SeqCst);
+    state.search_gen.fetch_add(1, Ordering::SeqCst);
+
+    // 2. Save current watched_path and pause DirWatchState so notify's FILE_LIST_DIRECTORY
+    //    handle cannot block deletion or trigger mid-delete refresh storms.
+    let prev_watched = state
+        .watch
+        .lock()
+        .ok()
+        .map(|g| g.watched_path.clone())
+        .filter(|p| !p.is_empty());
+    stop_watcher(&state.watch);
+
+    // 3. Detach process CWD if it equals or lies inside any folder being deleted.
+    if let Ok(cwd) = std::env::current_dir()
+        && delete_ops::path_overlaps_targets(&cwd.to_string_lossy(), paths)
+    {
+        let fallback = cwd
+            .ancestors()
+            .skip(1)
+            .find(|anc| {
+                anc.is_dir() && !delete_ops::path_overlaps_targets(&anc.to_string_lossy(), paths)
+            })
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                let tmp = std::env::temp_dir();
+                (tmp.is_dir() && !delete_ops::path_overlaps_targets(&tmp.to_string_lossy(), paths))
+                    .then_some(tmp)
+            })
+            .or_else(|| {
+                dirs::home_dir().filter(|h| {
+                    h.is_dir() && !delete_ops::path_overlaps_targets(&h.to_string_lossy(), paths)
+                })
+            })
+            .unwrap_or_else(|| PathBuf::from(r"C:\"));
+        let _ = std::env::set_current_dir(fallback);
+    }
+
+    // 4. Briefly let cancelling Rayon scan threads / watcher teardown close directory handles.
+    if !paths.is_empty() {
+        thread::sleep(Duration::from_millis(30));
+    }
+
+    prev_watched
+}
+
+fn resume_after_delete(
+    state: &SharedState,
+    proxy: &EventLoopProxy<UserEvent>,
+    prev_watched: Option<String>,
+    deleted_paths: &[String],
+) {
+    let Some(prev) = prev_watched else {
+        return;
+    };
+    // Do not clobber a newer watched path if the user navigated during deletion.
+    if let Ok(guard) = state.watch.lock()
+        && !guard.watched_path.is_empty()
+    {
+        return;
+    }
+    if !delete_ops::path_overlaps_targets(&prev, deleted_paths) && Path::new(&prev).is_dir() {
+        update_watcher(&state.watch, proxy, &prev);
     }
 }
 
@@ -1017,9 +1170,26 @@ fn dispatch_rpc(req: RpcIncoming, proxy: EventLoopProxy<UserEvent>, state: Share
                     Err("Анализ свойств недоступен для виртуальных путей".into())
                 } else {
                     let sha = req.params["sha256"].as_bool().unwrap_or(false);
-                    analytics::analyze_properties(path, sha)
+                    let scope = req.params["scope"].as_str().unwrap_or("modal");
+                    let scan_gen = if scope == "preview" {
+                        &state.props_preview_gen
+                    } else {
+                        &state.props_modal_gen
+                    };
+                    let my_gen = scan_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    analytics::analyze_properties_cancelable(path, sha, Some((scan_gen, my_gen)))
                         .and_then(|p| serde_json::to_value(p).map_err(|e| e.to_string()))
                 }
+            }
+            "cancel_properties_scan" => {
+                let scope = req.params["scope"].as_str().unwrap_or("all");
+                if scope == "preview" || scope == "all" {
+                    state.props_preview_gen.fetch_add(1, Ordering::SeqCst);
+                }
+                if scope == "modal" || scope == "all" {
+                    state.props_modal_gen.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(json!(null))
             }
             "compute_sha256" => {
                 let path = req.params["path"].as_str().unwrap_or("");
@@ -1044,7 +1214,18 @@ fn dispatch_rpc(req: RpcIncoming, proxy: EventLoopProxy<UserEvent>, state: Share
             "delete_items" => {
                 let paths: Vec<String> =
                     serde_json::from_value(req.params["paths"].clone()).unwrap_or_default();
-                fs_ops::delete_to_trash(&paths).map(|n| json!({ "count": n }))
+                let prev_watched = prepare_for_delete(&state, &paths);
+                let res = delete_ops::delete_to_trash_checked(&paths);
+                resume_after_delete(&state, &proxy, prev_watched, &paths);
+                res.and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
+            }
+            "delete_items_permanent" => {
+                let paths: Vec<String> =
+                    serde_json::from_value(req.params["paths"].clone()).unwrap_or_default();
+                let prev_watched = prepare_for_delete(&state, &paths);
+                let res = delete_ops::delete_permanently(&paths);
+                resume_after_delete(&state, &proxy, prev_watched, &paths);
+                res.and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
             }
             "copy_or_move" => {
                 let sources: Vec<String> =
@@ -1180,18 +1361,45 @@ fn dispatch_rpc(req: RpcIncoming, proxy: EventLoopProxy<UserEvent>, state: Share
                 let path = req.params["path"].as_str().unwrap_or("");
                 win_shell::open_item(path).map(|_| json!(null))
             }
+            "list_open_with" => {
+                let path = req.params["path"].as_str().unwrap_or("");
+                shell_actions::list_open_with_apps(path)
+                    .and_then(|apps| serde_json::to_value(apps).map_err(|e| e.to_string()))
+            }
+            "launch_open_with" => {
+                let path = req.params["path"].as_str().unwrap_or("");
+                let exe_path = req.params["exe_path"]
+                    .as_str()
+                    .or_else(|| req.params["exe"].as_str())
+                    .unwrap_or("");
+                let command = req.params["command"].as_str().unwrap_or("");
+                shell_actions::launch_open_with_app(path, exe_path, command).map(|_| json!(null))
+            }
             "open_with_dialog" => {
                 let path = req.params["path"].as_str().unwrap_or("");
-                win_shell::open_with_dialog(path).map(|_| json!(null))
+                let hwnd = state.hwnd.load(Ordering::SeqCst);
+                shell_actions::open_with_system_dialog(hwnd, path).map(|_| json!(null))
             }
             "open_with_app" => {
-                let exe = req.params["exe"].as_str().unwrap_or("");
+                let exe = req.params["exe"]
+                    .as_str()
+                    .or_else(|| req.params["exe_path"].as_str())
+                    .unwrap_or("");
                 let path = req.params["path"].as_str().unwrap_or("");
-                win_shell::open_with_app(exe, path).map(|_| json!(null))
+                let command = req.params["command"].as_str().unwrap_or("");
+                shell_actions::launch_open_with_app(path, exe, command).map(|_| json!(null))
+            }
+            "run_as_admin" => {
+                let path = req.params["path"].as_str().unwrap_or("");
+                shell_actions::run_as_admin(path).map(|_| json!(null))
             }
             "open_in_terminal" => {
                 let path = req.params["path"].as_str().unwrap_or("");
                 win_shell::open_in_terminal(path).map(|_| json!(null))
+            }
+            "open_terminal_as_admin" => {
+                let path = req.params["path"].as_str().unwrap_or("");
+                shell_actions::open_terminal_as_admin(path).map(|_| json!(null))
             }
             "run_quick_command" => {
                 let command = req.params["command"].as_str().unwrap_or("");
@@ -1209,7 +1417,26 @@ fn dispatch_rpc(req: RpcIncoming, proxy: EventLoopProxy<UserEvent>, state: Share
             }
             "open_new_window" => {
                 let path = req.params["path"].as_str().unwrap_or("");
-                win_shell::open_new_window(path).map(|_| json!(null))
+                shell_actions::open_new_rika_window(path).map(|_| json!(null))
+            }
+            "show_drive_properties" => {
+                let path = req.params["path"].as_str().unwrap_or("");
+                let hwnd = state.hwnd.load(Ordering::SeqCst);
+                shell_actions::show_drive_properties(hwnd, path).map(|_| json!(null))
+            }
+            "format_drive_dialog" => {
+                let path = req.params["path"].as_str().unwrap_or("");
+                let hwnd = state.hwnd.load(Ordering::SeqCst);
+                shell_actions::open_format_drive_dialog(hwnd, path).map(|_| json!(null))
+            }
+            "rename_volume_label" => {
+                let path = req.params["path"].as_str().unwrap_or("");
+                let label = req.params["label"].as_str().unwrap_or("");
+                shell_actions::rename_volume_label(path, label).map(|_| json!(null))
+            }
+            "eject_drive" => {
+                let path = req.params["path"].as_str().unwrap_or("");
+                shell_actions::eject_drive(path).map(|_| json!(null))
             }
             "clipboard_set_text" => {
                 let text = req.params["text"].as_str().unwrap_or("");
@@ -1462,6 +1689,9 @@ fn main() -> wry::Result<()> {
         active_dirs: Arc::clone(&active_dirs),
         updater: Arc::clone(&updater_mgr),
         search_gen: Arc::new(AtomicU64::new(0)),
+        props_modal_gen: Arc::new(AtomicU64::new(0)),
+        props_preview_gen: Arc::new(AtomicU64::new(0)),
+        hwnd: Arc::new(AtomicIsize::new(0)),
     };
 
     let mut win_builder = WindowBuilder::new()
@@ -1486,7 +1716,9 @@ fn main() -> wry::Result<()> {
     #[cfg(target_os = "windows")]
     {
         use tao::platform::windows::WindowExtWindows;
-        win_shell::set_clipboard_owner_hwnd(window.hwnd());
+        let hwnd = window.hwnd();
+        shared_state.hwnd.store(hwnd, Ordering::SeqCst);
+        win_shell::set_clipboard_owner_hwnd(hwnd);
     }
 
     let wv_data_dir = dirs::data_local_dir()
@@ -1810,5 +2042,114 @@ mod tests {
             gate.should_emit(Some(100), 3500, 1000, t0 + Duration::from_millis(120)),
             Some((1000, 1000))
         );
+    }
+
+    #[test]
+    fn test_custom_protocol_new_assets_and_app_icon_route() {
+        let cfg = Arc::new(Mutex::new(config::RikaConfig::default()));
+        let active_dirs = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+
+        for route in [
+            "/icons_docs_media.js",
+            "/icons_code_sys.js",
+            "/dnd_spring.js",
+        ] {
+            let req = Request::builder()
+                .uri(format!("http://rika.localhost{route}"))
+                .body(Vec::new())
+                .unwrap();
+            let resp = handle_custom_protocol(req, &cfg, &active_dirs);
+            assert_eq!(resp.status(), StatusCode::OK, "route {route} should be 200");
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("application/javascript; charset=utf-8")
+            );
+            assert!(!resp.body().is_empty(), "route {route} should not be empty");
+        }
+
+        // Empty src -> 400
+        let bad_req = Request::builder()
+            .uri("http://rika.localhost/app-icon?src=")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            handle_custom_protocol(bad_req, &cfg, &active_dirs).status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        // Unsafe UNC path -> 403
+        let unc_req = Request::builder()
+            .uri("http://rika.localhost/app-icon?src=%5C%5Cevil%5Cshare%5Capp.exe")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            handle_custom_protocol(unc_req, &cfg, &active_dirs).status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Non-icon extension -> 403
+        let txt_req = Request::builder()
+            .uri("http://rika.localhost/app-icon?src=C%3A%5CWindows%5Cwin.ini")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            handle_custom_protocol(txt_req, &cfg, &active_dirs).status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Valid system executable -> 200 image/png with PNG header + Cache-Control
+        let notepad = r"C:\Windows\System32\notepad.exe";
+        if Path::new(notepad).is_file() {
+            let ok_req = Request::builder()
+                .uri("http://rika.localhost/app-icon?src=C%3A%5CWindows%5CSystem32%5Cnotepad.exe")
+                .body(Vec::new())
+                .unwrap();
+            let resp = handle_custom_protocol(ok_req, &cfg, &active_dirs);
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("image/png")
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("public, max-age=3600")
+            );
+            assert!(resp.body().starts_with(&[0x89, b'P', b'N', b'G']));
+        }
+    }
+
+    #[test]
+    fn test_prepare_for_delete_bumps_scan_gens_and_stops_watcher() {
+        let watch = Arc::new(Mutex::new(DirWatchState {
+            watcher: None,
+            watched_path: r"C:\Temp\watching".to_string(),
+            generation: Arc::new(AtomicU64::new(3)),
+        }));
+        let state = SharedState {
+            cfg: Arc::new(Mutex::new(config::RikaConfig::default())),
+            gdrive: Arc::new(Mutex::new(gdrive::GDriveAuthConfig::default())),
+            watch: Arc::clone(&watch),
+            active_dirs: Arc::new(Mutex::new(Vec::new())),
+            updater: Arc::new(updater::UpdaterManager::new(Arc::new(|_| {}))),
+            search_gen: Arc::new(AtomicU64::new(10)),
+            props_modal_gen: Arc::new(AtomicU64::new(20)),
+            props_preview_gen: Arc::new(AtomicU64::new(30)),
+            hwnd: Arc::new(AtomicIsize::new(0)),
+        };
+
+        let prev = prepare_for_delete(&state, &[r"C:\Temp\watching\victim".to_string()]);
+        assert_eq!(prev.as_deref(), Some(r"C:\Temp\watching"));
+        assert_eq!(state.search_gen.load(Ordering::SeqCst), 11);
+        assert_eq!(state.props_modal_gen.load(Ordering::SeqCst), 21);
+        assert_eq!(state.props_preview_gen.load(Ordering::SeqCst), 31);
+        let g = watch.lock().unwrap();
+        assert!(g.watched_path.is_empty());
+        assert_eq!(g.generation.load(Ordering::SeqCst), 4);
     }
 }

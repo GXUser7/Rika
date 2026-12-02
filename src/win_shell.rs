@@ -86,6 +86,7 @@ pub fn open_item(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn open_with_dialog(path: &str) -> Result<(), String> {
     Command::new("rundll32.exe")
         .arg("shell32.dll,OpenAs_RunDLL")
@@ -169,6 +170,7 @@ pub fn detect_installed_apps() -> Vec<InstalledApp> {
     found
 }
 
+#[allow(dead_code)]
 pub fn open_with_app(exe: &str, target: &str) -> Result<(), String> {
     let exe_clean = exe.trim();
     if exe_clean.is_empty() {
@@ -964,6 +966,7 @@ pub fn show_win_properties(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn open_new_window(path: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     Command::new(exe)

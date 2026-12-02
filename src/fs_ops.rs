@@ -523,6 +523,7 @@ pub fn rename_item(old_path: &str, new_name: &str) -> Result<String, String> {
     Ok(dst.to_string_lossy().into_owned())
 }
 
+#[allow(dead_code)]
 pub fn delete_to_trash(paths: &[String]) -> Result<usize, String> {
     if paths.is_empty() {
         return Ok(0);
