@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -372,6 +372,41 @@ fn build_agent() -> ureq::Agent {
         .timeout_write(Duration::from_secs(60))
         .user_agent(concat!("Rika/", env!("CARGO_PKG_VERSION")))
         .build()
+}
+
+fn build_upload_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(120))
+        .timeout_write(Duration::from_secs(120))
+        .user_agent(concat!("Rika/", env!("CARGO_PKG_VERSION")))
+        .build()
+}
+
+/// Parses Google Drive resumable upload `Range` header (e.g. `bytes=0-4194303`)
+/// and returns the next byte offset to send (`last_received + 1`).
+fn parse_resumable_range_next_offset(range_header: &str) -> Option<u64> {
+    let trimmed = range_header.trim();
+    let (unit, range) = trimmed.split_once('=')?;
+    if !unit.trim().eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (_, end_str) = range.split_once('-')?;
+    let end = end_str.trim().parse::<u64>().ok()?;
+    end.checked_add(1)
+}
+
+fn parse_upload_completed_id(resp: ureq::Response, name: &str) -> Result<String, String> {
+    let body = resp
+        .into_string()
+        .map_err(|e| format!("Ошибка чтения ответа Google Drive при загрузке «{name}»: {e}"))?;
+    if body.trim().is_empty() {
+        return Ok(String::new());
+    }
+    let v: Value = serde_json::from_str(&body)
+        .map_err(|e| format!("Некорректный JSON-ответ Google Drive при загрузке «{name}»: {e}"))?;
+    Ok(v["id"].as_str().unwrap_or("").to_string())
 }
 
 fn call_with_retry<F>(mut f: F) -> Result<ureq::Response, ureq::Error>
@@ -866,6 +901,122 @@ pub fn create_folder(
     Ok(v["id"].as_str().unwrap_or("").to_string())
 }
 
+fn upload_reader_to_resumable_url<R: Read + Seek>(
+    upload_agent: &ureq::Agent,
+    upload_url: &str,
+    reader: &mut R,
+    total_size: u64,
+    chunk_size: usize,
+    name: &str,
+) -> Result<String, String> {
+    // Empty file case
+    if total_size == 0 {
+        let resp = call_with_retry(|| {
+            upload_agent
+                .put(upload_url)
+                .set("Content-Type", "application/octet-stream")
+                .set("Content-Length", "0")
+                .send_bytes(&[])
+        })
+        .map_err(format_ureq_err)?;
+        let status = resp.status();
+        if status == 200 || status == 201 {
+            return parse_upload_completed_id(resp, name);
+        }
+        return Err(format!(
+            "Неожиданный ответ Google Drive при загрузке «{name}» (HTTP {status})"
+        ));
+    }
+
+    // Stream file in chunks (4 MiB in production, multiple of 256 KiB)
+    let mut buf = vec![0u8; chunk_size.max(1)];
+    let mut offset: u64 = 0;
+
+    while offset < total_size {
+        let max_chunk = (buf.len() as u64).min(total_size - offset) as usize;
+        let mut filled = 0usize;
+        while filled < max_chunk {
+            let n = reader
+                .read(&mut buf[filled..max_chunk])
+                .map_err(|e| format!("Ошибка чтения файла «{name}»: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled == 0 {
+            break;
+        }
+
+        let end = offset + (filled as u64) - 1;
+        let content_range = format!("bytes {offset}-{end}/{total_size}");
+        let chunk = &buf[..filled];
+
+        let mut attempt = 0usize;
+        let delays_ms = [500u64, 1500, 3500];
+        let next_offset: u64 = loop {
+            let res = upload_agent
+                .put(upload_url)
+                .set("Content-Type", "application/octet-stream")
+                .set("Content-Range", &content_range)
+                .send_bytes(chunk);
+            match res {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status == 308 {
+                        // In ureq 2.x, HTTP 308 Resume Incomplete is returned as Ok(resp) with an empty body.
+                        let confirmed_next = resp
+                            .header("Range")
+                            .and_then(parse_resumable_range_next_offset)
+                            .unwrap_or(end + 1);
+                        if confirmed_next <= offset {
+                            return Err(format!(
+                                "Google Drive не подтвердил прогресс загрузки «{name}» (HTTP 308)"
+                            ));
+                        }
+                        break confirmed_next.min(total_size);
+                    }
+                    if status == 200 || status == 201 {
+                        return parse_upload_completed_id(resp, name);
+                    }
+                    return Err(format!(
+                        "Неожиданный ответ Google Drive при загрузке «{name}» (HTTP {status})"
+                    ));
+                }
+                Err(ureq::Error::Status(308, resp)) => {
+                    let confirmed_next = resp
+                        .header("Range")
+                        .and_then(parse_resumable_range_next_offset)
+                        .unwrap_or(end + 1);
+                    if confirmed_next <= offset {
+                        return Err(format!(
+                            "Google Drive не подтвердил прогресс загрузки «{name}» (HTTP 308)"
+                        ));
+                    }
+                    break confirmed_next.min(total_size);
+                }
+                Err(ureq::Error::Status(code, _))
+                    if matches!(code, 429 | 500 | 502 | 503 | 504) && attempt < delays_ms.len() =>
+                {
+                    thread::sleep(Duration::from_millis(delays_ms[attempt]));
+                    attempt += 1;
+                }
+                Err(e) => return Err(format_ureq_err(e)),
+            }
+        };
+
+        let expected_next = offset + (filled as u64);
+        if next_offset != expected_next {
+            reader
+                .seek(SeekFrom::Start(next_offset))
+                .map_err(|e| format!("Ошибка позиционирования в файле «{name}»: {e}"))?;
+        }
+        offset = next_offset;
+    }
+
+    Err("Неожиданное завершение загрузки файла на Google Drive".into())
+}
+
 /// Streams a local file to Google Drive via Resumable Upload (`uploadType=resumable`),
 /// avoiding 2x RAM buffering and lifting the 5 MB multipart limit.
 fn upload_single_file(
@@ -912,74 +1063,16 @@ fn upload_single_file(
         .ok_or_else(|| "Google Drive не вернул URL загрузки (Location)".to_string())?
         .to_string();
 
-    // Empty file case
-    if total_size == 0 {
-        let resp = call_with_retry(|| {
-            agent
-                .put(&upload_url)
-                .set("Content-Type", "application/octet-stream")
-                .set("Content-Length", "0")
-                .send_bytes(&[])
-        })
-        .map_err(format_ureq_err)?;
-        let v: Value = resp.into_json().map_err(|e| e.to_string())?;
-        return Ok(v["id"].as_str().unwrap_or("").to_string());
-    }
-
-    // Step 2: Stream file in 4 MiB chunks
-    let mut buf = vec![0u8; RESUMABLE_CHUNK_SIZE];
-    let mut offset: u64 = 0;
-
-    while offset < total_size {
-        let mut filled = 0usize;
-        while filled < buf.len() {
-            let n = file
-                .read(&mut buf[filled..])
-                .map_err(|e| format!("Ошибка чтения файла «{name}»: {e}"))?;
-            if n == 0 {
-                break;
-            }
-            filled += n;
-        }
-        if filled == 0 {
-            break;
-        }
-
-        let end = offset + (filled as u64) - 1;
-        let content_range = format!("bytes {offset}-{end}/{total_size}");
-        let chunk = &buf[..filled];
-
-        let mut attempt = 0usize;
-        let delays_ms = [500u64, 1500, 3500];
-        loop {
-            let res = agent
-                .put(&upload_url)
-                .set("Content-Type", "application/octet-stream")
-                .set("Content-Range", &content_range)
-                .send_bytes(chunk);
-            match res {
-                Ok(resp) => {
-                    let v: Value = resp.into_json().map_err(|e| e.to_string())?;
-                    return Ok(v["id"].as_str().unwrap_or("").to_string());
-                }
-                Err(ureq::Error::Status(308, _)) => {
-                    // Chunk accepted, continue with next chunk
-                    break;
-                }
-                Err(ureq::Error::Status(code, _))
-                    if (code == 429 || code == 503) && attempt < delays_ms.len() =>
-                {
-                    thread::sleep(Duration::from_millis(delays_ms[attempt]));
-                    attempt += 1;
-                }
-                Err(e) => return Err(format_ureq_err(e)),
-            }
-        }
-
-        offset += filled as u64;
-    }
-
-    Err("Неожиданное завершение загрузки файла на Google Drive".into())
+    // Step 2: Stream file in 4 MiB chunks with HTTP 308 Resume Incomplete handling
+    let upload_agent = build_upload_agent();
+    upload_reader_to_resumable_url(
+        &upload_agent,
+        &upload_url,
+        &mut file,
+        total_size,
+        RESUMABLE_CHUNK_SIZE,
+        &name,
+    )
 }
 
 fn upload_dir_recursive(
@@ -1313,5 +1406,117 @@ mod tests {
             pkce_challenge_s256(verifier),
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
         );
+    }
+
+    #[test]
+    fn test_parse_resumable_range_next_offset() {
+        assert_eq!(
+            parse_resumable_range_next_offset("bytes=0-4194303"),
+            Some(4_194_304)
+        );
+        assert_eq!(parse_resumable_range_next_offset("BYTES=0-0"), Some(1));
+        assert_eq!(parse_resumable_range_next_offset("bytes=0-99"), Some(100));
+        assert_eq!(parse_resumable_range_next_offset("items=0-99"), None);
+        assert_eq!(parse_resumable_range_next_offset(""), None);
+    }
+
+    #[test]
+    fn test_resumable_upload_handles_http_308_and_partial_range() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let mut received = vec![0u8; 10];
+            let mut steps = 0usize;
+
+            for (expected_range, resp_status, resp_headers, resp_body, accept_len) in [
+                (
+                    "bytes 0-3/10",
+                    "308 Resume Incomplete",
+                    "Range: bytes=0-3\r\n",
+                    "",
+                    4usize,
+                ),
+                (
+                    "bytes 4-7/10",
+                    "308 Resume Incomplete",
+                    "Range: bytes=0-5\r\n",
+                    "",
+                    2usize,
+                ),
+                (
+                    "bytes 6-9/10",
+                    "200 OK",
+                    "Content-Type: application/json\r\n",
+                    "{\"id\":\"file_308_ok\"}",
+                    4usize,
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 1024];
+                let header_end = loop {
+                    let n = stream.read(&mut tmp).unwrap();
+                    assert!(n > 0, "unexpected EOF reading headers");
+                    raw.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+
+                let head_str = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                let mut content_len = 0usize;
+                let mut content_range = String::new();
+                for line in head_str.lines().skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("Content-Length") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        } else if k.trim().eq_ignore_ascii_case("Content-Range") {
+                            content_range = v.trim().to_string();
+                        }
+                    }
+                }
+                assert_eq!(content_range, expected_range);
+
+                let mut body = raw[header_end..].to_vec();
+                while body.len() < content_len {
+                    let n = stream.read(&mut tmp).unwrap();
+                    assert!(n > 0, "unexpected EOF reading body");
+                    body.extend_from_slice(&tmp[..n]);
+                }
+                body.truncate(content_len);
+
+                let start_offset: usize = expected_range
+                    .strip_prefix("bytes ")
+                    .unwrap()
+                    .split('-')
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                received[start_offset..start_offset + accept_len]
+                    .copy_from_slice(&body[..accept_len]);
+
+                let reply = format!(
+                    "HTTP/1.1 {resp_status}\r\n{resp_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                steps += 1;
+            }
+            assert_eq!(steps, 3);
+            received
+        });
+
+        let payload = b"0123456789".to_vec();
+        let mut cursor = io::Cursor::new(payload.clone());
+        let upload_agent = build_upload_agent();
+        let url = format!("http://{addr}/upload");
+        let file_id =
+            upload_reader_to_resumable_url(&upload_agent, &url, &mut cursor, 10, 4, "sample.bin")
+                .expect("resumable upload should succeed across HTTP 308 chunks");
+        assert_eq!(file_id, "file_308_ok");
+        assert_eq!(server.join().unwrap(), payload);
     }
 }

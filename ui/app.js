@@ -437,10 +437,10 @@
     defaultFmStatus: { is_default: false, registered_command: null, current_exe: '', needs_path_update: false },
 
     // GitHub Releases Auto-Updater live state
-    appVersion: '1.3.1',
+    appVersion: '1.3.2',
     updater: {
       status: 'idle',
-      current_version: '1.3.1',
+      current_version: '1.3.2',
       latest_version: null,
       release_notes: '',
       release_url: 'https://github.com/GXUser7/Rika/releases',
@@ -3891,7 +3891,7 @@
     const cfg = state.config;
     const u = state.updater || {};
     const status = u.status || 'idle';
-    const curVer = u.current_version || state.appVersion || '1.3.1';
+    const curVer = u.current_version || state.appVersion || '1.3.2';
     const latVer = u.latest_version || '';
     const pct = Math.max(0, Math.min(100, Math.round(Number(u.percent) || 0)));
 
