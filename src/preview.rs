@@ -10,12 +10,42 @@ pub struct FilePreview {
     pub path: String,
     pub name: String,
     pub ext: String,
-    pub mode: String, // "text" | "image" | "binary"
+    pub mode: String, // "text" | "image" | "video" | "binary"
     pub size: u64,
     pub encoding: String,
     pub lines: usize,
     pub truncated: bool,
     pub content: String,
+}
+
+fn looks_like_mpeg_ts(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 564];
+    let mut total = 0usize;
+    while total < buf.len() {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(_) => return false,
+        }
+    }
+    if total == 0 {
+        return false;
+    }
+    let slice = &buf[..total];
+    // Real MPEG-TS streams carry NUL bytes or periodic 0x47 sync bytes (188-byte TS / 192-byte BDAV)
+    if slice.contains(&0) {
+        return true;
+    }
+    if total >= 189 && slice[0] == 0x47 && slice[188] == 0x47 {
+        return true;
+    }
+    if total >= 197 && slice[4] == 0x47 && slice[196] == 0x47 {
+        return true;
+    }
+    false
 }
 
 pub fn read_file_preview(path_str: &str) -> Result<FilePreview, String> {
@@ -43,6 +73,25 @@ pub fn read_file_preview(path_str: &str) -> Result<FilePreview, String> {
             mode: "image".to_string(),
             size,
             encoding: "IMAGE".to_string(),
+            lines: 0,
+            truncated: false,
+            content: String::new(),
+        });
+    }
+
+    let is_video = if ext == "ts" {
+        looks_like_mpeg_ts(path)
+    } else {
+        crate::video_thumb::is_video_extension(&ext)
+    };
+    if is_video {
+        return Ok(FilePreview {
+            path: path_str.to_string(),
+            name,
+            ext,
+            mode: "video".to_string(),
+            size,
+            encoding: "VIDEO".to_string(),
             lines: 0,
             truncated: false,
             content: String::new(),
@@ -115,4 +164,72 @@ pub fn read_file_preview(path_str: &str) -> Result<FilePreview, String> {
         truncated,
         content,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_video_preview_returns_immediately_without_reading_content() {
+        let base = std::env::temp_dir().join(format!("rika_preview_video_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        for filename in ["movie.mp4", "CLIP.MKV", "demo.webm", "cam.m2ts", "old.vob"] {
+            let p = base.join(filename);
+            // Write binary payload with NUL bytes to prove it returns "video", never "binary"
+            let payload = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom";
+            std::fs::write(&p, payload).unwrap();
+
+            let prev = read_file_preview(&p.to_string_lossy()).expect("video preview should succeed");
+            assert_eq!(prev.mode, "video", "expected video mode for {filename}");
+            assert_eq!(prev.encoding, "VIDEO");
+            assert_eq!(prev.name, filename);
+            assert_eq!(prev.size, payload.len() as u64);
+            assert_eq!(prev.lines, 0);
+            assert!(!prev.truncated);
+            assert!(prev.content.is_empty());
+        }
+
+        // Plain text file still returns text preview
+        let txt = base.join("notes.txt");
+        std::fs::write(&txt, "hello\nworld").unwrap();
+        let txt_prev = read_file_preview(&txt.to_string_lossy()).unwrap();
+        assert_eq!(txt_prev.mode, "text");
+        assert_eq!(txt_prev.lines, 2);
+
+        // TypeScript `.ts` / `.d.ts` source files MUST stay text preview (NOT misclassified as video)
+        for (ts_name, ts_body) in [
+            ("app.ts", "export const greeting: string = 'hello';\nconsole.log(greeting);\n"),
+            ("types.d.ts", "export interface Item { id: number; name: string; }\n"),
+        ] {
+            let ts_path = base.join(ts_name);
+            std::fs::write(&ts_path, ts_body).unwrap();
+            let ts_prev = read_file_preview(&ts_path.to_string_lossy()).unwrap();
+            assert_eq!(ts_prev.mode, "text", "TypeScript file {ts_name} should stay text");
+            assert_eq!(ts_prev.encoding, "UTF-8");
+            assert!(ts_prev.content.contains("export "));
+        }
+
+        // Real MPEG-TS `.ts` binary stream (0x47 sync bytes at 0 and 188) MUST return mode: "video"
+        let mut mpeg_ts = vec![0xFFu8; 376];
+        mpeg_ts[0] = 0x47;
+        mpeg_ts[188] = 0x47;
+        let mpeg_path = base.join("broadcast.ts");
+        std::fs::write(&mpeg_path, &mpeg_ts).unwrap();
+        let mpeg_prev = read_file_preview(&mpeg_path.to_string_lossy()).unwrap();
+        assert_eq!(mpeg_prev.mode, "video");
+        assert_eq!(mpeg_prev.encoding, "VIDEO");
+        assert!(mpeg_prev.content.is_empty());
+
+        // MPEG-TS with NUL bytes also returns mode: "video"
+        let mpeg_nul_path = base.join("stream_nul.ts");
+        std::fs::write(&mpeg_nul_path, b"\x47\x40\x00\x10\x00\x00\xb0\x0d").unwrap();
+        let mpeg_nul_prev = read_file_preview(&mpeg_nul_path.to_string_lossy()).unwrap();
+        assert_eq!(mpeg_nul_prev.mode, "video");
+        assert_eq!(mpeg_nul_prev.encoding, "VIDEO");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

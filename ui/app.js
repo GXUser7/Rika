@@ -437,10 +437,10 @@
     defaultFmStatus: { is_default: false, registered_command: null, current_exe: '', needs_path_update: false },
 
     // GitHub Releases Auto-Updater live state
-    appVersion: '1.3.2',
+    appVersion: '1.4.0',
     updater: {
       status: 'idle',
-      current_version: '1.3.2',
+      current_version: '1.4.0',
       latest_version: null,
       release_notes: '',
       release_url: 'https://github.com/GXUser7/Rika/releases',
@@ -499,7 +499,9 @@
     renamingPath: null,
     sortMenuOpen: false,
     collapsedGroups: new Set(),
-    bgCacheBust: 1
+    bgCacheBust: 1,
+    typeAheadBuf: '',
+    typeAheadTimer: null
   };
 
   let refreshActiveDragVisuals = null;
@@ -518,9 +520,14 @@
     baseNameOf: (p, t) => baseNameOf(p, t),
     onSwitchTab: (tabId) => {
       if (state.activeTabId === tabId) return;
+      saveTabScroll(activeTab());
+      resetTypeAhead();
       state.activeTabId = tabId;
       state.selected.clear();
-      return refreshCurrentDir(false);
+      const switchedTab = activeTab();
+      return refreshCurrentDir(false).then(() => {
+        if (switchedTab) restoreTabScroll(switchedTab, switchedTab.path);
+      });
     },
     onNavigateTo: (p, label) => navigateTo(p, true, label || null),
     onGoBack: () => { if (isInSettings()) exitSettingsToFiles(); else goBack(); },
@@ -648,8 +655,72 @@
       path,
       history: [path],
       historyIdx: 0,
-      gdriveCrumbs: [{ id: 'root', name: 'Google Диск' }]
+      gdriveCrumbs: [{ id: 'root', name: 'Google Диск' }],
+      scrollMap: new Map(),
+      lastChildPath: null
     };
+  }
+  function scrollKeyOf(p) {
+    if (!p) return '';
+    if (p === '__PC__' || p === '__TRASH__' || p === '__SETTINGS__' || isGDrivePath(p)) return p;
+    return normPath(p).toLowerCase();
+  }
+  function saveTabScroll(tab, pathOverride = null) {
+    if (!tab || state.loadingDir) return;
+    const p = pathOverride || tab.path;
+    if (!p || p === '__SETTINGS__') return;
+    const vp = document.getElementById('fileViewport');
+    if (!vp) return;
+    if (!(tab.scrollMap instanceof Map)) tab.scrollMap = new Map();
+    const k = scrollKeyOf(p);
+    tab.scrollMap.delete(k);
+    tab.scrollMap.set(k, vp.scrollTop);
+    if (tab.scrollMap.size > 300) {
+      const oldest = tab.scrollMap.keys().next().value;
+      if (oldest !== undefined) tab.scrollMap.delete(oldest);
+    }
+  }
+  function restoreTabScroll(tab, targetPath, fromChildPath = null) {
+    if (!tab) return;
+    if (activeTab()?.id !== tab.id || !pathEq(currentPath(), targetPath)) return;
+    const vp = document.getElementById('fileViewport');
+    if (!vp) return;
+    const k = scrollKeyOf(targetPath);
+    if (tab.scrollMap instanceof Map && tab.scrollMap.has(k)) {
+      const saved = tab.scrollMap.get(k);
+      const maxScroll = Math.max(0, vp.scrollHeight - vp.clientHeight);
+      vp.scrollTop = Math.max(0, Math.min(saved, maxScroll));
+      return;
+    }
+    if (fromChildPath) {
+      let targetNode = null;
+      for (const node of vp.querySelectorAll('[data-entry-path]')) {
+        if (pathEq(node.dataset.entryPath, fromChildPath)) {
+          targetNode = node;
+          break;
+        }
+      }
+      if (!targetNode && targetPath === '__PC__') {
+        for (const node of vp.querySelectorAll('[data-drive-open]')) {
+          if (pathEq(node.dataset.driveOpen, fromChildPath)) {
+            targetNode = node;
+            break;
+          }
+        }
+      }
+      if (targetNode) {
+        targetNode.scrollIntoView({ block: 'center' });
+        return;
+      }
+    }
+    vp.scrollTop = 0;
+  }
+  function resetTypeAhead() {
+    if (state.typeAheadTimer) {
+      clearTimeout(state.typeAheadTimer);
+      state.typeAheadTimer = null;
+    }
+    state.typeAheadBuf = '';
   }
   function activeTab() {
     return state.tabs.find(t => t.id === state.activeTabId) || state.tabs[0];
@@ -764,6 +835,64 @@
   const EMBEDDED_ICON_EXTS = new Set(['exe', 'ico', 'lnk', 'url', 'scr']);
   const embeddedIconStatus = new Map(); // url -> 'hit' | 'miss'
 
+  const VIDEO_THUMB_EXTS = new Set([
+    'mp4', 'mkv', 'webm', 'mov', 'avi', 'wmv', 'm4v', 'flv',
+    'm2ts', '3gp', 'ogv', 'mpg', 'mpeg', 'asf', 'vob'
+  ]);
+  const videoThumbStatus = new Map(); // url -> 'hit' | 'miss'
+
+  const ARCHIVE_EXTS = new Set(['zip', '7z', 'rar', 'tar', 'gz', 'tgz', 'xz', 'bz2', 'iso', 'cab']);
+
+  // Windows Explorer natural sorting: numbers (2 < 10) -> Latin (A-Z) -> Cyrillic (А-Я, with е/ё/ж in proper order)
+  const FILE_NAME_COLLATOR = new Intl.Collator('en', { numeric: true, sensitivity: 'accent' });
+  function compareFileNames(a, b) {
+    const sa = String(a ?? '');
+    const sb = String(b ?? '');
+    const cmp = FILE_NAME_COLLATOR.compare(sa, sb);
+    if (cmp !== 0) return cmp;
+    return sa < sb ? -1 : (sa > sb ? 1 : 0);
+  }
+
+  function entryExtOf(item) {
+    if (!item) return '';
+    let ext = String(item.ext || '').trim().replace(/^\.+/, '').toLowerCase();
+    if (!ext && typeof item.name === 'string') {
+      const dot = item.name.lastIndexOf('.');
+      if (dot > 0 && dot < item.name.length - 1) ext = item.name.slice(dot + 1).toLowerCase();
+    }
+    return ext;
+  }
+
+  function isArchiveEntry(entry) {
+    if (!entry || entry.is_dir) return false;
+    return ARCHIVE_EXTS.has(entryExtOf(entry));
+  }
+
+  function isVideoThumbEntry(item) {
+    if (!item || item.is_dir || !item.path) return false;
+    if (isGDrivePath(item.path) || isTrashPath(item.path)) return false;
+    if (item.kind === 'video') return true;
+    return VIDEO_THUMB_EXTS.has(entryExtOf(item));
+  }
+
+  function videoThumbUrl(path, size = 256, version = 0) {
+    const v = version ? `&v=${version}` : '';
+    return `/video-thumb?path=${encodeURIComponent(path)}&size=${size}${v}`;
+  }
+
+  function renderVideoThumbInner(item, ic, size = 256) {
+    const url = videoThumbUrl(item.path, size, item.modified_ms || 0);
+    if (videoThumbStatus.get(url) === 'miss') {
+      return { extraCls: '', html: ic.svg };
+    }
+    const isHit = videoThumbStatus.get(url) === 'hit';
+    const imgHtml = `<img class="video-thumb-img" src="${url}" data-vthumb-key="${escapeHtml(url)}" loading="lazy" decoding="async" draggable="false" alt="">`;
+    return {
+      extraCls: isHit ? ' has-video-thumb' : '',
+      html: `${ic.svg}${imgHtml}`
+    };
+  }
+
   function embeddedIconUrl(item, size = 32) {
     if (!item || item.is_dir || !item.path) return null;
     if (isGDrivePath(item.path) || isTrashPath(item.path)) return null;
@@ -794,30 +923,53 @@
     return `<div class="f-icon-box ${ic.cls}${r.extraCls}"${st}>${r.html}</div>`;
   }
 
-  // Global CSP-safe capture listeners for lazy embedded file icons (.exe/.ico/.lnk/.url/.scr)
+  // Global CSP-safe capture listeners for lazy embedded file icons & static video thumbnails
   document.addEventListener('load', (e) => {
     const img = e.target;
-    if (!(img instanceof HTMLImageElement) || !img.classList.contains('file-real-ico')) return;
-    if (img.naturalWidth > 0) {
-      const k = img.dataset.icoKey;
-      if (k) {
-        if (embeddedIconStatus.size > 1000) embeddedIconStatus.clear();
-        embeddedIconStatus.set(k, 'hit');
+    if (!(img instanceof HTMLImageElement)) return;
+    if (img.classList.contains('file-real-ico')) {
+      if (img.naturalWidth > 0) {
+        const k = img.dataset.icoKey;
+        if (k) {
+          if (embeddedIconStatus.size > 1000) embeddedIconStatus.clear();
+          embeddedIconStatus.set(k, 'hit');
+        }
+        img.parentElement?.classList.add('has-real-ico');
       }
-      img.parentElement?.classList.add('has-real-ico');
+    } else if (img.classList.contains('video-thumb-img')) {
+      if (img.naturalWidth > 0) {
+        const k = img.dataset.vthumbKey;
+        if (k) {
+          if (videoThumbStatus.size > 1000) videoThumbStatus.clear();
+          videoThumbStatus.set(k, 'hit');
+        }
+        img.parentElement?.classList.add('has-video-thumb');
+      }
     }
   }, true);
 
   document.addEventListener('error', (e) => {
     const img = e.target;
-    if (!(img instanceof HTMLImageElement) || !img.classList.contains('file-real-ico')) return;
-    const k = img.dataset.icoKey;
-    if (k) {
-      if (embeddedIconStatus.size > 1000) embeddedIconStatus.clear();
-      embeddedIconStatus.set(k, 'miss');
+    if (!(img instanceof HTMLImageElement)) return;
+    if (img.classList.contains('file-real-ico')) {
+      const k = img.dataset.icoKey;
+      if (k) {
+        if (embeddedIconStatus.size > 1000) embeddedIconStatus.clear();
+        embeddedIconStatus.set(k, 'miss');
+      }
+      img.parentElement?.classList.remove('has-real-ico');
+      img.remove();
+    } else if (img.classList.contains('video-thumb-img')) {
+      const k = img.dataset.vthumbKey;
+      if (k) {
+        if (videoThumbStatus.size > 1000) videoThumbStatus.clear();
+        videoThumbStatus.set(k, 'miss');
+      }
+      img.parentElement?.classList.remove('has-video-thumb');
+      img.remove();
+    } else if (img.classList.contains('preview-video-thumb')) {
+      img.dataset.thumbFailed = '1';
     }
-    img.parentElement?.classList.remove('has-real-ico');
-    img.remove();
   }, true);
 
   function isCloudHidden(cloud) {
@@ -1190,6 +1342,7 @@
 
   let propsModalReqSeq = 0;
   function openModal(html) {
+    resetTypeAhead();
     const bd = document.getElementById('modalBackdrop');
     bd.innerHTML = html;
     bd.classList.add('open');
@@ -1204,6 +1357,8 @@
      NAVIGATION, TABS, PER-FOLDER VIEWS & DIRECTORY LOADING
      ===================================================================== */
   function openSettingsTab(section = null) {
+    saveTabScroll(activeTab());
+    resetTypeAhead();
     if (section) state.settingsSection = section;
     const existing = state.tabs.find(t => t.path === '__SETTINGS__');
     if (existing) {
@@ -1220,10 +1375,11 @@
   }
 
   function exitSettingsToFiles() {
+    resetTypeAhead();
     const other = state.tabs.find(t => t.path !== '__SETTINGS__');
     if (other) {
       state.activeTabId = other.id;
-      refreshCurrentDir(false);
+      refreshCurrentDir(false).then(() => restoreTabScroll(other, other.path));
       return;
     }
     const curTab = activeTab();
@@ -1267,13 +1423,22 @@
     };
   }
 
-  async function navigateTo(targetPath, recordHistory = true, gdriveFolderName = null) {
+  async function navigateTo(targetPath, recordHistory = true, gdriveFolderName = null, navOpts = null) {
     if (targetPath === '__SETTINGS__') {
       openSettingsTab();
       return;
     }
 
+    const restoreScroll = Boolean(navOpts?.restoreScroll);
+    const fromChildPath = navOpts?.fromChildPath || null;
+    resetTypeAhead();
+
     const next = (targetPath === '__PC__' || targetPath === '__TRASH__' || isGDrivePath(targetPath)) ? targetPath : normPath(targetPath);
+
+    const outgoingTab = activeTab();
+    if (outgoingTab && outgoingTab.path !== '__SETTINGS__') {
+      saveTabScroll(outgoingTab, outgoingTab.path);
+    }
 
     if (state.config.one_tab_per_folder) {
       const dup = state.tabs.find(t => t.id !== state.activeTabId && pathEq(t.path, next));
@@ -1281,6 +1446,7 @@
         state.activeTabId = dup.id;
         applyFolderViewPref(dup.path);
         await refreshCurrentDir(false);
+        restoreTabScroll(dup, dup.path, null);
         return;
       }
     }
@@ -1297,6 +1463,12 @@
         exitedFromSettingsOnlyTab = true;
       }
     }
+
+    const prevPath = tab.path;
+    if (prevPath && prevPath !== '__SETTINGS__' && tab !== outgoingTab) {
+      saveTabScroll(tab, prevPath);
+    }
+    tab.lastChildPath = fromChildPath || (prevPath && prevPath !== '__SETTINGS__' ? prevPath : null);
 
     if (isGDrivePath(next)) {
       const fid = gdriveFolderIdOf(next);
@@ -1348,10 +1520,21 @@
       persistConfig();
     }
 
-    const vp = document.getElementById('fileViewport');
-    if (vp) vp.scrollTop = 0;
+    if (!restoreScroll) {
+      const vp = document.getElementById('fileViewport');
+      if (vp) vp.scrollTop = 0;
+    }
 
     await refreshCurrentDir(false);
+
+    if (activeTab()?.id === tab.id && pathEq(currentPath(), next)) {
+      if (restoreScroll) {
+        restoreTabScroll(tab, next, fromChildPath);
+      } else {
+        const vpAfter = document.getElementById('fileViewport');
+        if (vpAfter) vpAfter.scrollTop = 0;
+      }
+    }
   }
 
   async function refreshNetworkAndCloud() {
@@ -1562,9 +1745,12 @@
   function goBack() {
     const tab = activeTab();
     if (!tab || tab.path === '__SETTINGS__') return;
+    const prevPath = tab.path;
     if (tab.historyIdx > 0) {
       tab.historyIdx--;
-      navigateTo(tab.history[tab.historyIdx], false);
+      const target = tab.history[tab.historyIdx];
+      const fromChild = isSameOrDescendantPath(prevPath, target) && !pathEq(prevPath, target) ? prevPath : null;
+      navigateTo(target, false, null, { restoreScroll: true, fromChildPath: fromChild });
     } else {
       goUp();
     }
@@ -1575,22 +1761,20 @@
     if (!tab || tab.path === '__SETTINGS__') return;
     if (tab.historyIdx < tab.history.length - 1) {
       tab.historyIdx++;
-      navigateTo(tab.history[tab.historyIdx], false);
+      navigateTo(tab.history[tab.historyIdx], false, null, { restoreScroll: true });
     }
   }
 
   function goUp() {
     const p = currentPath();
     if (p === '__PC__' || p === '__SETTINGS__') return;
-    if (state.listing && state.listing.parent) {
-      navigateTo(state.listing.parent);
-    } else {
-      navigateTo('__PC__');
-    }
+    const target = (state.listing && state.listing.parent) ? state.listing.parent : '__PC__';
+    navigateTo(target, true, null, { restoreScroll: true, fromChildPath: p });
   }
 
-  function openInNewTab(pathOverride) {
-    if (state.tabs.length >= 10) { showToast('Открыто максимум вкладок (10)'); return; }
+  function openInNewTab(pathOverride, gdriveFolderName = null) {
+    saveTabScroll(activeTab());
+    resetTypeAhead();
     let target = pathOverride;
     if (!target) {
       const m = state.config.ctrl_t_mode;
@@ -1598,16 +1782,27 @@
       else if (m === 'current' && currentPath() !== '__SETTINGS__') target = currentPath();
       else target = '__PC__';
     }
+    if (state.config.one_tab_per_folder) {
+      const dup = state.tabs.find(t => pathEq(t.path, target));
+      if (dup) {
+        state.activeTabId = dup.id;
+        applyFolderViewPref(dup.path);
+        refreshCurrentDir(false).then(() => restoreTabScroll(dup, dup.path));
+        return;
+      }
+    }
+    if (state.tabs.length >= 10) { showToast('Открыто максимум вкладок (10)'); return; }
     const nt = makeTab('t' + Date.now() + Math.random().toString(36).slice(2, 6), target);
     if (isGDrivePath(target)) {
       nt.gdriveCrumbs = activeGDriveCrumbs().map(c => ({ ...c }));
     }
     state.tabs.push(nt);
     state.activeTabId = nt.id;
-    navigateTo(target, false);
+    navigateTo(target, false, gdriveFolderName);
   }
 
   function closeTab(tabId) {
+    resetTypeAhead();
     if (state.tabs.length <= 1) {
       if (state.config.last_tab_action === 'close') {
         rika('win_close');
@@ -1624,8 +1819,11 @@
     }
     state.tabs = state.tabs.filter(t => t.id !== tabId);
     if (state.activeTabId === tabId) {
-      state.activeTabId = state.tabs[state.tabs.length - 1].id;
-      refreshCurrentDir(false);
+      const nextTab = state.tabs[state.tabs.length - 1];
+      state.activeTabId = nextTab.id;
+      refreshCurrentDir(false).then(() => {
+        if (nextTab) restoreTabScroll(nextTab, nextTab.path);
+      });
     } else {
       renderTitlebar();
       bindEvents();
@@ -2232,6 +2430,42 @@
     }
   }
 
+  async function doExtractMany(archivePaths, intoSubfolder) {
+    const list = (archivePaths || []).filter(Boolean);
+    if (!list.length) return;
+    if (list.length === 1) {
+      await doExtract(list[0], intoSubfolder);
+      return;
+    }
+    const localList = list.filter(p => !isGDrivePath(p));
+    if (!localList.length) {
+      showToast('Сначала скачайте архивы на компьютер');
+      return;
+    }
+    let okCount = 0;
+    const failed = [];
+    showToast(`Распаковка архивов: ${localList.length}…`);
+    for (let i = 0; i < localList.length; i++) {
+      const ap = localList[i];
+      try {
+        await rika('extract_archive', { path: ap, into_subfolder: intoSubfolder });
+        okCount++;
+      } catch (err) {
+        failed.push({ name: baseNameOf(ap), error: err?.message || 'Ошибка распаковки' });
+      }
+    }
+    if (okCount > 0) {
+      await refreshCurrentDir(true);
+    }
+    if (failed.length === 0) {
+      showToast(`Распаковано архивов: ${okCount}`);
+    } else if (okCount > 0) {
+      showToast(`Распаковано: ${okCount}, ошибок: ${failed.length} (${failed[0].name}: ${failed[0].error})`, 4800);
+    } else {
+      showToast(`Ошибка распаковки (${failed[0].name}): ${failed[0].error}`, 4800);
+    }
+  }
+
   async function doMoveToNewFolder(pathsOverride) {
     const parent = currentPath();
     if (parent === '__PC__' || parent === '__SETTINGS__' || isGDrivePath(parent)) return;
@@ -2308,6 +2542,7 @@
 
   function startRename() {
     if (state.selected.size !== 1) return;
+    resetTypeAhead();
     state.renamingPath = [...state.selected][0];
     render();
     const inp = document.querySelector('.rename-input');
@@ -3385,7 +3620,16 @@
 
     if (entry) {
       const isFolder = entry.is_dir;
-      const isArchive = !isFolder && ['zip', '7z', 'rar', 'tar', 'gz', 'tgz', 'xz', 'bz2', 'iso', 'cab'].includes(entry.ext);
+      const isArchive = isArchiveEntry(entry);
+      const visibleNow = getVisibleEntries();
+      const selPathsNow = [...state.selected];
+      const activePathsNow = selPathsNow.length ? selPathsNow : [entry.path];
+      const activeEntriesNow = visibleNow.filter(e => activePathsNow.includes(e.path));
+      const effectiveEntries = activeEntriesNow.length ? activeEntriesNow : [entry];
+      const selectedArchives = effectiveEntries.filter(isArchiveEntry);
+      const allSelectedAreArchives = effectiveEntries.length > 0 && selectedArchives.length === effectiveEntries.length;
+      const showExtractRow = allSelectedAreArchives || (isArchive && selectedArchives.length >= 1);
+      const extractCount = selectedArchives.length || (isArchive ? 1 : 0);
       const fav = isFolder && isPinned(entry.path);
       const runnableAdmin = !isFolder && canRunAsAdmin(entry);
 
@@ -3411,10 +3655,10 @@
           </div>
         </div>` : '';
 
-      const archiveRow = isArchive ? `
+      const archiveRow = showExtractRow ? `
         <div class="ctx-inline-row">
           ${ICONS.archive}
-          <span class="ctx-inline-label">Распаковать</span>
+          <span class="ctx-inline-label">${extractCount > 1 ? `Распаковать (${extractCount})` : 'Распаковать'}</span>
           <div class="ctx-mini-pills">
             <button class="ctx-mpill sl" data-ctx="extract-here">Сюда</button>
             <button class="ctx-mpill sl" data-ctx="extract-sub">В папку</button>
@@ -3633,8 +3877,13 @@
         else if (a === 'arc-zip') doCompress('zip', activePaths);
         else if (a === 'arc-7z') doCompress('7z', activePaths);
         else if (a === 'arc-rar') doCompress('rar', activePaths);
-        else if (a === 'extract-here') doExtract(entry.path, false);
-        else if (a === 'extract-sub') doExtract(entry.path, true);
+        else if (a === 'extract-here' || a === 'extract-sub') {
+          const intoSubfolder = a === 'extract-sub';
+          const archiveTargets = entries.filter(e => activePaths.includes(e.path) && isArchiveEntry(e)).map(e => e.path);
+          const targets = archiveTargets.length ? archiveTargets : (isArchiveEntry(entry) ? [entry.path] : []);
+          if (targets.length > 1) doExtractMany(targets, intoSubfolder);
+          else if (targets.length === 1) doExtract(targets[0], intoSubfolder);
+        }
         else if (a === 'move-new') doMoveToNewFolder(activePaths);
         else if (a === 'shelf') addToShelf(entries.filter(e => activePaths.includes(e.path)));
         else if (a === 'copy-path') { rika('clipboard_set_text', { text: entry.path }); showToast('Путь скопирован'); }
@@ -3711,10 +3960,10 @@
       if (fp === 'before' && a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
       if (fp === 'after' && a.is_dir !== b.is_dir) return a.is_dir ? 1 : -1;
       let cmp = 0;
-      if (by === 'name') cmp = a.name.localeCompare(b.name, 'ru', { numeric: true });
-      else if (by === 'size') cmp = a.size - b.size;
-      else if (by === 'type') cmp = (a.is_dir ? '0' : a.ext || 'z').localeCompare(b.is_dir ? '0' : b.ext || 'z', 'ru');
-      else cmp = a.modified_ms - b.modified_ms;
+      if (by === 'name') cmp = compareFileNames(a.name, b.name);
+      else if (by === 'size') cmp = (a.size - b.size) || compareFileNames(a.name, b.name);
+      else if (by === 'type') cmp = compareFileNames(a.is_dir ? '0' : (a.ext || 'z'), b.is_dir ? '0' : (b.ext || 'z')) || compareFileNames(a.name, b.name);
+      else cmp = (a.modified_ms - b.modified_ms) || compareFileNames(a.name, b.name);
       return asc ? cmp : -cmp;
     });
     return list;
@@ -3891,7 +4140,7 @@
     const cfg = state.config;
     const u = state.updater || {};
     const status = u.status || 'idle';
-    const curVer = u.current_version || state.appVersion || '1.3.2';
+    const curVer = u.current_version || state.appVersion || '1.4.0';
     const latVer = u.latest_version || '';
     const pct = Math.max(0, Math.min(100, Math.round(Number(u.percent) || 0)));
 
@@ -4735,6 +4984,7 @@
   }
 
   function openTopSearch(selectAll = false) {
+    resetTypeAhead();
     state.searchOpen = true;
     const box = document.getElementById('topSearchMorph');
     const si = document.getElementById('rikaSearchInput');
@@ -5130,25 +5380,32 @@
               </div>
             </div>
 
-            ${(clouds.length || gd?.connected) ? `
-              <div>
-                <div class="nav-sec-head">
-                  <span class="nav-sec-title">Облако</span>
-                  <button class="nav-plus-btn sl" data-open-connect="gdrive" title="Подключить Google Диск">${ICONS.plus}</button>
-                </div>
-                <div class="nav-list">
-                  ${cloudGdriveRowHtml}
-                  ${clouds.map(c => `
-                    <div class="nav-row sl ${pathEq(c.path, cur) ? 'active' : ''}" data-goto="${escapeHtml(c.path)}" role="button" tabindex="0" title="${escapeHtml(c.path)}">
-                      ${cloudIcon(c.provider)}
-                      <span class="nr-label">${escapeHtml(c.name)}</span>
-                      <button class="unpin-btn" data-hide-cloud="${escapeHtml(c.id)}" data-cloud-prov="${escapeHtml(c.provider)}" title="Убрать с боковой панели">${ICONS.close}</button>
-                    </div>`).join('')}
-                </div>
-              </div>` : ''}
+            <div>
+              <div class="nav-sec-head">
+                <span class="nav-sec-title">Облако</span>
+                <button class="nav-plus-btn sl" data-open-connect="network" title="Подключить сетевой диск или облако">${ICONS.plus}</button>
+              </div>
+              <div class="nav-list">
+                ${cloudGdriveRowHtml}
+                ${clouds.map(c => `
+                  <div class="nav-row sl ${pathEq(c.path, cur) ? 'active' : ''}" data-goto="${escapeHtml(c.path)}" role="button" tabindex="0" title="${escapeHtml(c.path)}">
+                    ${cloudIcon(c.provider)}
+                    <span class="nr-label">${escapeHtml(c.name)}</span>
+                    <button class="unpin-btn" data-hide-cloud="${escapeHtml(c.id)}" data-cloud-prov="${escapeHtml(c.provider)}" title="Убрать с боковой панели">${ICONS.close}</button>
+                  </div>`).join('')}
+                ${(cfg.network_shortcuts || []).map((ns, idx) => `
+                  <div class="nav-row sl ${pathEq(ns.path, cur) ? 'active' : ''}" data-goto="${escapeHtml(ns.path)}" role="button" tabindex="0" title="${escapeHtml(ns.path)}">
+                    ${ICONS.link}
+                    <span class="nr-label">${escapeHtml(ns.name)}</span>
+                    <button class="unpin-btn" data-rm-net-sc="${idx}" title="Удалить ярлык">${ICONS.close}</button>
+                  </div>`).join('')}
+                <button class="nav-row sl" data-open-connect="network" style="opacity:.82;font-size:12px">
+                  ${ICONS.plus} <span class="nr-label">Подключить диск / облако…</span>
+                </button>
+              </div>
+            </div>
 
             ${shelfHtml}
-            ${networkSectionHtml}
 
             <div style="margin-top:auto">
               <div class="nav-sec-head">
@@ -5238,15 +5495,6 @@
                   <span class="nr-label">${escapeHtml(state.userHome.name)}</span>
                 </button>` : ''}
 
-              ${cloudGdriveRowHtml}
-
-              ${clouds.map(c => `
-                <div class="nav-row sl ${pathEq(c.path, cur) ? 'active' : ''}" data-goto="${escapeHtml(c.path)}" role="button" tabindex="0" title="${escapeHtml(c.path)}">
-                  ${cloudIcon(c.provider)}
-                  <span class="nr-label">${escapeHtml(c.name)}</span>
-                  <button class="unpin-btn" data-hide-cloud="${escapeHtml(c.id)}" data-cloud-prov="${escapeHtml(c.provider)}" title="Убрать с боковой панели">${ICONS.close}</button>
-                </div>`).join('')}
-
               ${drives.map(d => {
                 const act = cur !== '__PC__' && !isGDrivePath(cur) && cur.toUpperCase().startsWith(d.letter);
                 const warn = d.used_pct >= 88;
@@ -5262,6 +5510,28 @@
               }).join('')}
             </div>
           </div>
+
+          ${(clouds.length || gd?.connected) ? `
+            <div class="nav-sep"></div>
+
+            <div>
+              <div class="nav-sec-head">
+                <span class="nav-sec-head-label">
+                  ${ICONS.cloud}
+                  <span>Облако</span>
+                </span>
+                <button class="nav-plus-btn sl" data-open-connect="gdrive" title="Подключить Google Диск">${ICONS.plus}</button>
+              </div>
+              <div class="nav-list">
+                ${cloudGdriveRowHtml}
+                ${clouds.map(c => `
+                  <div class="nav-row sl ${pathEq(c.path, cur) ? 'active' : ''}" data-goto="${escapeHtml(c.path)}" role="button" tabindex="0" title="${escapeHtml(c.path)}">
+                    ${cloudIcon(c.provider)}
+                    <span class="nr-label">${escapeHtml(c.name)}</span>
+                    <button class="unpin-btn" data-hide-cloud="${escapeHtml(c.id)}" data-cloud-prov="${escapeHtml(c.provider)}" title="Убрать с боковой панели">${ICONS.close}</button>
+                  </div>`).join('')}
+              </div>
+            </div>` : ''}
 
           <div class="nav-sep"></div>
 
@@ -5570,8 +5840,11 @@
           const ic = iconForEntry(item);
           const sel = state.selected.has(item.path);
           const isCut = state.cutPaths.has(item.path);
-          const useThumb = cfg.show_thumbnails && !isGDrivePath(item.path) && item.kind === 'image' && item.size < 12 * 1024 * 1024;
-          const icoInner = useThumb ? null : renderRealIconInner(item, ic, 64);
+          const useThumb = cfg.show_thumbnails && !isGDrivePath(item.path) && !isTrashPath(item.path) && item.kind === 'image' && item.size < 12 * 1024 * 1024;
+          const useVideoThumb = !useThumb && cfg.show_thumbnails && isVideoThumbEntry(item);
+          const icoInner = useThumb
+            ? null
+            : (useVideoThumb ? renderVideoThumbInner(item, ic, 256) : renderRealIconInner(item, ic, 64));
           const visual = useThumb
             ? `<img src="${localFileUrl(item.path)}" loading="lazy" draggable="false" alt="">`
             : icoInner.html;
@@ -5871,7 +6144,12 @@
     }
 
     if (prev) {
-      const ic = iconForEntry({ is_dir: false, kind: prev.mode === 'image' ? 'image' : 'doc', ext: prev.ext, name: prev.name });
+      const ic = iconForEntry({
+        is_dir: false,
+        kind: prev.mode === 'image' ? 'image' : (prev.mode === 'video' ? 'media' : 'doc'),
+        ext: prev.ext,
+        name: prev.name
+      });
       return `
         <aside class="right-pane" id="rightPane">
           <div class="preview-head">
@@ -5890,6 +6168,12 @@
           ${prev.mode === 'image' ? `
             <div class="preview-folder-box">
               <div class="preview-img-box"><img src="${localFileUrl(prev.path)}" draggable="false" alt=""></div>
+            </div>
+          ` : prev.mode === 'video' ? `
+            <div class="preview-folder-box">
+              <div class="preview-img-box preview-video-box">
+                <img class="preview-video-thumb" src="${videoThumbUrl(prev.path, 512)}" draggable="false" alt="">
+              </div>
             </div>
           ` : prev.mode === 'text' ? `
             <div class="preview-code-wrap">${highlightCode(prev.content, prev.ext)}</div>
@@ -5939,7 +6223,7 @@
           ` : ''}
           ${focusPath !== '__PC__' && !isGDrivePath(focusPath) ? `<button class="pill-btn tonal sl" style="justify-content:center" data-act="props-focus">${ICONS.chart} Открыть подробный график</button>` : ''}
           <div style="font-size:12px;color:var(--on-surface-variant);line-height:1.55;padding:0 4px">
-            Кликните по любому текстовому файлу, исходнику или картинке — предпросмотр появится здесь мгновенно.
+            Кликните по любому текстовому файлу, исходнику, картинке или видео — предпросмотр появится здесь мгновенно.
           </div>
         </div>
       </aside>
@@ -6013,18 +6297,27 @@
 
     const noSb = state.config.sidebar_collapsed;
     const noRight = state.config.right_mode === 'hidden';
+    const dockHtml = renderFloatingDockHtml();
     ws.className = `workspace${noSb ? ' no-sidebar' : ''}${noRight ? ' no-right' : ''}`;
     ws.innerHTML = `
       ${renderSidebarHtml()}
       <section class="center-canvas">
         ${renderScopedBgHostHtml('canvas')}
         <div class="file-viewport" id="fileViewport">${renderFileViewportHtml()}</div>
-        <div class="floating-dock-slot" id="floatingDockSlot">${renderFloatingDockHtml()}</div>
+        <div class="floating-dock-slot" id="floatingDockSlot">${dockHtml}</div>
       </section>
       ${renderRightPaneHtml()}
     `;
+    const dockSlotAfter = document.getElementById('floatingDockSlot');
+    if (dockSlotAfter) dockSlotAfter.dataset.lastHtml = dockHtml;
     mountOpProgressStack();
     restoreScrollState(sc);
+  }
+
+  function getDockModeFromDom(dockSlot) {
+    const dock = dockSlot?.querySelector('.floating-dock');
+    if (!dock) return 'none';
+    return dock.classList.contains('selection-mode') ? 'selection' : 'idle';
   }
 
   // Incremental File List update (ZERO full-DOM thrashing during search typing!)
@@ -6036,12 +6329,23 @@
       vp.innerHTML = renderFileViewportHtml();
       vp.scrollTop = prevTop;
     }
+    let dockChanged = false;
     if (dockSlot) {
-      dockSlot.innerHTML = renderFloatingDockHtml();
+      const nextDockHtml = renderFloatingDockHtml();
+      if (dockSlot.dataset.lastHtml !== nextDockHtml) {
+        const prevMode = getDockModeFromDom(dockSlot);
+        dockSlot.innerHTML = nextDockHtml;
+        dockSlot.dataset.lastHtml = nextDockHtml;
+        const nextMode = getDockModeFromDom(dockSlot);
+        if (prevMode !== 'none' && prevMode === nextMode) {
+          dockSlot.querySelector('.floating-dock')?.classList.add('no-pop');
+        }
+        dockChanged = true;
+      }
     }
     renderStatusbar();
     bindFileViewportEvents();
-    bindDockActionEvents();
+    if (dockChanged) bindDockActionEvents();
     springDnd?.onDomUpdated();
   }
 
@@ -6093,6 +6397,20 @@
   function bindRightPaneEvents() {
     const rp = document.getElementById('rightPane');
     if (!rp) return;
+    const vThumb = rp.querySelector('img.preview-video-thumb');
+    if (vThumb) {
+      const showVideoFallback = () => {
+        const box = vThumb.closest('.preview-video-box');
+        if (!box) return;
+        box.classList.add('is-fallback');
+        box.innerHTML = `<div class="preview-video-fallback">${ICONS.fileVideo}<span>Миниатюра видео недоступна</span></div>`;
+      };
+      if (vThumb.dataset.thumbFailed === '1' || (vThumb.complete && vThumb.naturalWidth === 0)) {
+        showVideoFallback();
+      } else {
+        vThumb.addEventListener('error', showVideoFallback, { once: true });
+      }
+    }
     rp.querySelectorAll('[data-rmode]').forEach(el => {
       el.onclick = () => {
         rika('cancel_properties_scan', { scope: 'preview' }).catch(() => {});
@@ -6578,11 +6896,11 @@
   function bindDockActionEvents() {
     const dockSlot = document.getElementById('floatingDockSlot');
     if (!dockSlot) return;
-    const entries = getVisibleEntries();
     dockSlot.querySelectorAll('[data-act]').forEach(el => {
       el.onclick = async e => {
         e.stopPropagation();
         const a = el.dataset.act;
+        const entries = getVisibleEntries();
         if (a === 'new-folder') openNewFolderModal(currentPath());
         else if (a === 'trash-restore') doTrashRestore();
         else if (a === 'trash-purge') doTrashPurge();
@@ -6611,6 +6929,21 @@
   function bindFileViewportEvents() {
     const vp = document.getElementById('fileViewport');
     if (!vp) return;
+
+    // Sync already-cached static video thumbnails & handle any cached errors immediately
+    vp.querySelectorAll('img.video-thumb-img').forEach(img => {
+      if (img.complete) {
+        const k = img.dataset.vthumbKey;
+        if (img.naturalWidth > 0) {
+          if (k) videoThumbStatus.set(k, 'hit');
+          img.parentElement?.classList.add('has-video-thumb');
+        } else {
+          if (k) videoThumbStatus.set(k, 'miss');
+          img.parentElement?.classList.remove('has-video-thumb');
+          img.remove();
+        }
+      }
+    });
 
     const btnQuickCmd = vp.querySelector('#quickCmdLaunchBtn');
     if (btnQuickCmd) btnQuickCmd.onclick = () => tryRunQuickCommand(btnQuickCmd.dataset.quickCmd || state.search, 'search', true);
@@ -7045,6 +7378,7 @@
       el.onclick = e => {
         if (suppressNextClick || springDnd?.shouldSuppressClick()) return;
         e.stopPropagation();
+        resetTypeAhead();
         hideContextMenu();
         if (state.config.single_click_open && !e.ctrlKey && !e.shiftKey && !e.metaKey) {
           openEntry(entry);
@@ -7088,6 +7422,7 @@
     };
     vp.onmousedown = e => {
       if (e.button !== 0 || e.target.closest('[data-entry-path]') || e.target.closest('[data-drive-open]') || e.target.closest('button') || e.target.closest('input')) return;
+      resetTypeAhead();
       blurFocusedControl();
       hideContextMenu();
       const sx = e.clientX, sy = e.clientY;
@@ -7121,6 +7456,7 @@
       const additive = e.ctrlKey || e.metaKey || e.shiftKey;
       const toggleExisting = e.ctrlKey || e.metaKey;
       const baseSelected = additive ? new Set(state.selected) : null;
+      const hadSelection = state.selected.size > 0;
 
       let dragged = false;
       let rafId = 0;
@@ -7215,7 +7551,13 @@
         window.removeEventListener('blur', onUp);
         vp.removeEventListener('scroll', onScroll);
         rect.style.display = 'none';
-        if (!dragged && !additive) state.selected.clear();
+        if (!dragged) {
+          if (additive || (!hadSelection && state.selected.size === 0)) {
+            return;
+          }
+          state.selected.clear();
+          state.lastSelectedPath = null;
+        }
         updateFileListOnly();
         loadPreviewForSelection();
       };
@@ -7410,9 +7752,14 @@
         const cid = e.target.closest('[data-close-tab]')?.dataset.closeTab;
         if (cid) { closeTab(cid); return; }
         if (state.activeTabId !== b.dataset.tabId) {
+          saveTabScroll(activeTab());
+          resetTypeAhead();
           state.activeTabId = b.dataset.tabId;
           state.selected.clear();
-          refreshCurrentDir(false);
+          const switchedTab = activeTab();
+          refreshCurrentDir(false).then(() => {
+            if (switchedTab) restoreTabScroll(switchedTab, switchedTab.path);
+          });
         }
       };
     });
@@ -7835,13 +8182,80 @@
       if (!isInSettings()) goForward();
     }
   }
+  function resolveMiddleClickNewTabTarget(rawTarget) {
+    const el = rawTarget && (rawTarget.nodeType === 1 ? rawTarget : rawTarget.parentElement);
+    if (!el || !el.closest) return null;
+    if (document.getElementById('modalBackdrop')?.classList.contains('open')) return null;
+    if (el.closest('input, textarea, select, [data-unpin-idx], [data-disconn-net], [data-rm-net-sc], [data-hide-cloud]')) {
+      return null;
+    }
+
+    const entryEl = el.closest('[data-entry-path]');
+    if (entryEl) {
+      const p = entryEl.dataset.entryPath;
+      if (!p || isTrashPath(p)) return null;
+      const entry = getVisibleEntries().find(x => x.path === p);
+      if (!entry || !entry.is_dir) return null;
+      return { path: entry.path, gdriveName: isGDrivePath(entry.path) ? entry.name : null };
+    }
+
+    const driveEl = el.closest('[data-drive-open]');
+    if (driveEl) {
+      const p = driveEl.dataset.driveOpen;
+      if (p && p !== '__SETTINGS__') return { path: p, gdriveName: null };
+      return null;
+    }
+
+    const gotoEl = el.closest('[data-goto]');
+    if (gotoEl) {
+      const p = gotoEl.dataset.goto;
+      if (p && p !== '__SETTINGS__') return { path: p, gdriveName: null };
+      return null;
+    }
+
+    const crumbEl = el.closest('[data-crumb-path]');
+    if (crumbEl) {
+      const p = crumbEl.dataset.crumbPath;
+      if (p && p !== '__SETTINGS__') return { path: p, gdriveName: null };
+      return null;
+    }
+
+    const dualEl = el.closest('[data-dual-open]');
+    if (dualEl && dualEl.dataset.dualIsdir === '1') {
+      const p = dualEl.dataset.dualOpen;
+      if (p && p !== '__SETTINGS__') return { path: p, gdriveName: null };
+      return null;
+    }
+
+    return null;
+  }
+
+  let pendingMiddleTabTarget = null;
   window.addEventListener('mousedown', e => {
     if (e.button === 3 || e.button === 4) {
       e.preventDefault();
       e.stopPropagation();
+      return;
+    }
+    if (e.button === 1) {
+      const tgt = resolveMiddleClickNewTabTarget(e.target);
+      pendingMiddleTabTarget = tgt;
+      if (tgt) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
     }
   }, true);
   window.addEventListener('mouseup', e => {
+    if (e.button === 1) {
+      const snap = pendingMiddleTabTarget;
+      if (snap) {
+        setTimeout(() => {
+          if (pendingMiddleTabTarget === snap) pendingMiddleTabTarget = null;
+        }, 0);
+      }
+      return;
+    }
     if (e.button === 3) {
       e.preventDefault();
       e.stopPropagation();
@@ -7856,6 +8270,18 @@
     if (e.button === 3 || e.button === 4) {
       e.preventDefault();
       e.stopPropagation();
+      return;
+    }
+    if (e.button === 1) {
+      const downTgt = pendingMiddleTabTarget;
+      pendingMiddleTabTarget = null;
+      const upTgt = resolveMiddleClickNewTabTarget(e.target);
+      if (downTgt && upTgt && pathEq(downTgt.path, upTgt.path)) {
+        e.preventDefault();
+        e.stopPropagation();
+        hideContextMenu();
+        openInNewTab(upTgt.path, upTgt.gdriveName);
+      }
     }
   }, true);
 
@@ -7879,13 +8305,16 @@
     const wrapped = ((idx % state.tabs.length) + state.tabs.length) % state.tabs.length;
     const targetTab = state.tabs[wrapped];
     if (!targetTab || targetTab.id === state.activeTabId) return;
+    saveTabScroll(activeTab());
+    resetTypeAhead();
     state.activeTabId = targetTab.id;
     state.selected.clear();
     state.lastSelectedPath = null;
-    refreshCurrentDir(false);
+    refreshCurrentDir(false).then(() => restoreTabScroll(targetTab, targetTab.path));
   }
 
   function moveFileSelectionByKeyboard(delta, extendRange, jumpEdge) {
+    resetTypeAhead();
     const entries = getVisibleEntries();
     if (!entries.length) return;
     let curIdx = -1;
@@ -8107,17 +8536,103 @@
     }
     else if (key === 'Escape') {
       e.preventDefault();
+      resetTypeAhead();
       hideContextMenu();
+      const hadSortMenu = state.sortMenuOpen;
       state.sortMenuOpen = false;
-      if (state.editingPath) {
+      if (state.editingPath || hadSortMenu) {
         state.editingPath = false;
         renderTopRibbon(); bindEvents();
       } else if (state.search) {
         collapseTopSearch(true);
-      } else {
+      } else if (state.selected.size > 0) {
         state.selected.clear();
         state.lastSelectedPath = null;
-        render();
+        updateFileListOnly();
+      }
+    }
+    else if (
+      !isInSettings() &&
+      !state.renamingPath &&
+      !state.editingPath &&
+      noMod &&
+      !e.isComposing &&
+      key.length === 1 &&
+      key !== ' ' &&
+      code !== 'Space' &&
+      key.charCodeAt(0) >= 32
+    ) {
+      const entries = getVisibleEntries();
+      if (!entries.length) return;
+      e.preventDefault();
+      hideContextMenu();
+      const ch = key.toLowerCase();
+      const prevBuf = state.typeAheadBuf || '';
+      const nextBuf = prevBuf + ch;
+
+      clearTimeout(state.typeAheadTimer);
+      state.typeAheadTimer = setTimeout(() => {
+        state.typeAheadBuf = '';
+        state.typeAheadTimer = null;
+      }, 900);
+
+      let curIdx = -1;
+      if (state.lastSelectedPath) {
+        curIdx = entries.findIndex(x => x.path === state.lastSelectedPath);
+      }
+      if (curIdx < 0 && state.selected.size > 0) {
+        const firstSel = [...state.selected][0];
+        curIdx = entries.findIndex(x => x.path === firstSel);
+      }
+
+      const findPrefixFrom = (prefix, startIdx) => {
+        const n = entries.length;
+        for (let offset = 0; offset < n; offset++) {
+          const i = (startIdx + offset) % n;
+          if (String(entries[i].name || '').toLowerCase().startsWith(prefix)) {
+            return entries[i];
+          }
+        }
+        return null;
+      };
+
+      let match = null;
+      if (nextBuf.length === 1) {
+        const startIdx = (curIdx >= 0 && String(entries[curIdx].name || '').toLowerCase().startsWith(ch))
+          ? (curIdx + 1) % entries.length
+          : 0;
+        match = findPrefixFrom(ch, startIdx);
+        state.typeAheadBuf = ch;
+      } else {
+        const startIdx = curIdx >= 0 ? curIdx : 0;
+        const exact = findPrefixFrom(nextBuf, startIdx);
+        if (exact) {
+          match = exact;
+          state.typeAheadBuf = nextBuf;
+        } else {
+          const allSame = [...nextBuf].every(c => c === ch);
+          if (allSame) {
+            const nextStart = curIdx >= 0 ? (curIdx + 1) % entries.length : 0;
+            match = findPrefixFrom(ch, nextStart);
+          }
+          state.typeAheadBuf = nextBuf;
+        }
+      }
+
+      if (match) {
+        state.selected = new Set([match.path]);
+        state.lastSelectedPath = match.path;
+        updateFileListOnly();
+        loadPreviewForSelection();
+        const vp = document.getElementById('fileViewport');
+        if (vp) {
+          for (const node of vp.querySelectorAll('[data-entry-path]')) {
+            if (node.dataset.entryPath === match.path) {
+              node.scrollIntoView({ block: 'nearest' });
+              break;
+            }
+          }
+        }
       }
     }
   }, true);

@@ -10,6 +10,7 @@ mod network;
 mod preview;
 mod shell_actions;
 mod updater;
+mod video_thumb;
 mod win_shell;
 
 use notify::{Config as NotifyConfig, RecommendedWatcher, RecursiveMode, Watcher};
@@ -450,6 +451,88 @@ fn handle_custom_protocol(
                     StatusCode::NOT_FOUND,
                     "text/plain",
                     b"Embedded icon not found".as_slice().into(),
+                    None,
+                    true,
+                ),
+            }
+        }
+        "/video-thumb" => {
+            let query = uri.query().unwrap_or("");
+            let file_path = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("path="))
+                .map(|raw| {
+                    percent_encoding::percent_decode_str(raw)
+                        .decode_utf8_lossy()
+                        .into_owned()
+                })
+                .unwrap_or_default();
+            let raw_size: u32 = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("size="))
+                .and_then(|raw| raw.parse::<u32>().ok())
+                .unwrap_or(video_thumb::DEFAULT_THUMB_SIZE);
+            let size = video_thumb::clamp_thumb_size(raw_size);
+
+            if file_path.is_empty() || file_path.contains('\0') {
+                return build_response(
+                    StatusCode::BAD_REQUEST,
+                    "text/plain",
+                    b"Bad video thumbnail path".as_slice().into(),
+                    None,
+                    true,
+                );
+            }
+
+            let dirs_snapshot = active_dirs.lock().ok().map(|g| g.clone());
+            let canon = match video_thumb::validate_video_thumb_path(
+                &file_path,
+                dirs_snapshot.as_deref(),
+            ) {
+                Ok(p) => p,
+                Err(video_thumb::ThumbPathError::BadRequest) => {
+                    return build_response(
+                        StatusCode::BAD_REQUEST,
+                        "text/plain",
+                        b"Bad video thumbnail path".as_slice().into(),
+                        None,
+                        true,
+                    );
+                }
+                Err(video_thumb::ThumbPathError::Forbidden) => {
+                    return build_response(
+                        StatusCode::FORBIDDEN,
+                        "text/plain",
+                        b"Unsupported video thumbnail path".as_slice().into(),
+                        None,
+                        true,
+                    );
+                }
+                Err(video_thumb::ThumbPathError::NotFound) => {
+                    return build_response(
+                        StatusCode::NOT_FOUND,
+                        "text/plain",
+                        b"Video file not found".as_slice().into(),
+                        None,
+                        true,
+                    );
+                }
+            };
+
+            match video_thumb::get_video_thumb_png_canonical(&canon, size) {
+                Some(bytes) => Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "image/png")
+                    .header(header::CACHE_CONTROL, "public, max-age=3600")
+                    .header("X-Content-Type-Options", "nosniff")
+                    .body(bytes.into())
+                    .unwrap_or_else(|_| {
+                        Response::new(Cow::Borrowed(b"Response build error".as_slice()))
+                    }),
+                None => build_response(
+                    StatusCode::NOT_FOUND,
+                    "text/plain",
+                    b"Video thumbnail not available".as_slice().into(),
                     None,
                     true,
                 ),
@@ -2207,5 +2290,55 @@ mod tests {
         let g = watch.lock().unwrap();
         assert!(g.watched_path.is_empty());
         assert_eq!(g.generation.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn test_video_thumb_route_validation() {
+        let cfg = Arc::new(Mutex::new(config::RikaConfig::default()));
+        let active_dirs = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+
+        // Empty / missing / whitespace / NUL path -> 400
+        for bad_uri in [
+            "http://rika.localhost/video-thumb",
+            "http://rika.localhost/video-thumb?path=",
+            "http://rika.localhost/video-thumb?path=%20%20",
+            "http://rika.localhost/video-thumb?path=C%3A%5Cclip%00.mp4",
+        ] {
+            let req = Request::builder().uri(bad_uri).body(Vec::new()).unwrap();
+            assert_eq!(
+                handle_custom_protocol(req, &cfg, &active_dirs).status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {bad_uri}"
+            );
+        }
+
+        // UNC, verbatim UNC, traversal, and non-video extensions -> 403
+        for forbidden_uri in [
+            "http://rika.localhost/video-thumb?path=%5C%5Cevil%5Cshare%5Cclip.mp4&size=256",
+            "http://rika.localhost/video-thumb?path=%5C%5C%3F%5CUNC%5Cevil%5Cshare%5Cclip.mp4",
+            "http://rika.localhost/video-thumb?path=C%3A%5CVideos%5C..%5Cclip.mp4",
+            "http://rika.localhost/video-thumb?path=C%3A%5CWindows%5Cwin.ini",
+            "http://rika.localhost/video-thumb?path=C%3A%5CWindows%5CSystem32%5Cnotepad.exe",
+        ] {
+            let req = Request::builder()
+                .uri(forbidden_uri)
+                .body(Vec::new())
+                .unwrap();
+            assert_eq!(
+                handle_custom_protocol(req, &cfg, &active_dirs).status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 for {forbidden_uri}"
+            );
+        }
+
+        // Non-existent local .mp4 -> 404 (also exercises size clamping >512)
+        let missing_req = Request::builder()
+            .uri("http://rika.localhost/video-thumb?path=C%3A%5Cnonexistent_rika_dir_99999%5Cghost.mp4&size=2048")
+            .body(Vec::new())
+            .unwrap();
+        assert_eq!(
+            handle_custom_protocol(missing_req, &cfg, &active_dirs).status(),
+            StatusCode::NOT_FOUND
+        );
     }
 }

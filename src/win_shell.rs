@@ -97,6 +97,13 @@ fn resolve_open_working_dir(path: &str) -> Option<String> {
 
 pub fn open_item(path: &str) -> Result<(), String> {
     let _com = ComGuard::init_sta();
+    if try_open_photo_in_windows_photos(path) {
+        return Ok(());
+    }
+    open_item_shell_execute(path)
+}
+
+fn open_item_shell_execute(path: &str) -> Result<(), String> {
     let file = to_wide_null(path);
     let work_dir_w = resolve_open_working_dir(path).map(|d| to_wide_null(&d));
     let work_dir_ptr = work_dir_w
@@ -119,6 +126,564 @@ pub fn open_item(path: &str) -> Result<(), String> {
         return Err(format!("Не удалось открыть файл (код {})", res as isize));
     }
     Ok(())
+}
+
+// =========================================================================
+// Windows Photos Neighboring-Images Launch (Issue #12)
+// =========================================================================
+
+const PHOTO_VIEWER_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "avif", "heic", "heif", "tif", "tiff",
+    "jxr", "jfif", "svg",
+];
+
+const PHOTOS_URI_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+const ASSOCF_NONE: u32 = 0;
+const ASSOCSTR_PROGID: u32 = 20;
+const MAX_PHOTOS_URI_UTF16_LEN: usize = 2000;
+const MAX_PHOTOS_SIBLING_ITEMS: usize = 256;
+
+#[link(name = "shlwapi")]
+unsafe extern "system" {
+    fn AssocQueryStringW(
+        flags: u32,
+        str_type: u32,
+        psz_assoc: *const u16,
+        psz_extra: *const u16,
+        psz_out: *mut u16,
+        pcch_out: *mut u32,
+    ) -> i32;
+    fn StrCmpLogicalW(psz1: *const u16, psz2: *const u16) -> i32;
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn SHParseDisplayName(
+        psz_name: *const u16,
+        pbc: *mut std::ffi::c_void,
+        ppidl: *mut *mut std::ffi::c_void,
+        sfgao_in: u32,
+        psfgao_out: *mut u32,
+    ) -> i32;
+    fn SHCreateShellItemArrayFromIDLists(
+        cidl: u32,
+        rgpidl: *const *const std::ffi::c_void,
+        ppsi_item_array: *mut *mut std::ffi::c_void,
+    ) -> i32;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WindowsPhotosHandler {
+    aumid: String,
+    /// `true` for modern packaged desktop WinUI 3 Photos (`PackageRelativeExecutable = Photos.exe`),
+    /// `false` for legacy Windows 10 AppContainer UWP Photos.
+    is_packaged_desktop: bool,
+}
+
+fn is_photo_viewer_extension(ext: &str) -> bool {
+    let clean = ext.trim().trim_start_matches('.');
+    PHOTO_VIEWER_EXTENSIONS
+        .iter()
+        .any(|&e| e.eq_ignore_ascii_case(clean))
+}
+
+fn photo_extension_for_path(path: &str) -> Option<String> {
+    if path.is_empty() || path.contains('\0') {
+        return None;
+    }
+    let lower_head = path.trim_start().to_ascii_lowercase();
+    if lower_head.starts_with("http://")
+        || lower_head.starts_with("https://")
+        || lower_head.starts_with("mailto:")
+        || lower_head.starts_with("ms-")
+    {
+        return None;
+    }
+    let ext = Path::new(path).extension()?.to_str()?;
+    if !is_photo_viewer_extension(ext) {
+        return None;
+    }
+    Some(format!(".{}", ext.to_ascii_lowercase()))
+}
+
+fn normalize_photo_path_for_viewer(path: &str) -> Option<String> {
+    if path.is_empty() || path.contains('\0') {
+        return None;
+    }
+    let lower_head = path.trim_start().to_ascii_lowercase();
+    if lower_head.starts_with("http://")
+        || lower_head.starts_with("https://")
+        || lower_head.starts_with("mailto:")
+        || lower_head.starts_with("ms-")
+    {
+        return None;
+    }
+    let stripped = if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    };
+    let normalized = stripped.replace('/', "\\");
+    if normalized.is_empty() || !Path::new(&normalized).is_absolute() {
+        return None;
+    }
+    Some(normalized)
+}
+
+fn build_ms_photos_viewer_uri(path: &str) -> Option<String> {
+    let normalized = normalize_photo_path_for_viewer(path)?;
+    let encoded =
+        percent_encoding::utf8_percent_encode(&normalized, PHOTOS_URI_ENCODE_SET).to_string();
+    let uri = format!("ms-photos:viewer?fileName={encoded}");
+    if uri.encode_utf16().count() > MAX_PHOTOS_URI_UTF16_LEN {
+        return None;
+    }
+    Some(uri)
+}
+
+fn is_windows_photos_aumid(aumid: &str) -> bool {
+    let low = aumid.trim().to_ascii_lowercase();
+    low.starts_with("microsoft.windows.photos_")
+        || low == "microsoft.windows.photos"
+        || low.starts_with("microsoft.windows.photos!")
+}
+
+fn assoc_query_prog_id(assoc: &str) -> Option<String> {
+    let assoc_w = to_wide_null(assoc);
+    let mut len: u32 = 0;
+    let hr = unsafe {
+        AssocQueryStringW(
+            ASSOCF_NONE,
+            ASSOCSTR_PROGID,
+            assoc_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            &mut len,
+        )
+    };
+    if hr < 0 || len == 0 || len > 4096 {
+        return None;
+    }
+    let mut buf = vec![0u16; len as usize];
+    let hr2 = unsafe {
+        AssocQueryStringW(
+            ASSOCF_NONE,
+            ASSOCSTR_PROGID,
+            assoc_w.as_ptr(),
+            std::ptr::null(),
+            buf.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    if hr2 < 0 {
+        return None;
+    }
+    let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let prog_id = String::from_utf16_lossy(&buf[..nul]).trim().to_string();
+    if prog_id.is_empty() {
+        None
+    } else {
+        Some(prog_id)
+    }
+}
+
+fn resolve_default_prog_id_for_ext(ext_dot: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::HKEY_CLASSES_ROOT;
+
+    if let Some(pid) = assoc_query_prog_id(ext_dot) {
+        return Some(pid);
+    }
+    let base = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext_dot}");
+    if let Some(pid) = read_hkcu_sz(&format!(r"{base}\UserChoiceLatest\ProgId"), Some("ProgId"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(pid);
+    }
+    if let Some(pid) = read_hkcu_sz(&format!(r"{base}\UserChoice"), Some("ProgId"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(pid);
+    }
+    read_reg_sz_root(HKEY_CLASSES_ROOT, ext_dot, None)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_prog_id_photos_handler(prog_id: &str) -> Option<WindowsPhotosHandler> {
+    use windows_sys::Win32::System::Registry::HKEY_CLASSES_ROOT;
+
+    let trimmed = prog_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let effective = read_reg_sz_root(HKEY_CLASSES_ROOT, &format!(r"{trimmed}\CurVer"), None)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| trimmed.to_string());
+
+    let aumid = read_reg_sz_root(
+        HKEY_CLASSES_ROOT,
+        &format!(r"{effective}\Application"),
+        Some("AppUserModelID"),
+    )
+    .or_else(|| {
+        read_reg_sz_root(
+            HKEY_CLASSES_ROOT,
+            &format!(r"{effective}\Shell\open"),
+            Some("AppUserModelID"),
+        )
+    })
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())?;
+
+    if !is_windows_photos_aumid(&aumid) {
+        return None;
+    }
+
+    let is_packaged_desktop = read_reg_sz_root(
+        HKEY_CLASSES_ROOT,
+        &format!(r"{effective}\Shell\open"),
+        Some("PackageRelativeExecutable"),
+    )
+    .is_some_and(|s| !s.trim().is_empty());
+
+    Some(WindowsPhotosHandler {
+        aumid,
+        is_packaged_desktop,
+    })
+}
+
+fn detect_windows_photos_handler(ext_dot: &str) -> Option<WindowsPhotosHandler> {
+    let prog_id = resolve_default_prog_id_for_ext(ext_dot)?;
+    resolve_prog_id_photos_handler(&prog_id)
+}
+
+fn is_ms_photos_protocol_for_windows_photos() -> bool {
+    assoc_query_prog_id("ms-photos")
+        .as_deref()
+        .and_then(resolve_prog_id_photos_handler)
+        .is_some()
+}
+
+fn natural_cmp_file_names(a: &str, b: &str) -> std::cmp::Ordering {
+    let a_w = to_wide_null(a);
+    let b_w = to_wide_null(b);
+    let cmp = unsafe { StrCmpLogicalW(a_w.as_ptr(), b_w.as_ptr()) };
+    cmp.cmp(&0)
+}
+
+fn order_sibling_images_for_target(
+    siblings: Vec<PathBuf>,
+    target: &Path,
+    max_items: usize,
+) -> Vec<PathBuf> {
+    let cap = max_items.max(1);
+    let target_key = target.to_string_lossy().to_ascii_lowercase();
+    let mut seen = std::collections::HashSet::with_capacity(siblings.len() + 1);
+    let mut list = Vec::with_capacity(siblings.len() + 1);
+
+    for p in siblings {
+        let key = p.to_string_lossy().to_ascii_lowercase();
+        if seen.insert(key) {
+            list.push(p);
+        }
+    }
+    if seen.insert(target_key.clone()) {
+        list.push(target.to_path_buf());
+    }
+
+    list.sort_by(|a, b| {
+        let a_name = a
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        let b_name = b
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        natural_cmp_file_names(&a_name, &b_name).then_with(|| {
+            a.to_string_lossy()
+                .to_ascii_lowercase()
+                .cmp(&b.to_string_lossy().to_ascii_lowercase())
+        })
+    });
+
+    let target_idx = list
+        .iter()
+        .position(|p| p.to_string_lossy().to_ascii_lowercase() == target_key)
+        .unwrap_or(0);
+
+    let mut windowed = if list.len() > cap {
+        let half = cap / 2;
+        let max_start = list.len() - cap;
+        let start = target_idx.saturating_sub(half).min(max_start);
+        list[start..start + cap].to_vec()
+    } else {
+        list
+    };
+
+    let rot_idx = windowed
+        .iter()
+        .position(|p| p.to_string_lossy().to_ascii_lowercase() == target_key)
+        .unwrap_or(0);
+    windowed.rotate_left(rot_idx);
+    windowed
+}
+
+fn collect_sibling_images_in_folder(target: &Path, max_items: usize) -> Vec<PathBuf> {
+    let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return vec![target.to_path_buf()];
+    };
+    let Ok(rd) = std::fs::read_dir(parent) else {
+        return vec![target.to_path_buf()];
+    };
+
+    let mut found = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if !is_photo_viewer_extension(ext) {
+            continue;
+        }
+        let is_file = match entry.file_type() {
+            Ok(ft) if ft.is_file() => true,
+            Ok(ft) if ft.is_dir() => false,
+            _ => path.is_file(),
+        };
+        if is_file {
+            found.push(path);
+        }
+    }
+
+    order_sibling_images_for_target(found, target, max_items)
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+struct ComUnknownVtbl {
+    query_interface: unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        *const windows_sys::core::GUID,
+        *mut *mut std::ffi::c_void,
+    ) -> i32,
+    add_ref: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+    release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32,
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+struct IApplicationActivationManagerVtbl {
+    base: ComUnknownVtbl,
+    activate_application: unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        *const u16,
+        *const u16,
+        u32,
+        *mut u32,
+    ) -> i32,
+    activate_for_file: unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        *const u16,
+        *mut std::ffi::c_void,
+        *const u16,
+        *mut u32,
+    ) -> i32,
+    activate_for_protocol: unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        *const u16,
+        *mut std::ffi::c_void,
+        *mut u32,
+    ) -> i32,
+}
+
+struct ComPtrGuard(*mut std::ffi::c_void);
+
+impl Drop for ComPtrGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let vtbl = *(self.0 as *const *const ComUnknownVtbl);
+                ((*vtbl).release)(self.0);
+            }
+        }
+    }
+}
+
+struct PidlVecGuard(Vec<*mut std::ffi::c_void>);
+
+impl Drop for PidlVecGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Com::CoTaskMemFree;
+        for pidl in self.0.drain(..) {
+            if !pidl.is_null() {
+                unsafe {
+                    CoTaskMemFree(pidl as *const std::ffi::c_void);
+                }
+            }
+        }
+    }
+}
+
+fn activate_photos_for_files(aumid: &str, files: &[PathBuf]) -> bool {
+    use windows_sys::Win32::System::Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance};
+    use windows_sys::core::GUID;
+
+    if files.is_empty() {
+        return false;
+    }
+
+    const CLSID_APPLICATION_ACTIVATION_MANAGER: GUID =
+        GUID::from_u128(0x45BA127D_10A8_46EA_8AB7_56EA9078943C);
+    const IID_IAPPLICATION_ACTIVATION_MANAGER: GUID =
+        GUID::from_u128(0x2E941141_7F97_4756_BA1D_9DECDE894A3D);
+
+    let mut pidls = PidlVecGuard(Vec::with_capacity(files.len()));
+    for path in files {
+        let wide = os_str_to_wide_null(path.as_os_str());
+        let mut pidl: *mut std::ffi::c_void = std::ptr::null_mut();
+        let mut sfgao_out: u32 = 0;
+        let hr = unsafe {
+            SHParseDisplayName(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                &mut pidl,
+                0,
+                &mut sfgao_out,
+            )
+        };
+        if hr >= 0 && !pidl.is_null() {
+            pidls.0.push(pidl);
+        } else {
+            if !pidl.is_null() {
+                unsafe {
+                    windows_sys::Win32::System::Com::CoTaskMemFree(
+                        pidl as *const std::ffi::c_void,
+                    );
+                }
+            }
+            if pidls.0.is_empty() {
+                // Primary target file (index 0) must resolve; otherwise abort cleanly.
+                return false;
+            }
+        }
+    }
+    if pidls.0.is_empty() {
+        return false;
+    }
+
+    let mut raw_array: *mut std::ffi::c_void = std::ptr::null_mut();
+    let hr_arr = unsafe {
+        SHCreateShellItemArrayFromIDLists(
+            pidls.0.len() as u32,
+            pidls.0.as_ptr() as *const *const std::ffi::c_void,
+            &mut raw_array,
+        )
+    };
+    if hr_arr < 0 || raw_array.is_null() {
+        return false;
+    }
+    let item_array = ComPtrGuard(raw_array);
+
+    let mut raw_mgr: *mut std::ffi::c_void = std::ptr::null_mut();
+    let hr_mgr = unsafe {
+        CoCreateInstance(
+            &CLSID_APPLICATION_ACTIVATION_MANAGER,
+            std::ptr::null_mut(),
+            CLSCTX_LOCAL_SERVER,
+            &IID_IAPPLICATION_ACTIVATION_MANAGER,
+            &mut raw_mgr,
+        )
+    };
+    if hr_mgr < 0 || raw_mgr.is_null() {
+        return false;
+    }
+    let mgr = ComPtrGuard(raw_mgr);
+
+    let aumid_w = to_wide_null(aumid);
+    let verb_w = to_wide_null("open");
+    let mut pid: u32 = 0;
+    let hr_act = unsafe {
+        let vtbl = *(mgr.0 as *const *const IApplicationActivationManagerVtbl);
+        ((*vtbl).activate_for_file)(
+            mgr.0,
+            aumid_w.as_ptr(),
+            item_array.0,
+            verb_w.as_ptr(),
+            &mut pid,
+        )
+    };
+    hr_act >= 0
+}
+
+fn shell_execute_uri(uri: &str) -> bool {
+    let uri_w = to_wide_null(uri);
+    let res = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            uri_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    (res as isize) > 32
+}
+
+fn try_open_photo_in_windows_photos(path: &str) -> bool {
+    let Some(ext_dot) = photo_extension_for_path(path) else {
+        return false;
+    };
+    let Some(normalized) = normalize_photo_path_for_viewer(path) else {
+        return false;
+    };
+    let target_path = Path::new(&normalized);
+    if !target_path.is_file() {
+        return false;
+    }
+    let Some(handler) = detect_windows_photos_handler(&ext_dot) else {
+        return false;
+    };
+
+    if handler.is_packaged_desktop {
+        // Modern Windows 11 / Store-updated WinUI 3 Photos (`Photos.exe`):
+        // Plain `ShellExecuteW` and WinRT `NeighboringFilesQuery` isolate a single file,
+        // and `ActivateForFile` returns 0x80270254. Launching via `ms-photos:viewer?fileName=`
+        // opens a single Photos window on the exact image with working Next/Previous arrows
+        // and full folder filmstrip.
+        if is_ms_photos_protocol_for_windows_photos()
+            && let Some(uri) = build_ms_photos_viewer_uri(&normalized)
+            && shell_execute_uri(&uri)
+        {
+            return true;
+        }
+        return false;
+    }
+
+    // Legacy Windows 10 AppContainer UWP Photos:
+    // Pass naturally-ordered sibling images (clicked image first) via `ActivateForFile`.
+    let siblings = collect_sibling_images_in_folder(target_path, MAX_PHOTOS_SIBLING_ITEMS);
+    if siblings.len() > 1 && activate_photos_for_files(&handler.aumid, &siblings) {
+        return true;
+    }
+    if is_ms_photos_protocol_for_windows_photos()
+        && let Some(uri) = build_ms_photos_viewer_uri(&normalized)
+        && shell_execute_uri(&uri)
+    {
+        return true;
+    }
+    false
 }
 
 #[allow(dead_code)]
@@ -1273,10 +1838,13 @@ fn command_points_to_rika(cmd: &str) -> bool {
     cmd.to_ascii_lowercase().contains("rika.exe")
 }
 
-fn read_hkcu_sz(subkey: &str, value_name: Option<&str>) -> Option<String> {
+fn read_reg_sz_root(
+    root: windows_sys::Win32::System::Registry::HKEY,
+    subkey: &str,
+    value_name: Option<&str>,
+) -> Option<String> {
     use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, KEY_READ, REG_EXPAND_SZ, REG_SZ, RegCloseKey, RegOpenKeyExW,
-        RegQueryValueExW,
+        HKEY, KEY_READ, REG_EXPAND_SZ, REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
     };
     let sub_w = to_wide_null(subkey);
     let val_w = value_name.map(to_wide_null);
@@ -1286,7 +1854,7 @@ fn read_hkcu_sz(subkey: &str, value_name: Option<&str>) -> Option<String> {
         .unwrap_or(std::ptr::null());
     unsafe {
         let mut hkey: HKEY = std::ptr::null_mut();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+        if RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
             return None;
         }
         let mut data_type: u32 = 0;
@@ -1299,7 +1867,7 @@ fn read_hkcu_sz(subkey: &str, value_name: Option<&str>) -> Option<String> {
             std::ptr::null_mut(),
             &mut byte_len,
         );
-        if rc != 0 || (data_type != REG_SZ && data_type != REG_EXPAND_SZ) {
+        if rc != 0 || (data_type != REG_SZ && data_type != REG_EXPAND_SZ) || byte_len > 65536 {
             RegCloseKey(hkey);
             return None;
         }
@@ -1324,6 +1892,11 @@ fn read_hkcu_sz(subkey: &str, value_name: Option<&str>) -> Option<String> {
             .unwrap_or(actual_u16);
         Some(String::from_utf16_lossy(&buf[..nul]))
     }
+}
+
+fn read_hkcu_sz(subkey: &str, value_name: Option<&str>) -> Option<String> {
+    use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
+    read_reg_sz_root(HKEY_CURRENT_USER, subkey, value_name)
 }
 
 /// Inspects `HKCU\Software\Classes\Folder\shell\open\command` to check whether Rika is the
@@ -3281,6 +3854,193 @@ mod tests {
         assert_eq!(resolve_open_working_dir("https://github.com/GXUser7/Rika"), None);
         assert_eq!(resolve_open_working_dir(r"C:\Users\000\Desktop\Game.lnk"), None);
         assert_eq!(resolve_open_working_dir(""), None);
+    }
+
+    #[test]
+    fn test_photo_viewer_extension_detection() {
+        for ext in [
+            "png", "PNG", ".jpg", "JPEG", "webp", "gif", "bmp", "ico", "avif", "heic", "heif",
+            "tif", "tiff", "jxr", "jfif", "svg",
+        ] {
+            assert!(
+                is_photo_viewer_extension(ext),
+                "expected {ext} to be recognized as an image extension"
+            );
+        }
+        for non_img in ["txt", "pdf", "mp4", "mkv", "exe", "lnk", "zip", "rs", "", "."] {
+            assert!(
+                !is_photo_viewer_extension(non_img),
+                "expected {non_img} not to be treated as an image"
+            );
+        }
+
+        assert_eq!(
+            photo_extension_for_path(r"C:\Photos\Summer.JPG"),
+            Some(".jpg".to_string())
+        );
+        assert_eq!(
+            photo_extension_for_path(r"C:\Photos\icon.svg"),
+            Some(".svg".to_string())
+        );
+        assert_eq!(photo_extension_for_path(r"C:\Docs\notes.txt"), None);
+        assert_eq!(
+            photo_extension_for_path("https://example.com/photo.png"),
+            None
+        );
+        assert_eq!(
+            photo_extension_for_path("ms-photos:viewer?fileName=a.png"),
+            None
+        );
+        assert_eq!(photo_extension_for_path("C:\\bad\0.png"), None);
+    }
+
+    #[test]
+    fn test_windows_photos_aumid_matching() {
+        assert!(is_windows_photos_aumid(
+            "Microsoft.Windows.Photos_8wekyb3d8bbwe!App"
+        ));
+        assert!(is_windows_photos_aumid(
+            "  microsoft.windows.photos_8wekyb3d8bbwe!app  "
+        ));
+        assert!(!is_windows_photos_aumid(
+            "Microsoft.Windows.PhotosLegacy_8wekyb3d8bbwe!App"
+        ));
+        assert!(!is_windows_photos_aumid("PhotoViewer.FileAssoc.Tiff"));
+        assert!(!is_windows_photos_aumid("IrfanView.png"));
+        assert!(!is_windows_photos_aumid("ImageGlass.AssocFile.PNG"));
+        assert!(!is_windows_photos_aumid("Honeyview.png"));
+        assert!(!is_windows_photos_aumid("Photoshop.PNGFile.150"));
+        assert!(!is_windows_photos_aumid("MSEdgeHTM"));
+        assert!(!is_windows_photos_aumid(""));
+    }
+
+    #[test]
+    fn test_ms_photos_viewer_uri_encoding_and_normalization() {
+        assert_eq!(
+            build_ms_photos_viewer_uri(r"C:\Pictures\photo.jpg").as_deref(),
+            Some("ms-photos:viewer?fileName=C%3A%5CPictures%5Cphoto.jpg")
+        );
+        // Verbatim `\\?\` and `\\?\UNC\` prefixes + forward slashes must normalize cleanly
+        assert_eq!(
+            build_ms_photos_viewer_uri(r"\\?\C:\Pictures\photo.jpg").as_deref(),
+            Some("ms-photos:viewer?fileName=C%3A%5CPictures%5Cphoto.jpg")
+        );
+        assert_eq!(
+            build_ms_photos_viewer_uri("C:/Pictures/photo.jpg").as_deref(),
+            Some("ms-photos:viewer?fileName=C%3A%5CPictures%5Cphoto.jpg")
+        );
+        assert_eq!(
+            build_ms_photos_viewer_uri(r"\\?\UNC\nas\photos\img.png").as_deref(),
+            Some("ms-photos:viewer?fileName=%5C%5Cnas%5Cphotos%5Cimg.png")
+        );
+
+        // Cyrillic + spaces + URL-reserved symbols (#, &, %, +, =, ?, (, ), [, ])
+        let tricky = r"C:\Фото #1 & тест (100%)\a+b=c [2]?.png";
+        let uri = build_ms_photos_viewer_uri(tricky).expect("should encode tricky path");
+        let query_val = uri
+            .strip_prefix("ms-photos:viewer?fileName=")
+            .expect("must have viewer prefix");
+        for forbidden in ['#', '&', '+', '=', '?', ' ', '(', ')', '[', ']'] {
+            assert!(
+                !query_val.contains(forbidden),
+                "encoded fileName must not contain raw '{forbidden}': {query_val}"
+            );
+        }
+        let decoded = percent_encoding::percent_decode_str(query_val)
+            .decode_utf8()
+            .expect("valid UTF-8");
+        assert_eq!(decoded, tricky);
+
+        // Reject relative paths, URLs, NUL, and overly long URIs (triggers clean ShellExecuteW fallback)
+        assert_eq!(build_ms_photos_viewer_uri("photo.png"), None);
+        assert_eq!(build_ms_photos_viewer_uri(r"\photo.png"), None);
+        assert_eq!(build_ms_photos_viewer_uri("https://example.com/a.png"), None);
+        assert_eq!(build_ms_photos_viewer_uri("C:\\a\0.png"), None);
+        let huge = format!(r"C:\{}\img.png", "а".repeat(500));
+        assert_eq!(build_ms_photos_viewer_uri(&huge), None);
+    }
+
+    #[test]
+    fn test_sibling_image_collection_and_natural_order() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rika_photo_siblings_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let image_names = [
+            "img10.png",
+            "img2.png",
+            "img1.png",
+            "Alpha.jpg",
+            "zebra.webp",
+            "яблоко.png",
+            "арбуз.bmp",
+            "ёж.gif",
+        ];
+        for name in image_names {
+            std::fs::write(tmp_dir.join(name), b"img").unwrap();
+        }
+        // Non-images and a directory named with `.png` must be excluded
+        std::fs::write(tmp_dir.join("notes.txt"), b"txt").unwrap();
+        std::fs::write(tmp_dir.join("clip.mp4"), b"mp4").unwrap();
+        std::fs::create_dir_all(tmp_dir.join("folder.png")).unwrap();
+
+        let target = tmp_dir.join("img2.png");
+        let ordered = collect_sibling_images_in_folder(&target, 256);
+        let names: Vec<String> = ordered
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+
+        // Clicked image is first, followed in natural Windows Explorer order (numeric + Latin before Cyrillic)
+        assert_eq!(
+            names,
+            vec![
+                "img2.png",
+                "img10.png",
+                "zebra.webp",
+                "арбуз.bmp",
+                "ёж.gif",
+                "яблоко.png",
+                "Alpha.jpg",
+                "img1.png",
+            ]
+        );
+
+        // Windowed cap keeps clicked target at index 0 alongside its closest natural neighbors
+        let capped = collect_sibling_images_in_folder(&target, 4);
+        let capped_names: Vec<String> = capped
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(capped_names.len(), 4);
+        assert_eq!(capped_names[0], "img2.png");
+        assert!(capped_names.contains(&"img1.png".to_string()));
+        assert!(capped_names.contains(&"img10.png".to_string()));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_photo_launch_fallback_guards() {
+        // Non-images, URLs, missing files, and directories with image-like names must return false
+        // so `open_item` cleanly falls back to `ShellExecuteW`.
+        assert!(!try_open_photo_in_windows_photos(""));
+        assert!(!try_open_photo_in_windows_photos("https://example.com/a.png"));
+        assert!(!try_open_photo_in_windows_photos(r"C:\Windows\win.ini"));
+        assert!(!try_open_photo_in_windows_photos(
+            r"C:\__rika_nonexistent_photo_12345__.png"
+        ));
+
+        let fake_dir = std::env::temp_dir().join(format!(
+            "rika_photo_dir_guard_{}.png",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&fake_dir);
+        assert!(!try_open_photo_in_windows_photos(&fake_dir.to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&fake_dir);
     }
 
     #[cfg(all(target_os = "windows", not(target_env = "msvc"), target_arch = "x86_64"))]
