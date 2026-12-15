@@ -2,13 +2,16 @@
 
 mod analytics;
 mod archive;
+mod background;
 mod config;
 mod delete_ops;
+mod folder_size;
 mod fs_ops;
 mod gdrive;
 mod network;
 mod preview;
 mod shell_actions;
+mod tray;
 mod updater;
 mod video_thumb;
 mod win_shell;
@@ -46,7 +49,8 @@ const SVG_SANDBOX_CSP: &str = "default-src 'none'; sandbox";
 
 #[derive(Debug)]
 enum UserEvent {
-    RpcRequest(String),
+    RpcRequest(RpcIncoming, Option<background::Operation>),
+    Tray(tray::Action),
     RpcResponse {
         id: u64,
         ok: bool,
@@ -121,6 +125,7 @@ struct SharedState {
     search_gen: Arc<AtomicU64>,
     props_modal_gen: Arc<AtomicU64>,
     props_preview_gen: Arc<AtomicU64>,
+    folder_size_gen: Arc<AtomicU64>,
     hwnd: Arc<AtomicIsize>,
 }
 
@@ -135,6 +140,7 @@ impl Clone for SharedState {
             search_gen: Arc::clone(&self.search_gen),
             props_modal_gen: Arc::clone(&self.props_modal_gen),
             props_preview_gen: Arc::clone(&self.props_preview_gen),
+            folder_size_gen: Arc::clone(&self.folder_size_gen),
             hwnd: Arc::clone(&self.hwnd),
         }
     }
@@ -296,6 +302,26 @@ fn build_response(
     builder
         .body(body)
         .unwrap_or_else(|_| Response::new(Cow::Borrowed(b"Response build error".as_slice())))
+}
+
+// WebView2 enters this callback on the window thread. Keep embedded resources
+// immediate, but defer disk access, Shell/COM calls and PNG encoding to workers.
+// Pass the original request through the same validation and cache paths.
+fn dispatch_custom_protocol(
+    media_pool: &rayon::ThreadPool,
+    req: Request<Vec<u8>>,
+    cfg_state: &Arc<Mutex<config::RikaConfig>>,
+    active_dirs: &Arc<Mutex<Vec<PathBuf>>>,
+    reply: impl FnOnce(Response<Cow<'static, [u8]>>) + Send + 'static,
+) {
+    match req.uri().path() {
+        "/file-icon" | "/app-icon" | "/video-thumb" | "/local-file" => {
+            let cfg = Arc::clone(cfg_state);
+            let dirs = Arc::clone(active_dirs);
+            media_pool.spawn_fifo(move || reply(handle_custom_protocol(req, &cfg, &dirs)));
+        }
+        _ => reply(handle_custom_protocol(req, cfg_state, active_dirs)),
+    }
 }
 
 fn handle_custom_protocol(
@@ -820,6 +846,7 @@ fn prepare_for_delete(state: &SharedState, paths: &[String]) -> Option<String> {
     //    Rayon FindFirstFileExW / read_dir handles inside target folders close ASAP.
     state.props_preview_gen.fetch_add(1, Ordering::SeqCst);
     state.props_modal_gen.fetch_add(1, Ordering::SeqCst);
+    state.folder_size_gen.fetch_add(1, Ordering::SeqCst);
     state.search_gen.fetch_add(1, Ordering::SeqCst);
 
     // 2. Save current watched_path and pause DirWatchState so notify's FILE_LIST_DIRECTORY
@@ -1062,7 +1089,12 @@ fn first_item_label(paths: &[String]) -> String {
     }
 }
 
-fn dispatch_rpc(req: RpcIncoming, proxy: EventLoopProxy<UserEvent>, state: SharedState) {
+fn dispatch_rpc(
+    req: RpcIncoming,
+    proxy: EventLoopProxy<UserEvent>,
+    state: SharedState,
+    operation: Option<background::Operation>,
+) {
     // Fast window controls on main thread
     if matches!(
         req.method.as_str(),
@@ -1109,7 +1141,19 @@ fn dispatch_rpc(req: RpcIncoming, proxy: EventLoopProxy<UserEvent>, state: Share
         return;
     }
 
+    // Assign generations on the event loop: a late-starting RPC worker must not
+    // restart a cancelled scan or invalidate a newer folder's result.
+    let folder_size_ticket = if matches!(req.method.as_str(), "folder_size" | "cancel_folder_size") {
+        state
+            .folder_size_gen
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1)
+    } else {
+        0
+    };
+
     thread::spawn(move || {
+        let _operation = operation;
         let result: Result<Value, String> = match req.method.as_str() {
             "bootstrap" => {
                 let cfg = state.cfg.lock().map(|g| g.clone()).unwrap_or_default();
@@ -1303,6 +1347,21 @@ fn dispatch_rpc(req: RpcIncoming, proxy: EventLoopProxy<UserEvent>, state: Share
                         .and_then(|p| serde_json::to_value(p).map_err(|e| e.to_string()))
                 }
             }
+            "cancel_folder_size" => Ok(json!(null)),
+            "folder_size" => {
+                let path = req.params["path"].as_str().unwrap_or("");
+                if is_virtual_path(path)
+                    || !Path::new(path).is_absolute()
+                    || path.starts_with(['\\', '/'])
+                {
+                    Err("Размер недоступен для этой папки".into())
+                } else {
+                    folder_size::measure(Path::new(path), || {
+                        state.folder_size_gen.load(Ordering::Relaxed) != folder_size_ticket
+                    })
+                    .map(|bytes| json!(bytes))
+                }
+            }
             "analyze_properties" => {
                 let path = req.params["path"].as_str().unwrap_or("");
                 if is_virtual_path(path) {
@@ -1349,6 +1408,12 @@ fn dispatch_rpc(req: RpcIncoming, proxy: EventLoopProxy<UserEvent>, state: Share
                 let old_path = req.params["path"].as_str().unwrap_or("");
                 let new_name = req.params["new_name"].as_str().unwrap_or("");
                 fs_ops::rename_item(old_path, new_name).map(|p| json!({ "path": p }))
+            }
+            "rename_batch" => {
+                let paths: Vec<String> =
+                    serde_json::from_value(req.params["paths"].clone()).unwrap_or_default();
+                let base = req.params["base"].as_str().unwrap_or("");
+                fs_ops::rename_batch(&paths, base).map(|paths| json!({ "paths": paths }))
             }
             "delete_items" => {
                 let paths: Vec<String> =
@@ -1793,6 +1858,30 @@ fn spawn_update_scheduler(
     });
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CloseAction {
+    Background,
+    Exit,
+}
+
+fn close_action(event: &Event<'_, UserEvent>, busy: bool) -> Option<CloseAction> {
+    match event {
+        // Explicit shutdown (e.g. updater restart) is not a request to hide.
+        Event::UserEvent(UserEvent::ExitApp) => return Some(CloseAction::Exit),
+        Event::WindowEvent {
+            event: WindowEvent::CloseRequested,
+            ..
+        } => {}
+        Event::UserEvent(UserEvent::WindowAction(action)) if action == "win_close" => {}
+        _ => return None,
+    }
+    Some(if busy {
+        CloseAction::Background
+    } else {
+        CloseAction::Exit
+    })
+}
+
 fn main() -> wry::Result<()> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -1830,6 +1919,7 @@ fn main() -> wry::Result<()> {
         search_gen: Arc::new(AtomicU64::new(0)),
         props_modal_gen: Arc::new(AtomicU64::new(0)),
         props_preview_gen: Arc::new(AtomicU64::new(0)),
+        folder_size_gen: Arc::new(AtomicU64::new(0)),
         hwnd: Arc::new(AtomicIsize::new(0)),
     };
 
@@ -1869,6 +1959,8 @@ fn main() -> wry::Result<()> {
 
     let proto_cfg = Arc::clone(&cfg_state);
     let proto_dirs = Arc::clone(&active_dirs);
+    let operations = background::Operations::default();
+    let ipc_operations = operations.clone();
     let ipc_proxy = proxy.clone();
     let dnd_proxy = proxy.clone();
     let last_dnd_over = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
@@ -1883,12 +1975,24 @@ fn main() -> wry::Result<()> {
         use wry::WebViewBuilderExtWindows;
         webview_builder = webview_builder.with_browser_accelerator_keys(false);
     }
+    // Bound concurrent extractions without competing with Rayon directory scans.
+    let media_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(3)
+        .thread_name(|i| format!("rika-media-{i}"))
+        .build()
+        .map_err(std::io::Error::other)?;
     let webview = webview_builder
-        .with_custom_protocol("rika".into(), move |_id, request| {
-            handle_custom_protocol(request, &proto_cfg, &proto_dirs)
+        .with_asynchronous_custom_protocol("rika".into(), move |_id, request, responder| {
+            dispatch_custom_protocol(&media_pool, request, &proto_cfg, &proto_dirs, move |resp| {
+                responder.respond(resp);
+            });
         })
         .with_ipc_handler(move |msg| {
-            let _ = ipc_proxy.send_event(UserEvent::RpcRequest(msg.body().to_string()));
+            if let Ok(req) = serde_json::from_str::<RpcIncoming>(msg.body()) {
+                // Register before queueing: Alt+F4 can beat the worker's first progress event.
+                let operation = ipc_operations.track(&req.method);
+                let _ = ipc_proxy.send_event(UserEvent::RpcRequest(req, operation));
+            }
         })
         .with_drag_drop_handler(move |ev| {
             // Suppress self-drop overlay while dragging files OUT of Rika via Windows OLE
@@ -1961,23 +2065,51 @@ fn main() -> wry::Result<()> {
         .with_url("http://rika.localhost/")
         .build(&window)?;
 
+    let mut tray_icon = None;
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
 
-        match event {
-            Event::WindowEvent {
-                event: WindowEvent::CloseRequested,
-                ..
+        match close_action(&event, operations.busy()) {
+            Some(CloseAction::Background) => {
+                if tray_icon.is_none() {
+                    tray_icon = tray::Icon::add(&window, &proxy);
+                    if tray_icon.is_some() {
+                        window.set_visible(false);
+                    } else {
+                        // Explorer or the notification area may not be available.
+                        window.set_minimized(true);
+                    }
+                }
+                return;
             }
-            | Event::UserEvent(UserEvent::ExitApp) => {
+            Some(CloseAction::Exit) => {
+                drop(tray_icon.take());
                 stop_watcher(&shared_state.watch);
                 network::cleanup_rclone_mounts();
                 *control_flow = ControlFlow::Exit;
+                return;
             }
-            Event::UserEvent(UserEvent::RpcRequest(raw)) => {
-                if let Ok(req) = serde_json::from_str::<RpcIncoming>(&raw) {
-                    dispatch_rpc(req, proxy.clone(), shared_state.clone());
+            None => {}
+        }
+
+        match event {
+            Event::UserEvent(UserEvent::Tray(tray::Action::Restore)) => {
+                if tray_icon.take().is_some() {
+                    window.set_visible(true);
+                    window.set_minimized(false);
+                    window.set_focus();
+                    let _ = webview.focus();
                 }
+            }
+            Event::UserEvent(UserEvent::Tray(tray::Action::Menu)) => {
+                if let Some(icon) = &tray_icon
+                    && let Some(action) = icon.menu(operations.busy())
+                {
+                    let _ = proxy.send_event(action);
+                }
+            }
+            Event::UserEvent(UserEvent::RpcRequest(req, operation)) => {
+                dispatch_rpc(req, proxy.clone(), shared_state.clone(), operation);
             }
             Event::UserEvent(UserEvent::RpcResponse { id, ok, payload }) => {
                 let msg = json!({ "id": id, "ok": ok, "data": payload }).to_string();
@@ -2094,11 +2226,6 @@ fn main() -> wry::Result<()> {
                 }
                 "win_minimize" => window.set_minimized(true),
                 "win_maximize" => window.set_maximized(!window.is_maximized()),
-                "win_close" => {
-                    stop_watcher(&shared_state.watch);
-                    network::cleanup_rclone_mounts();
-                    *control_flow = ControlFlow::Exit;
-                }
                 _ => {}
             },
             _ => {}
@@ -2109,6 +2236,17 @@ fn main() -> wry::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_close_and_updater_exit_have_different_policies() {
+        let button = Event::UserEvent(UserEvent::WindowAction("win_close".into()));
+        assert_eq!(close_action(&button, true), Some(CloseAction::Background));
+        assert_eq!(close_action(&button, false), Some(CloseAction::Exit));
+        let exit = Event::UserEvent(UserEvent::ExitApp);
+        assert_eq!(close_action(&exit, true), Some(CloseAction::Exit));
+        let minimize = Event::UserEvent(UserEvent::WindowAction("win_minimize".into()));
+        assert_eq!(close_action(&minimize, true), None);
+    }
 
     #[test]
     fn test_local_file_mime_allowlist_and_svg_sandbox() {
@@ -2181,6 +2319,44 @@ mod tests {
             gate.should_emit(Some(100), 3500, 1000, t0 + Duration::from_millis(120)),
             Some((1000, 1000))
         );
+    }
+
+    #[test]
+    fn media_protocol_leaves_the_window_thread_and_static_assets_do_not_wait() {
+        let cfg = Arc::new(Mutex::new(config::RikaConfig::default()));
+        let dirs = Arc::new(Mutex::new(Vec::new()));
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let caller = thread::current().id();
+        let request = |route: &str| {
+            let (send, receive) = std::sync::mpsc::channel();
+            let req = Request::builder()
+                .uri(format!("http://rika.localhost{route}"))
+                .body(Vec::new())
+                .unwrap();
+            dispatch_custom_protocol(&pool, req, &cfg, &dirs, move |resp| {
+                send.send((thread::current().id(), resp.status())).unwrap();
+            });
+            receive
+        };
+        // Stall the sole worker to exercise the exact event-loop boundary.
+        let (resume, wait) = std::sync::mpsc::channel();
+        pool.spawn_fifo(move || {
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+        });
+        let pending = ["/file-icon", "/app-icon", "/video-thumb", "/local-file"].map(request);
+        assert_eq!(
+            request("/app.js").try_recv().unwrap(),
+            (caller, StatusCode::OK)
+        );
+        resume.send(()).unwrap();
+        for response in pending {
+            let (worker, status) = response.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_ne!(worker, caller);
+            assert_eq!(status, StatusCode::BAD_REQUEST); // no path/src supplied
+        }
     }
 
     #[test]
@@ -2279,6 +2455,7 @@ mod tests {
             search_gen: Arc::new(AtomicU64::new(10)),
             props_modal_gen: Arc::new(AtomicU64::new(20)),
             props_preview_gen: Arc::new(AtomicU64::new(30)),
+            folder_size_gen: Arc::new(AtomicU64::new(40)),
             hwnd: Arc::new(AtomicIsize::new(0)),
         };
 
@@ -2287,6 +2464,7 @@ mod tests {
         assert_eq!(state.search_gen.load(Ordering::SeqCst), 11);
         assert_eq!(state.props_modal_gen.load(Ordering::SeqCst), 21);
         assert_eq!(state.props_preview_gen.load(Ordering::SeqCst), 31);
+        assert_eq!(state.folder_size_gen.load(Ordering::SeqCst), 41);
         let g = watch.lock().unwrap();
         assert!(g.watched_path.is_empty());
         assert_eq!(g.generation.load(Ordering::SeqCst), 4);

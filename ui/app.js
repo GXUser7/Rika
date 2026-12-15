@@ -409,6 +409,7 @@
       show_hidden: false,
       show_extensions: true,
       show_thumbnails: true,
+      show_folder_sizes: false,
       single_click_open: false,
       confirm_delete: false,
       search_live: true,
@@ -827,19 +828,18 @@
     return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
-  function localFileUrl(path) {
+  function localFileUrl(path, version = state.bgCacheBust) {
     if (path === '__RICO_BG__') return '/assets/rico.jpg';
-    return `/local-file?path=${encodeURIComponent(path)}&v=${state.bgCacheBust}`;
+    return `/local-file?path=${encodeURIComponent(path)}&v=${version}`;
   }
 
   const EMBEDDED_ICON_EXTS = new Set(['exe', 'ico', 'lnk', 'url', 'scr']);
-  const embeddedIconStatus = new Map(); // url -> 'hit' | 'miss'
+  const missingVisuals = new Set();
 
   const VIDEO_THUMB_EXTS = new Set([
     'mp4', 'mkv', 'webm', 'mov', 'avi', 'wmv', 'm4v', 'flv',
     'm2ts', '3gp', 'ogv', 'mpg', 'mpeg', 'asf', 'vob'
   ]);
-  const videoThumbStatus = new Map(); // url -> 'hit' | 'miss'
 
   const ARCHIVE_EXTS = new Set(['zip', '7z', 'rar', 'tar', 'gz', 'tgz', 'xz', 'bz2', 'iso', 'cab']);
 
@@ -880,19 +880,6 @@
     return `/video-thumb?path=${encodeURIComponent(path)}&size=${size}${v}`;
   }
 
-  function renderVideoThumbInner(item, ic, size = 256) {
-    const url = videoThumbUrl(item.path, size, item.modified_ms || 0);
-    if (videoThumbStatus.get(url) === 'miss') {
-      return { extraCls: '', html: ic.svg };
-    }
-    const isHit = videoThumbStatus.get(url) === 'hit';
-    const imgHtml = `<img class="video-thumb-img" src="${url}" data-vthumb-key="${escapeHtml(url)}" loading="lazy" decoding="async" draggable="false" alt="">`;
-    return {
-      extraCls: isHit ? ' has-video-thumb' : '',
-      html: `${ic.svg}${imgHtml}`
-    };
-  }
-
   function embeddedIconUrl(item, size = 32) {
     if (!item || item.is_dir || !item.path) return null;
     if (isGDrivePath(item.path) || isTrashPath(item.path)) return null;
@@ -904,71 +891,42 @@
     return `/file-icon?path=${encodeURIComponent(item.path)}&size=${size}&v=${item.modified_ms || 0}`;
   }
 
-  function renderRealIconInner(item, ic, size = 32) {
-    const url = embeddedIconUrl(item, size);
-    if (!url || embeddedIconStatus.get(url) === 'miss') {
-      return { extraCls: '', html: ic.svg };
-    }
-    const isHit = embeddedIconStatus.get(url) === 'hit';
-    const imgHtml = `<img class="file-real-ico" src="${url}" data-ico-key="${escapeHtml(url)}" loading="lazy" decoding="async" draggable="false" alt="">`;
-    return {
-      extraCls: isHit ? ' has-real-ico' : '',
-      html: `${ic.svg}${imgHtml}`
-    };
+  // Never hide a placeholder based on another element's load. A re-render
+  // creates a new image which may not have decoded yet, even on a cache hit.
+  function renderFileVisual(ic, url, cls = 'file-real-ico') {
+    if (!url || missingVisuals.has(url)) return ic.svg;
+    return `${ic.svg}<img class="${cls}" src="${escapeHtml(url)}" loading="lazy" decoding="async" draggable="false" alt="">`;
   }
 
   function renderFileIconBoxHtml(item, ic, size = 32, extraStyle = '') {
-    const r = renderRealIconInner(item, ic, size);
     const st = extraStyle ? ` style="${extraStyle}"` : '';
-    return `<div class="f-icon-box ${ic.cls}${r.extraCls}"${st}>${r.html}</div>`;
+    return `<div class="f-icon-box ${ic.cls}"${st}>${renderFileVisual(ic, embeddedIconUrl(item, size))}</div>`;
   }
 
-  // Global CSP-safe capture listeners for lazy embedded file icons & static video thumbnails
-  document.addEventListener('load', (e) => {
-    const img = e.target;
-    if (!(img instanceof HTMLImageElement)) return;
-    if (img.classList.contains('file-real-ico')) {
-      if (img.naturalWidth > 0) {
-        const k = img.dataset.icoKey;
-        if (k) {
-          if (embeddedIconStatus.size > 1000) embeddedIconStatus.clear();
-          embeddedIconStatus.set(k, 'hit');
-        }
-        img.parentElement?.classList.add('has-real-ico');
-      }
-    } else if (img.classList.contains('video-thumb-img')) {
-      if (img.naturalWidth > 0) {
-        const k = img.dataset.vthumbKey;
-        if (k) {
-          if (videoThumbStatus.size > 1000) videoThumbStatus.clear();
-          videoThumbStatus.set(k, 'hit');
-        }
-        img.parentElement?.classList.add('has-video-thumb');
-      }
-    }
+  // Capture events once for all views, including elements inserted by innerHTML.
+  document.addEventListener('load', ({ target: img }) => {
+    if (!(img instanceof HTMLImageElement) || !img.naturalWidth) return;
+    if (img.classList.contains('file-real-ico')) img.parentElement?.classList.add('has-real-ico');
+    else if (img.classList.contains('file-thumb-img')) img.parentElement?.classList.add('has-thumb');
+    else if (img.matches('.preview-media, .ctx-app-ico')) img.classList.add('ready');
   }, true);
 
-  document.addEventListener('error', (e) => {
-    const img = e.target;
+  document.addEventListener('error', ({ target: img }) => {
     if (!(img instanceof HTMLImageElement)) return;
-    if (img.classList.contains('file-real-ico')) {
-      const k = img.dataset.icoKey;
-      if (k) {
-        if (embeddedIconStatus.size > 1000) embeddedIconStatus.clear();
-        embeddedIconStatus.set(k, 'miss');
+    if (img.matches('.file-real-ico, .file-thumb-img')) {
+      // Only memoize versioned Shell failures, not transient image read errors.
+      const url = img.getAttribute('src');
+      if (url && !url.startsWith('/local-file?')) {
+        if (missingVisuals.size >= 1000) missingVisuals.clear();
+        missingVisuals.add(url);
       }
-      img.parentElement?.classList.remove('has-real-ico');
       img.remove();
-    } else if (img.classList.contains('video-thumb-img')) {
-      const k = img.dataset.vthumbKey;
-      if (k) {
-        if (videoThumbStatus.size > 1000) videoThumbStatus.clear();
-        videoThumbStatus.set(k, 'miss');
-      }
-      img.parentElement?.classList.remove('has-video-thumb');
+    } else if (img.classList.contains('preview-media')) {
+      const label = img.parentElement?.querySelector('.preview-placeholder span');
+      if (label) label.textContent = 'Предпросмотр недоступен';
       img.remove();
-    } else if (img.classList.contains('preview-video-thumb')) {
-      img.dataset.thumbFailed = '1';
+    } else if (img.classList.contains('ctx-app-ico')) {
+      img.remove();
     }
   }, true);
 
@@ -1494,9 +1452,7 @@
     state.renamingPath = null;
     state.selected.clear();
     state.lastSelectedPath = null;
-    state.previewPath = null;
-    state.previewData = null;
-    state.folderMiniStats = null;
+    clearPreview();
     rika('cancel_properties_scan', { scope: 'preview' }).catch(() => {});
     state.listing = null;
     state.dirError = null;
@@ -1947,6 +1903,20 @@
      LIVE PREVIEW LOADER (GUARDS VIRTUAL __GDRIVE__ PATHS!)
      ===================================================================== */
   let previewReqSeq = 0;
+  function clearPreview() {
+    ++previewReqSeq;
+    state.previewPath = null;
+    state.previewData = null;
+    state.previewLoading = false;
+    state.folderMiniStats = null;
+  }
+
+  function clearStalePreview() {
+    if (!state.previewPath || (state.selected.size === 1 && state.selected.has(state.previewPath))) return false;
+    clearPreview();
+    return true;
+  }
+
   async function loadPreviewForSelection() {
     if (state.config.right_mode !== 'preview' || isInSettings()) return;
     const sel = [...state.selected];
@@ -1955,6 +1925,9 @@
     if (sel.length === 1) {
       const item = entries.find(e => e.path === sel[0]);
       if (!item) return;
+
+      const mySeq = ++previewReqSeq;
+      state.previewLoading = false;
 
       // Recycle Bin items: show clean deleted-item metadata panel
       if (isTrashPath(item.path)) {
@@ -2004,7 +1977,6 @@
         state.previewData = null;
         state.folderMiniStats = null;
         renderRightPaneOnly();
-        const mySeq = ++previewReqSeq;
         try {
           const stats = await rika('analyze_properties', { path: item.path, sha256: false, scope: 'preview' });
           if (mySeq !== previewReqSeq) return;
@@ -2015,16 +1987,15 @@
       }
 
       rika('cancel_properties_scan', { scope: 'preview' }).catch(() => {});
-      if (state.previewPath === item.path && state.previewData) return;
+      if (state.previewPath === item.path && state.previewData?.modified_ms === (item.modified_ms || 0)) return;
       state.previewPath = item.path;
       state.previewLoading = true;
       state.previewData = null;
       renderRightPaneOnly();
-      const mySeq = ++previewReqSeq;
       try {
         const prev = await rika('read_preview', { path: item.path });
         if (mySeq !== previewReqSeq) return;
-        state.previewData = prev;
+        state.previewData = { ...prev, modified_ms: item.modified_ms || 0 };
         state.previewLoading = false;
         renderRightPaneOnly();
       } catch (_) {
@@ -2133,9 +2104,7 @@
       );
     }
     if (state.previewPath && deletedPaths.some(dp => isSameOrDescendantPath(state.previewPath, dp))) {
-      state.previewPath = null;
-      state.previewData = null;
-      state.folderMiniStats = null;
+      clearPreview();
     }
     if (state.config.right_mode === 'dual' && state.dualPath && state.dualPath !== '__PC__') {
       if (deletedPaths.some(dp => isSameOrDescendantPath(state.dualPath, dp))) {
@@ -2276,6 +2245,7 @@
       rpcError = err;
     } finally {
       deleteInFlight = false;
+      if (folderSizes) measureNextFolder(folderSizes);
     }
 
     if (rpcError) {
@@ -2339,6 +2309,7 @@
           showToast(err.message, 4800);
         } finally {
           deleteInFlight = false;
+          if (folderSizes) measureNextFolder(folderSizes);
         }
       };
       if (state.config.confirm_delete || permanent) {
@@ -2540,7 +2511,83 @@
     inp.onkeydown = e => { if (e.key === 'Enter') go(); if (e.key === 'Escape') closeModal(); };
   }
 
+  function openBatchRenameModal() {
+    const dir = currentPath();
+    if (isInGDrive() || isInTrash() || dir === '__PC__' || (state.search.trim() && state.config.search_subfolders)) {
+      showToast('Для массового переименования откройте папку с файлами');
+      return;
+    }
+
+    // Snapshot the pane, not Set insertion order or the context-menu target.
+    // Date groups can reorder entries; a collapsed group must not be renamed unseen.
+    const paths = Array.from(document.querySelectorAll('#fileViewport [data-entry-path]'), el => el.dataset.entryPath)
+      .filter(path => state.selected.has(path));
+    const byPath = new Map((state.listing?.entries || []).map(item => [item.path, item]));
+    if (paths.length !== state.selected.size || paths.some(path => !byPath.has(path))) {
+      showToast('Раскройте группы и проверьте выделение перед переименованием');
+      return;
+    }
+    const items = paths.map(path => byPath.get(path));
+    const extension = item => {
+      const dot = item.name.lastIndexOf('.');
+      return !item.is_dir && dot > 0 ? item.name.slice(dot) : '';
+    };
+
+    openModal(`
+      <form class="simple-modal" id="batchRename">
+        <h3>Переименовать элементы (${paths.length})</h3>
+        <label for="batchBase">Общее имя без расширения</label>
+        <input class="modal-input" id="batchBase" required autocomplete="off" />
+        <div style="font-size:12px;color:var(--on-surface-variant)">Нумерация по порядку в списке. Расширения сохранятся.</div>
+        <div class="del-items-preview" id="batchPreview" aria-live="polite"></div>
+        <div class="modal-footer">
+          <button type="button" class="pill-btn sm sl" id="batchCancel">Отмена</button>
+          <button type="submit" class="pill-btn sm primary sl">Переименовать</button>
+        </div>
+      </form>
+    `);
+    const form = document.getElementById('batchRename');
+    const input = document.getElementById('batchBase');
+    const preview = document.getElementById('batchPreview');
+    const first = items[0];
+    input.value = first.name.slice(0, first.name.length - extension(first).length);
+    input.oninput = () => {
+      const base = input.value.trim();
+      form.querySelector('[type=submit]').disabled = !base;
+      preview.innerHTML = !base ? '' : items.slice(0, 3).map((item, i) => {
+        const label = escapeHtml(`${item.name} → ${base} (${i + 1})${extension(item)}`);
+        return `<div class="del-item-pill" title="${label}">${label}</div>`;
+      }).join('') + (items.length > 3 ? `<div class="del-item-pill">Ещё: ${items.length - 3}</div>` : '');
+    };
+    input.oninput();
+    input.focus();
+    input.select();
+    document.getElementById('batchCancel').onclick = closeModal;
+    let submitted = false;
+    const tabId = state.activeTabId;
+    form.onsubmit = async e => {
+      e.preventDefault();
+      const base = input.value.trim();
+      if (submitted || !base) return;
+      submitted = true;
+      closeModal();
+      try {
+        const result = await rika('rename_batch', { paths, base });
+        if (state.activeTabId === tabId && pathEq(currentPath(), dir)) {
+          state.selected = new Set(result.paths);
+          state.lastSelectedPath = result.paths[0];
+        }
+        showToast(`Переименовано: ${result.paths.length}`);
+      } catch (err) {
+        showToast(err.message, 6000);
+      } finally {
+        if (pathEq(currentPath(), dir)) await refreshCurrentDir(true);
+      }
+    };
+  }
+
   function startRename() {
+    if (state.selected.size > 1) return openBatchRenameModal();
     if (state.selected.size !== 1) return;
     resetTypeAhead();
     state.renamingPath = [...state.selected][0];
@@ -3815,15 +3862,10 @@
         }
         listEl.innerHTML = items.map((app, idx) => `
           <button class="ctx-item sl" data-ow-idx="${idx}" title="${escapeHtml(app.exe_path || app.name)}">
-            ${app.icon_key
-              ? `<img class="ctx-app-ico" src="/app-icon?src=${encodeURIComponent(app.icon_key)}" width="16" height="16" alt="">`
-              : ICONS.apps}
+            ${app.icon_key ? `<img class="ctx-app-ico" src="/app-icon?src=${encodeURIComponent(app.icon_key)}" decoding="async" width="16" height="16" alt="">` : ''}
+            ${ICONS.apps}
             <span>${escapeHtml(app.name)}</span>
           </button>`).join('');
-        // CSP-safe error handler for app icons (never inline onerror=!)
-        listEl.querySelectorAll('img.ctx-app-ico').forEach(img => {
-          img.addEventListener('error', () => { img.style.display = 'none'; }, { once: true });
-        });
         listEl.querySelectorAll('[data-ow-idx]').forEach(btn => {
           btn.onclick = () => {
             const app = items[Number(btn.dataset.owIdx)];
@@ -4052,6 +4094,7 @@
 
       { sec: 'files', title: 'Скрытые и системные файлы', kw: 'hidden system скрытые системные файлы', html: toggleRow('show_hidden', 'Показывать скрытые и системные файлы', 'Файлы с атрибутами Hidden и System', ICONS.eye) },
       { sec: 'files', title: 'Показывать расширения файлов', kw: 'extensions расширения файлов .txt .rs', html: toggleRow('show_extensions', 'Показывать расширения файлов', 'Отображать .txt, .png, .7z в именах', ICONS.fileCode) },
+      { sec: 'files', title: 'Размеры папок', kw: 'размер папок папки folder size', html: toggleRow('show_folder_sizes', 'Показывать размеры папок', 'В фоне, только для видимых папок на локальных дисках', ICONS.folderOpen) },
       { sec: 'files', title: 'Миниатюры изображений', kw: 'thumbnails preview миниатюры превью картинки', html: toggleRow('show_thumbnails', 'Миниатюры изображений в плитках', 'Загружать превью фото в режиме плиток', ICONS.fileImage) },
       { sec: 'files', title: 'Открытие одиночным кликом', kw: 'single click double click клик открытие', html: toggleRow('single_click_open', 'Открывать папки и файлы одним кликом', 'Вместо двойного клика', ICONS.folderOpen) },
       { sec: 'files', title: 'Подтверждение удаления', kw: 'confirm delete подтверждение удаление корзина', html: toggleRow('confirm_delete', 'Подтверждать удаление в Корзину', 'Спрашивать перед отправкой файлов в Корзину', ICONS.trash) },
@@ -4626,6 +4669,10 @@
               <div class="st-row-right"><button data-st-toggle="show_extensions"><span class="m3-switch ${cfg.show_extensions ? 'on' : ''}"></span></button></div>
             </div>
             <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.folderOpen}</span><div class="st-row-text"><span class="st-row-title">Показывать размеры папок</span><span class="st-row-sub">В фоне, только для видимых папок на локальных дисках</span></div></div>
+              <div class="st-row-right"><button data-st-toggle="show_folder_sizes"><span class="m3-switch ${cfg.show_folder_sizes ? 'on' : ''}"></span></button></div>
+            </div>
+            <div class="st-row-item">
               <div class="st-row-left"><span class="st-row-ico">${ICONS.fileImage}</span><div class="st-row-text"><span class="st-row-title">Миниатюры изображений</span><span class="st-row-sub">Показывать превью картинок в режиме плиток</span></div></div>
               <div class="st-row-right"><button data-st-toggle="show_thumbnails"><span class="m3-switch ${cfg.show_thumbnails ? 'on' : ''}"></span></button></div>
             </div>
@@ -4805,6 +4852,8 @@
         ['Открыть настройки', 'Ctrl + ,'],
         ['Новая папка', 'Ctrl + Shift + N'],
         ['Копировать / Вырезать / Вставить', 'Ctrl + C / X / V'],
+        ['Перемещение по строкам', '↑ / ↓'],
+        ['Соседний элемент в плитках и компактном виде', '← / →'],
         ['Выделить всё', 'Ctrl + A'],
         ['Переименовать', 'F2'],
         ['Обновить папку', 'F5'],
@@ -5667,6 +5716,102 @@
     return false;
   }
 
+  // Sizes belong to this directory snapshot, not the global preview or Properties
+  // scan. Selection and view changes reuse them; a new listing (including F5) does not.
+  let folderSizes = null;
+
+  function canShowFolderSizes() {
+    const cur = currentPath();
+    if (!state.config.show_folder_sizes || !state.listing || state.loadingDir ||
+        !pathEq(cur, state.listing.path) || (state.search.trim() && state.config.search_subfolders) ||
+        !/^[a-z]:[\\/]/i.test(cur)) return false;
+    return state.drives.some(d => d.letter === cur.slice(0, 2).toUpperCase() && !d.is_network);
+  }
+
+  function stopFolderSizes() {
+    const view = folderSizes;
+    if (!view) return;
+    folderSizes = null;
+    view.observer?.disconnect();
+    clearTimeout(view.timer);
+    if (view.running) rika('cancel_folder_size').catch(() => {});
+  }
+
+  function folderSizeTitle(bytes) {
+    return bytes === null ? 'Не удалось прочитать папку. F5 — повторить' : 'Размер содержимого без ссылок и точек повторного анализа';
+  }
+
+  async function measureNextFolder(view) {
+    if (view !== folderSizes || view.running || view.timer || deleteInFlight) return;
+    const path = view.visible.keys().next().value;
+    if (!path) return;
+    view.running = path;
+    let bytes;
+    try {
+      bytes = await rika('folder_size', { path });
+    } catch (err) {
+      // Keep interrupted items eligible when they come back into view.
+      if (err.message !== 'cancelled') bytes = null;
+    }
+    if (view !== folderSizes) return;
+    view.running = null;
+    if (bytes !== undefined) {
+      view.results.set(path, bytes);
+      const cell = view.visible.get(path);
+      if (cell) {
+        cell.textContent = formatSize(bytes);
+        cell.title = folderSizeTitle(bytes);
+        view.observer.unobserve(cell);
+        view.visible.delete(path);
+      }
+    }
+    measureNextFolder(view);
+  }
+
+  function bindFolderSizes(vp) {
+    if (!canShowFolderSizes()) {
+      stopFolderSizes();
+      return;
+    }
+    if (folderSizes?.listing !== state.listing) stopFolderSizes();
+    const view = folderSizes ||= { listing: state.listing, results: new Map(), visible: new Map() };
+    if (view.first === vp.firstElementChild) return;
+    view.first = vp.firstElementChild;
+    view.observer?.disconnect();
+    view.visible.clear();
+    clearTimeout(view.timer);
+    view.timer = null;
+    const observer = new IntersectionObserver(records => {
+      if (view !== folderSizes || view.observer !== observer) return;
+      for (const { target, isIntersecting } of records) {
+        const path = target.dataset.folderSize;
+        if (view.results.has(path)) {
+          // A response can arrive between replacing the list DOM and this callback.
+          const bytes = view.results.get(path);
+          target.textContent = formatSize(bytes);
+          target.title = folderSizeTitle(bytes);
+          observer.unobserve(target);
+        } else if (isIntersecting) {
+          view.visible.set(path, target);
+        } else {
+          view.visible.delete(path);
+        }
+      }
+      clearTimeout(view.timer);
+      view.timer = setTimeout(() => {
+        view.timer = null;
+        if (view.running && !view.visible.has(view.running)) {
+          rika('cancel_folder_size').catch(() => {});
+        }
+        measureNextFolder(view);
+      }, 160);
+    }, { root: vp });
+    view.observer = observer;
+    const cells = vp.querySelectorAll('[data-folder-size]');
+    cells.forEach(cell => observer.observe(cell));
+    if (!cells.length && view.running) rika('cancel_folder_size').catch(() => {});
+  }
+
   function renderFileViewportHtml() {
     const cur = currentPath();
     if (cur === '__PC__' && !state.search.trim()) {
@@ -5834,6 +5979,15 @@
     const curSortAsc = state.activeSortAsc !== false;
     const { cols, template } = getDetailsColumnsSpec();
 
+    const showFolderSizes = canShowFolderSizes();
+    const entrySize = (item, fallback) => {
+      if (!item.is_dir) return formatSize(item.size);
+      if (!showFolderSizes) return fallback;
+      const bytes = folderSizes?.listing === state.listing ? folderSizes.results.get(item.path) : undefined;
+      if (bytes !== undefined) return `<span title="${folderSizeTitle(bytes)}">${formatSize(bytes)}</span>`;
+      return `<span data-folder-size="${escapeHtml(item.path)}" title="Подсчёт размера папки…">…</span>`;
+    };
+
     const renderBlock = (list) => {
       if (viewMode === 'grid') {
         return `<div class="file-grid">${list.map(item => {
@@ -5842,19 +5996,18 @@
           const isCut = state.cutPaths.has(item.path);
           const useThumb = cfg.show_thumbnails && !isGDrivePath(item.path) && !isTrashPath(item.path) && item.kind === 'image' && item.size < 12 * 1024 * 1024;
           const useVideoThumb = !useThumb && cfg.show_thumbnails && isVideoThumbEntry(item);
-          const icoInner = useThumb
-            ? null
-            : (useVideoThumb ? renderVideoThumbInner(item, ic, 256) : renderRealIconInner(item, ic, 64));
           const visual = useThumb
-            ? `<img src="${localFileUrl(item.path)}" loading="lazy" draggable="false" alt="">`
-            : icoInner.html;
+            ? renderFileVisual(ic, localFileUrl(item.path, item.modified_ms || 0), 'file-thumb-img')
+            : useVideoThumb
+              ? renderFileVisual(ic, videoThumbUrl(item.path, 256, item.modified_ms || 0), 'file-thumb-img')
+              : renderFileVisual(ic, embeddedIconUrl(item, 64));
           return `
             <div class="file-tile sl ${sel ? 'selected' : ''} ${isCut ? 'cut' : ''}" data-entry-path="${escapeHtml(item.path)}">
-              <div class="tile-visual ${ic.cls}${icoInner ? icoInner.extraCls : ''}">${visual}</div>
+              <div class="tile-visual ${ic.cls}">${visual}</div>
               ${state.renamingPath === item.path
                 ? `<input class="rename-input" data-rename-path="${escapeHtml(item.path)}" value="${escapeHtml(item.name)}" />`
                 : `<div class="tile-name" title="${escapeHtml(item.name)}">${escapeHtml(displayNameOf(item))}</div>`}
-              <div class="tile-sub num"><span>${escapeHtml(ic.label)}</span><span>${item.is_dir ? 'Папка' : formatSize(item.size)}</span></div>
+              <div class="tile-sub num"><span>${escapeHtml(ic.label)}</span><span>${entrySize(item, 'Папка')}</span></div>
             </div>`;
         }).join('')}</div>`;
       }
@@ -5868,7 +6021,7 @@
               ${state.renamingPath === item.path
                 ? `<input class="rename-input" data-rename-path="${escapeHtml(item.path)}" value="${escapeHtml(item.name)}" />`
                 : `<span class="c-name" title="${escapeHtml(item.name)}">${escapeHtml(displayNameOf(item))}</span>`}
-              <span class="c-size num">${item.is_dir ? '' : formatSize(item.size)}</span>
+              <span class="c-size num">${entrySize(item, '')}</span>
             </div>`;
         }).join('')}</div>`;
       }
@@ -5909,7 +6062,7 @@
               if (c.key === 'modified') return `<div class="f-col right num">${escapeHtml(formatDateMs(item.modified_ms, item.modified_str))}</div>`;
               if (c.key === 'created')  return `<div class="f-col right num">${escapeHtml(formatDateMs(item.created_ms, item.created_str))}</div>`;
               if (c.key === 'type')     return `<div class="f-col">${item.is_dir ? 'Папка' : escapeHtml(ic.label)}</div>`;
-              if (c.key === 'size')     return `<div class="f-col right num">${item.is_dir ? '—' : formatSize(item.size)}</div>`;
+              if (c.key === 'size')     return `<div class="f-col right num">${entrySize(item, '—')}</div>`;
               if (c.key === 'ext')      return `<div class="f-col">${item.ext ? '.' + escapeHtml(item.ext) : '—'}</div>`;
               if (c.key === 'attrs')    return `<div class="f-col right num">${escapeHtml(item.attributes_str || '—')}</div>`;
               return '';
@@ -6165,14 +6318,11 @@
             ${prev.ext ? `<span class="meta-pill">${escapeHtml(prev.ext.toUpperCase())}</span>` : ''}
             ${prev.mode === 'text' ? `<span class="meta-pill">${prev.lines} строк${prev.truncated ? ' (фрагмент)' : ''}</span>` : ''}
           </div>
-          ${prev.mode === 'image' ? `
+          ${prev.mode === 'image' || prev.mode === 'video' ? `
             <div class="preview-folder-box">
-              <div class="preview-img-box"><img src="${localFileUrl(prev.path)}" draggable="false" alt=""></div>
-            </div>
-          ` : prev.mode === 'video' ? `
-            <div class="preview-folder-box">
-              <div class="preview-img-box preview-video-box">
-                <img class="preview-video-thumb" src="${videoThumbUrl(prev.path, 512)}" draggable="false" alt="">
+              <div class="preview-img-box">
+                <img class="preview-media" src="${prev.mode === 'image' ? localFileUrl(prev.path, prev.modified_ms) : videoThumbUrl(prev.path, 512, prev.modified_ms)}" decoding="async" draggable="false" alt="">
+                <div class="preview-placeholder">${ic.svg}<span>Загрузка…</span></div>
               </div>
             </div>
           ` : prev.mode === 'text' ? `
@@ -6259,6 +6409,7 @@
   }
 
   function renderWorkspace() {
+    clearStalePreview();
     const sc = captureScrollState();
     const ws = document.getElementById('workspace');
     const opStack = getOpProgressStack();
@@ -6322,6 +6473,7 @@
 
   // Incremental File List update (ZERO full-DOM thrashing during search typing!)
   function updateFileListOnly() {
+    if (clearStalePreview() && state.config.right_mode === 'preview') renderRightPaneOnly();
     const vp = document.getElementById('fileViewport');
     const dockSlot = document.getElementById('floatingDockSlot');
     if (vp) {
@@ -6397,20 +6549,6 @@
   function bindRightPaneEvents() {
     const rp = document.getElementById('rightPane');
     if (!rp) return;
-    const vThumb = rp.querySelector('img.preview-video-thumb');
-    if (vThumb) {
-      const showVideoFallback = () => {
-        const box = vThumb.closest('.preview-video-box');
-        if (!box) return;
-        box.classList.add('is-fallback');
-        box.innerHTML = `<div class="preview-video-fallback">${ICONS.fileVideo}<span>Миниатюра видео недоступна</span></div>`;
-      };
-      if (vThumb.dataset.thumbFailed === '1' || (vThumb.complete && vThumb.naturalWidth === 0)) {
-        showVideoFallback();
-      } else {
-        vThumb.addEventListener('error', showVideoFallback, { once: true });
-      }
-    }
     rp.querySelectorAll('[data-rmode]').forEach(el => {
       el.onclick = () => {
         rika('cancel_properties_scan', { scope: 'preview' }).catch(() => {});
@@ -6930,23 +7068,10 @@
     const vp = document.getElementById('fileViewport');
     if (!vp) return;
 
-    // Sync already-cached static video thumbnails & handle any cached errors immediately
-    vp.querySelectorAll('img.video-thumb-img').forEach(img => {
-      if (img.complete) {
-        const k = img.dataset.vthumbKey;
-        if (img.naturalWidth > 0) {
-          if (k) videoThumbStatus.set(k, 'hit');
-          img.parentElement?.classList.add('has-video-thumb');
-        } else {
-          if (k) videoThumbStatus.set(k, 'miss');
-          img.parentElement?.classList.remove('has-video-thumb');
-          img.remove();
-        }
-      }
-    });
-
     const btnQuickCmd = vp.querySelector('#quickCmdLaunchBtn');
     if (btnQuickCmd) btnQuickCmd.onclick = () => tryRunQuickCommand(btnQuickCmd.dataset.quickCmd || state.search, 'search', true);
+
+    bindFolderSizes(vp);
 
     const btnTrashAll = vp.querySelector('#trashRestoreAllBtn');
     if (btnTrashAll) btnTrashAll.onclick = () => doTrashRestore((state.listing?.entries || []).map(e => e.path));
@@ -8117,6 +8242,7 @@
     });
 
     if (isInSettings()) {
+      stopFolderSizes();
       bindSettingsEvents();
       return;
     }
@@ -8313,46 +8439,66 @@
     refreshCurrentDir(false).then(() => restoreTabScroll(targetTab, targetTab.path));
   }
 
-  function moveFileSelectionByKeyboard(delta, extendRange, jumpEdge) {
+  const fileNavigationKeys = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End']);
+
+  // CSS auto-fill changes with the viewport, zoom and pane widths. Read the
+  // adjacent rendered row, not a guessed column count or a hovered tile's transform.
+  function adjacentFileRow(nodes, index, step) {
+    const current = nodes[index];
+    let i = index + step;
+    while (nodes[i] && nodes[i].offsetTop === current.offsetTop) i += step;
+    if (!nodes[i]) return index;
+
+    // A group boundary or an incomplete last row may lack the current column.
+    const top = nodes[i].offsetTop;
+    const left = current.offsetLeft;
+    let best = i;
+    for (; nodes[i] && nodes[i].offsetTop === top; i += step) {
+      if (Math.abs(nodes[i].offsetLeft - left) < Math.abs(nodes[best].offsetLeft - left)) best = i;
+    }
+    return best;
+  }
+
+  function moveFileSelectionByKeyboard(key, extendRange) {
+    const vp = document.getElementById('fileViewport');
+    if (!vp) return false;
+    // The rendered order accounts for date groups and excludes collapsed groups.
+    const nodes = [...vp.querySelectorAll('[data-entry-path]')];
+    if (!nodes.length) return false;
+    const horizontal = key === 'ArrowLeft' || key === 'ArrowRight';
+    const list = nodes[0].classList.contains('file-row');
+    if (horizontal && list) return false;
+
     resetTypeAhead();
-    const entries = getVisibleEntries();
-    if (!entries.length) return;
     let curIdx = -1;
-    if (state.lastSelectedPath) {
-      curIdx = entries.findIndex(x => x.path === state.lastSelectedPath);
+    if (state.selected.size && state.lastSelectedPath) {
+      curIdx = nodes.findIndex(node => node.dataset.entryPath === state.lastSelectedPath);
     }
-    if (curIdx < 0 && state.selected.size > 0) {
-      const firstSel = [...state.selected][state.selected.size - 1];
-      curIdx = entries.findIndex(x => x.path === firstSel);
+    if (curIdx < 0 && state.selected.size) {
+      const last = [...state.selected].pop();
+      curIdx = nodes.findIndex(node => node.dataset.entryPath === last);
     }
-
+    const step = key === 'ArrowLeft' || key === 'ArrowUp' ? -1 : 1;
     let nextIdx;
-    if (jumpEdge === 'start') nextIdx = 0;
-    else if (jumpEdge === 'end') nextIdx = entries.length - 1;
-    else if (curIdx < 0) nextIdx = delta >= 0 ? 0 : entries.length - 1;
-    else nextIdx = Math.max(0, Math.min(entries.length - 1, curIdx + delta));
+    if (key === 'Home') nextIdx = 0;
+    else if (key === 'End') nextIdx = nodes.length - 1;
+    else if (curIdx < 0) nextIdx = step > 0 ? 0 : nodes.length - 1;
+    else if (horizontal || list) nextIdx = Math.max(0, Math.min(nodes.length - 1, curIdx + step));
+    else nextIdx = adjacentFileRow(nodes, curIdx, step);
 
-    const nextPath = entries[nextIdx].path;
+    const nextPath = nodes[nextIdx].dataset.entryPath;
     if (extendRange && curIdx >= 0) {
       const lo = Math.min(curIdx, nextIdx);
       const hi = Math.max(curIdx, nextIdx);
-      for (let i = lo; i <= hi; i++) state.selected.add(entries[i].path);
+      for (let i = lo; i <= hi; i++) state.selected.add(nodes[i].dataset.entryPath);
     } else {
       state.selected = new Set([nextPath]);
     }
     state.lastSelectedPath = nextPath;
     updateFileListOnly();
     if (state.config.right_mode === 'preview') loadPreviewForSelection();
-
-    const vp = document.getElementById('fileViewport');
-    if (vp) {
-      for (const node of vp.querySelectorAll('[data-entry-path]')) {
-        if (node.dataset.entryPath === nextPath) {
-          node.scrollIntoView({ block: 'nearest' });
-          break;
-        }
-      }
-    }
+    vp.querySelectorAll('[data-entry-path]')[nextIdx]?.scrollIntoView({ block: 'nearest' });
+    return true;
   }
 
   // Layout-independent capture-phase keyboard shortcuts (matches physical e.code so Ctrl+C/X/V/A/F/L/T/W/N/R/,
@@ -8503,21 +8649,9 @@
       e.preventDefault();
       goBack();
     }
-    else if (!isInSettings() && noMod && (code === 'ArrowDown' || key === 'ArrowDown')) {
-      e.preventDefault();
-      moveFileSelectionByKeyboard(1, e.shiftKey, null);
-    }
-    else if (!isInSettings() && noMod && (code === 'ArrowUp' || key === 'ArrowUp')) {
-      e.preventDefault();
-      moveFileSelectionByKeyboard(-1, e.shiftKey, null);
-    }
-    else if (!isInSettings() && noMod && (code === 'Home' || key === 'Home')) {
-      e.preventDefault();
-      moveFileSelectionByKeyboard(0, e.shiftKey, 'start');
-    }
-    else if (!isInSettings() && noMod && (code === 'End' || key === 'End')) {
-      e.preventDefault();
-      moveFileSelectionByKeyboard(0, e.shiftKey, 'end');
+    else if (!isInSettings() && noMod && (fileNavigationKeys.has(code) || fileNavigationKeys.has(key))) {
+      const direction = fileNavigationKeys.has(code) ? code : key;
+      if (moveFileSelectionByKeyboard(direction, e.shiftKey)) e.preventDefault();
     }
     else if (!isInSettings() && noMod && !e.shiftKey && (code === 'Enter' || key === 'Enter') && state.selected.size === 1) {
       if (e.target && e.target.closest && e.target.closest('button, a')) return;
