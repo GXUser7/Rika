@@ -523,6 +523,111 @@ pub fn rename_item(old_path: &str, new_name: &str) -> Result<String, String> {
     Ok(dst.to_string_lossy().into_owned())
 }
 
+/// Unlike fs::rename, never replace an existing target, even if it appeared
+/// after the preflight or while we were rolling back an earlier move.
+fn move_without_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let from = to_wide_null(&src.to_string_lossy());
+    let to = to_wide_null(&dst.to_string_lossy());
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn rename_batch(paths: &[String], base: &str) -> Result<Vec<PathBuf>, String> {
+    rename_batch_with(paths, base, move_without_replace)
+}
+
+// The caller supplies pane order, never selection order. Plan every name
+// before moving anything; only stage sources that block another target.
+fn rename_batch_with(
+    paths: &[String],
+    base: &str,
+    mut move_item: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<Vec<PathBuf>, String> {
+    use std::collections::HashSet;
+    let base = validate_single_name(base)?;
+    let parent = paths
+        .first()
+        .and_then(|p| Path::new(p).parent())
+        .filter(|p| p.is_absolute() && paths.len() >= 2)
+        .ok_or("Выберите несколько элементов в одной папке")?;
+    let sources: HashSet<&Path> = paths.iter().map(Path::new).collect();
+    if sources.len() != paths.len() {
+        return Err("Повторяющийся путь в выделении".into());
+    }
+    let mut targets = Vec::with_capacity(paths.len());
+    for (i, path) in paths.iter().enumerate() {
+        let src = Path::new(path);
+        if path.contains('\0') || src.parent() != Some(parent) || src.file_name().is_none() {
+            return Err("Выберите элементы из одной папки".into());
+        }
+        let meta =
+            fs::symlink_metadata(src).map_err(|e| format!("Не удалось проверить «{path}»: {e}"))?;
+        let mut name = format!("{base} ({})", i + 1);
+        if !meta.is_dir()
+            && let Some(ext) = src.extension()
+        {
+            name.push('.');
+            name.push_str(&ext.to_string_lossy());
+        }
+        if name.encode_utf16().count() > 255 {
+            return Err(format!("Слишком длинное имя: «{name}»"));
+        }
+        let dst = parent.join(validate_single_name(&name)?);
+        if !sources.contains(dst.as_path()) {
+            match fs::symlink_metadata(&dst) {
+                Ok(_) => return Err(format!("Элемент «{name}» уже существует")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("Не удалось проверить «{name}»: {e}")),
+            }
+        }
+        targets.push(dst);
+    }
+
+    let target_set: HashSet<&Path> = targets.iter().map(PathBuf::as_path).collect();
+    let mut moves = Vec::new();
+    let mut final_moves = Vec::new();
+    for (i, (path, dst)) in paths.iter().zip(&targets).enumerate() {
+        let mut src = PathBuf::from(path);
+        if &src == dst {
+            continue;
+        }
+        if target_set.contains(src.as_path()) {
+            let tmp = parent.join(format!(".rika-rename-{}-{i}.tmp", std::process::id()));
+            moves.push((src, tmp.clone()));
+            src = tmp;
+        }
+        final_moves.push((src, dst.clone()));
+    }
+    moves.extend(final_moves);
+    for (i, (src, dst)) in moves.iter().enumerate() {
+        if let Err(e) = move_item(src, dst) {
+            let mut msg = format!("Не удалось переименовать «{}»: {e}", src.display());
+            // Never undo a staging move if the preceding rollback failed:
+            // that temporary path may now belong to an unrelated file.
+            let mut blocked = HashSet::new();
+            for (old, new) in moves[..i].iter().rev() {
+                if blocked.contains(new) {
+                    continue;
+                }
+                if move_item(new, old).is_err() {
+                    blocked.insert(old);
+                    msg.push_str(&format!(
+                        " Не удалось вернуть «{}» в «{}».",
+                        new.display(),
+                        old.display()
+                    ));
+                }
+            }
+            return Err(msg);
+        }
+    }
+    Ok(targets)
+}
+
 #[allow(dead_code)]
 pub fn delete_to_trash(paths: &[String]) -> Result<usize, String> {
     if paths.is_empty() {
@@ -1503,6 +1608,74 @@ mod tests {
         assert!(validate_single_name("CON").is_err());
         assert!(validate_single_name("nul.txt").is_err());
         assert!(validate_single_name("trailing.").is_err());
+    }
+
+    #[test]
+    fn batch_rename_keeps_pane_order_and_extensions_and_rejects_conflicts() {
+        let dir = std::env::temp_dir().join(format!("rika_batch_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let paths = ["z.JPG", ".env", "a.txt", "folder.v2"]
+            .map(|name| dir.join(name).to_string_lossy().into_owned());
+        for path in &paths[..3] {
+            fs::write(path, path.as_bytes()).unwrap();
+        }
+        fs::create_dir(&paths[3]).unwrap();
+        let occupied = dir.join("Кадр (3).txt");
+        fs::write(&occupied, b"existing").unwrap();
+        assert!(rename_batch(&paths, "../bad").is_err());
+        assert!(rename_batch(&[paths[0].clone(), paths[0].clone()], "Кадр").is_err());
+        assert!(rename_batch(&paths, "Кадр").is_err());
+        assert_eq!(fs::read(&occupied).unwrap(), b"existing");
+        fs::remove_file(&occupied).unwrap();
+
+        // Simulate a file appearing between validation and the native move.
+        let result = rename_batch_with(&paths, "Кадр", |src, dst| {
+            if dst == occupied {
+                fs::write(dst, b"external")?;
+            }
+            move_without_replace(src, dst)
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&occupied).unwrap(), b"external");
+        assert!(paths.iter().all(|path| Path::new(path).exists()));
+        fs::remove_file(occupied).unwrap();
+        let result = rename_batch(&paths, "Кадр").unwrap();
+        for (i, name) in ["Кадр (1).JPG", "Кадр (2)", "Кадр (3).txt"]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(result[i], dir.join(name));
+            assert_eq!(fs::read(&result[i]).unwrap(), paths[i].as_bytes());
+        }
+        assert!(dir.join("Кадр (4)").is_dir());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn batch_rename_can_swap_numbers_and_roll_back_partial_moves() {
+        let dir = std::env::temp_dir().join(format!("rika_swap_{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let paths = ["Photo (2).jpg", "Photo (1).jpg"]
+            .map(|name| dir.join(name).to_string_lossy().into_owned());
+        fs::write(&paths[0], b"A").unwrap();
+        fs::write(&paths[1], b"B").unwrap();
+        let mut moves = 0;
+        let result = rename_batch_with(&paths, "Photo", |src, dst| {
+            moves += 1;
+            if moves == 4 {
+                return Err(std::io::Error::other("simulated sharing violation"));
+            }
+            move_without_replace(src, dst)
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&paths[0]).unwrap(), b"A");
+        assert_eq!(fs::read(&paths[1]).unwrap(), b"B");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+
+        rename_batch(&paths, "Photo").unwrap();
+        assert_eq!(fs::read(&paths[0]).unwrap(), b"B");
+        assert_eq!(fs::read(&paths[1]).unwrap(), b"A");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

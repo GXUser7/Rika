@@ -84,6 +84,7 @@ pub struct RikaConfig {
     pub show_hidden: bool,
     pub show_extensions: bool,
     pub show_thumbnails: bool,
+    pub show_folder_sizes: bool,
     pub single_click_open: bool,
     pub confirm_delete: bool,
 
@@ -171,6 +172,7 @@ impl Default for RikaConfig {
             show_hidden: false,
             show_extensions: true,
             show_thumbnails: true,
+            show_folder_sizes: false,
             single_click_open: false,
             confirm_delete: false,
 
@@ -707,6 +709,14 @@ pub fn import_config_from_file() -> Result<Option<RikaConfig>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_size_scans_require_opt_in() {
+        let legacy = parse_and_migrate_str("{}").unwrap().config;
+        assert!(!legacy.show_folder_sizes);
+        let enabled = parse_and_migrate_str(r#"{"show_folder_sizes":true}"#).unwrap().config;
+        assert!(enabled.show_folder_sizes);
+    }
 
     #[test]
     fn test_migrate_legacy_main_config() {
