@@ -77,13 +77,37 @@
         } catch (err) { showToast(err.message); }
       } else {
         try {
-          const res = await rika('copy_or_move', { sources: paths, target_dir: cur, is_move: false });
-          state.selected = new Set(res.created || []);
-          showToast(`Скопировано в папку: ${(res.created || []).length}`);
+          const res = await performCopyOrMoveWithConflicts({ sources: paths, targetDir: cur, isMove: false });
+          if (!res) return;
+          const created = res.created || [];
+          state.selected = new Set(created);
+          showToast(formatTransferToast(false, created.length, res.skipped || 0, null));
           await refreshCurrentDir(true);
         } catch (err) { showToast(err.message); }
       }
     }
+  };
+
+  window.__rikaTagsUpdated = (tagsState) => {
+    if (!tagsState || typeof tagsState !== 'object') return;
+    state.tagsState = {
+      tags: Array.isArray(tagsState.tags) ? tagsState.tags : [],
+      by_path: tagsState.by_path && typeof tagsState.by_path === 'object' ? tagsState.by_path : {}
+    };
+    if (isInTagView()) {
+      const tid = tagIdOf(currentPath());
+      if (!state.tagsState.tags.some(t => t.id === tid)) {
+        navigateTo('__PC__');
+        return;
+      }
+      refreshCurrentDir(true);
+    } else if (!document.getElementById('modalBackdrop')?.classList.contains('open')) {
+      render();
+    }
+  };
+
+  window.__rikaUndoUpdated = (ev) => {
+    state.undoLabel = ev && typeof ev.label === 'string' && ev.label ? ev.label : null;
   };
 
   window.addEventListener('rika:update', (e) => {
@@ -173,9 +197,13 @@
               <span class="op-toast-bytes"></span>
             </div>
           </div>
-          <button type="button" class="op-toast-close" title="Скрыть">${ICONS.close}</button>
+          <div class="op-toast-actions">
+            <button type="button" class="op-toast-tray" title="Свернуть Rika в трей (операция продолжится в фоне)">${ICONS.tray}</button>
+            <button type="button" class="op-toast-close" title="Скрыть уведомление">${ICONS.close}</button>
+          </div>
         </div>
         <div class="op-toast-track"><div class="op-toast-fill"></div></div>`;
+      el.querySelector('.op-toast-tray').onclick = () => rika('win_to_tray').catch(() => {});
       el.querySelector('.op-toast-close').onclick = () => dismissOpProgressCard(ev.id, true);
       stack.appendChild(el);
       rec = {
@@ -364,6 +392,14 @@
   if (!ICONS.newWindow) ICONS.newWindow = `<svg class="ico" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4 10 14"/><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/></svg>`;
   if (!ICONS.openWith) ICONS.openWith = ICONS.apps;
   if (!ICONS.trashForever) ICONS.trashForever = ICONS.trash;
+  if (!ICONS.tag) ICONS.tag = `<svg class="ico" viewBox="0 0 24 24"><path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r="1.5" fill="currentColor" stroke="none"/></svg>`;
+  if (!ICONS.undo) ICONS.undo = `<svg class="ico" viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>`;
+  if (!ICONS.tray) ICONS.tray = `<svg class="ico" viewBox="0 0 24 24"><path d="M12 3v11m0 0-4-4m4 4 4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>`;
+  if (!ICONS.zoomIn) ICONS.zoomIn = `<svg class="ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5M11 8v6M8 11h6"/></svg>`;
+  if (!ICONS.zoomOut) ICONS.zoomOut = `<svg class="ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5M8 11h6"/></svg>`;
+  if (!ICONS.rotateCw) ICONS.rotateCw = `<svg class="ico" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>`;
+  if (!ICONS.chevLeft) ICONS.chevLeft = `<svg class="ico" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></svg>`;
+  if (!ICONS.chevRight) ICONS.chevRight = `<svg class="ico" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>`;
 
   /* =====================================================================
      APPLICATION STATE (CLEAN SCHEMA SYNCED WITH src/config.rs)
@@ -380,6 +416,12 @@
       sidebar_style: 'modern',
       sidebar_width: 256,
       sidebar_collapsed: false,
+      sidebar_pinned_open: true,
+      sidebar_system_open: true,
+      sidebar_cloud_open: true,
+      sidebar_tags_open: false,
+      sidebar_drives_open: true,
+      sidebar_network_open: true,
       bg_photo_path: null,
       bg_scope: 'window',
       bg_blur: 16,
@@ -409,9 +451,11 @@
       show_hidden: false,
       show_extensions: true,
       show_thumbnails: true,
-      show_folder_sizes: false,
+      show_folder_sizes: true,
+      builtin_image_viewer: true,
       single_click_open: false,
       confirm_delete: false,
+      tray_on_close_while_busy: true,
       search_live: true,
       search_subfolders: false,
       search_case_sensitive: false,
@@ -438,10 +482,10 @@
     defaultFmStatus: { is_default: false, registered_command: null, current_exe: '', needs_path_update: false },
 
     // GitHub Releases Auto-Updater live state
-    appVersion: '1.4.0',
+    appVersion: '1.5.0',
     updater: {
       status: 'idle',
-      current_version: '1.4.0',
+      current_version: '1.5.0',
       latest_version: null,
       release_notes: '',
       release_url: 'https://github.com/GXUser7/Rika/releases',
@@ -478,10 +522,14 @@
 
     selected: new Set(),
     lastSelectedPath: null,
+    selectionAnchorPath: null,
     cutPaths: new Set(),
     clipboardCount: 0,
     clipboardIsCut: false,
     shelf: [],
+
+    tagsState: { tags: [], by_path: {} },
+    undoLabel: null,
 
     previewPath: null,
     previewData: null,
@@ -748,12 +796,70 @@
   function trashIdOf(p) {
     return String(p || '').replace(/^__TRASH__::/, '');
   }
+  function isTagPath(p) {
+    return Boolean(p && String(p).startsWith('__TAG__::'));
+  }
+  function isInTagView() {
+    return isTagPath(currentPath());
+  }
+  function tagIdOf(p) {
+    return String(p || '').replace(/^__TAG__::/, '');
+  }
+  function normalizeTagPathKey(p) {
+    if (!p) return '';
+    let s = String(p).trim().replace(/\//g, '\\');
+    if (s.startsWith('\\\\?\\UNC\\')) s = '\\\\' + s.slice(8);
+    else if (s.startsWith('\\\\?\\')) s = s.slice(4);
+    s = s.toLowerCase();
+    return s.length > 3 ? s.replace(/\\+$/, '') : s;
+  }
+  const TAG_COLOR_PRESETS = [
+    { id: 'coral',  label: 'Коралл',   hex: '#EC7B52' },
+    { id: 'blue',   label: 'Синий',    hex: '#5CA4FA' },
+    { id: 'green',  label: 'Зелёный',  hex: '#4DC47E' },
+    { id: 'purple', label: 'Фиолетовый', hex: '#B874F4' },
+    { id: 'amber',  label: 'Янтарь',   hex: '#E6A832' },
+    { id: 'teal',   label: 'Бирюза',   hex: '#2CC5B8' },
+    { id: 'rose',   label: 'Розовый',  hex: '#EC6492' },
+    { id: 'indigo', label: 'Индиго',   hex: '#7C8CF8' },
+    { id: 'slate',  label: 'Графит',   hex: '#94A3B8' }
+  ];
+  function tagColorCss(color) {
+    const c = String(color || '').trim();
+    if (/^#[0-9a-fA-F]{6}$/.test(c)) return c;
+    return `var(--tag-${c.toLowerCase()}, var(--tag-blue))`;
+  }
+  function getTagById(id) {
+    return (state.tagsState?.tags || []).find(t => t.id === id) || null;
+  }
+  function tagsForPath(path) {
+    if (!path || isGDrivePath(path) || isTrashPath(path) || isTagPath(path)) return [];
+    const ids = state.tagsState?.by_path?.[normalizeTagPathKey(path)];
+    if (!Array.isArray(ids) || !ids.length) return [];
+    const out = [];
+    for (const id of ids) {
+      const def = getTagById(id);
+      if (def) out.push(def);
+    }
+    return out;
+  }
+  function renderInlineTagsHtml(tags, maxShown = 2) {
+    if (!tags || !tags.length) return '';
+    const shown = tags.slice(0, maxShown);
+    const extra = tags.length - shown.length;
+    const allNames = tags.map(t => t.name).join(', ');
+    return `<span class="f-tags-inline" title="Теги: ${escapeHtml(allNames)}">${shown.map(t => `<span class="f-tag-label" style="--tag-c:${escapeHtml(tagColorCss(t.color))}">${escapeHtml(t.name)}</span>`).join('')}${extra > 0 ? `<span class="f-tag-label" style="--tag-c:${escapeHtml(tagColorCss(tags[maxShown].color))}">+${extra}</span>` : ''}</span>`;
+  }
 
   function baseNameOf(p, tabForCloud = activeTab()) {
     if (!p || p === '__PC__') return 'Этот компьютер';
     if (p === '__TRASH__') return 'Корзина';
     if (p === '__SETTINGS__') return 'Настройки';
     if (p === '__RICO_BG__') return 'Пингвин Рико';
+    if (isTagPath(p)) {
+      const tag = getTagById(tagIdOf(p));
+      return tag ? `Тег: ${tag.name}` : 'Тег';
+    }
     if (isGDrivePath(p)) {
       const fid = gdriveFolderIdOf(p);
       const crumbs = activeGDriveCrumbs(tabForCloud);
@@ -835,11 +941,14 @@
 
   const EMBEDDED_ICON_EXTS = new Set(['exe', 'ico', 'lnk', 'url', 'scr']);
   const missingVisuals = new Set();
+  const loadedVisuals = new Set();
 
   const VIDEO_THUMB_EXTS = new Set([
     'mp4', 'mkv', 'webm', 'mov', 'avi', 'wmv', 'm4v', 'flv',
     'm2ts', '3gp', 'ogv', 'mpg', 'mpeg', 'asf', 'vob'
   ]);
+
+  const LIGHTBOX_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp', 'ico', 'avif', 'svg']);
 
   const ARCHIVE_EXTS = new Set(['zip', '7z', 'rar', 'tar', 'gz', 'tgz', 'xz', 'bz2', 'iso', 'cab']);
 
@@ -891,21 +1000,46 @@
     return `/file-icon?path=${encodeURIComponent(item.path)}&size=${size}&v=${item.modified_ms || 0}`;
   }
 
-  // Never hide a placeholder based on another element's load. A re-render
-  // creates a new image which may not have decoded yet, even on a cache hit.
   function renderFileVisual(ic, url, cls = 'file-real-ico') {
-    if (!url || missingVisuals.has(url)) return ic.svg;
-    return `${ic.svg}<img class="${cls}" src="${escapeHtml(url)}" loading="lazy" decoding="async" draggable="false" alt="">`;
+    if (!url || missingVisuals.has(url)) return { html: ic.svg, hit: false };
+    const hit = loadedVisuals.has(url);
+    return {
+      html: `${ic.svg}<img class="${cls}" src="${escapeHtml(url)}" loading="lazy" decoding="async" draggable="false" alt="">`,
+      hit
+    };
   }
 
   function renderFileIconBoxHtml(item, ic, size = 32, extraStyle = '') {
     const st = extraStyle ? ` style="${extraStyle}"` : '';
-    return `<div class="f-icon-box ${ic.cls}"${st}>${renderFileVisual(ic, embeddedIconUrl(item, size))}</div>`;
+    const vis = renderFileVisual(ic, embeddedIconUrl(item, size));
+    return `<div class="f-icon-box ${ic.cls}${vis.hit ? ' has-real-ico' : ''}"${st}>${vis.html}</div>`;
+  }
+
+  function rememberLoadedVisual(img) {
+    const url = img.getAttribute('src');
+    if (url && !url.startsWith('data:')) {
+      if (loadedVisuals.size >= 2000) loadedVisuals.clear();
+      loadedVisuals.add(url);
+    }
+  }
+
+  function syncAlreadyLoadedImages(root) {
+    if (!root) return;
+    root.querySelectorAll('img.file-real-ico, img.file-thumb-img, img.preview-media, img.ctx-app-ico').forEach(img => {
+      if (!img.complete) return;
+      if (img.naturalWidth > 0) {
+        rememberLoadedVisual(img);
+        if (img.classList.contains('file-real-ico')) img.parentElement?.classList.add('has-real-ico');
+        else if (img.classList.contains('file-thumb-img')) img.parentElement?.classList.add('has-thumb');
+        else if (img.matches('.preview-media, .ctx-app-ico')) img.classList.add('ready');
+      }
+    });
   }
 
   // Capture events once for all views, including elements inserted by innerHTML.
   document.addEventListener('load', ({ target: img }) => {
     if (!(img instanceof HTMLImageElement) || !img.naturalWidth) return;
+    rememberLoadedVisual(img);
     if (img.classList.contains('file-real-ico')) img.parentElement?.classList.add('has-real-ico');
     else if (img.classList.contains('file-thumb-img')) img.parentElement?.classList.add('has-thumb');
     else if (img.matches('.preview-media, .ctx-app-ico')) img.classList.add('ready');
@@ -1182,6 +1316,15 @@
     if (!['compact', 'normal', 'comfortable'].includes(cfg.list_density)) cfg.list_density = 'normal';
     cfg.auto_check_updates = cfg.auto_check_updates !== false;
     cfg.auto_download_updates = Boolean(cfg.auto_download_updates);
+    cfg.show_folder_sizes = cfg.show_folder_sizes !== false;
+    cfg.builtin_image_viewer = cfg.builtin_image_viewer !== false;
+    cfg.tray_on_close_while_busy = cfg.tray_on_close_while_busy !== false;
+    cfg.sidebar_pinned_open = cfg.sidebar_pinned_open !== false;
+    cfg.sidebar_system_open = cfg.sidebar_system_open !== false;
+    cfg.sidebar_cloud_open = cfg.sidebar_cloud_open !== false;
+    cfg.sidebar_tags_open = Boolean(cfg.sidebar_tags_open);
+    cfg.sidebar_drives_open = cfg.sidebar_drives_open !== false;
+    cfg.sidebar_network_open = cfg.sidebar_network_open !== false;
     if (!Array.isArray(cfg.hidden_clouds)) cfg.hidden_clouds = [];
     cfg.hidden_clouds = [...new Set(cfg.hidden_clouds.map(x => String(x || '').toLowerCase()).filter(Boolean))];
     if (!Array.isArray(cfg.pinned_paths)) cfg.pinned_paths = [];
@@ -1471,7 +1614,7 @@
       }
     }
 
-    if (!isGDrivePath(next)) {
+    if (!isGDrivePath(next) && !isTagPath(next)) {
       state.config.last_path = next;
       persistConfig();
     }
@@ -1504,9 +1647,10 @@
     } catch (_) {}
   }
 
-  async function refreshCurrentDir(silent = false) {
+  async function refreshCurrentDir(silent = false, { forceRefresh = false } = {}) {
     const p = currentPath();
     applyFolderViewPref(p);
+    if (forceRefresh) stopFolderSizes();
     if (!silent && state.listing && !pathEq(state.listing.path, p)) {
       state.listing = null;
     }
@@ -1594,7 +1738,8 @@
       const data = await rika('read_dir', {
         path: p,
         show_hidden: state.config.show_hidden,
-        watch: true
+        watch: true,
+        force_refresh: forceRefresh
       });
       if (currentPath() !== p) return;
       state.listing = data;
@@ -1786,6 +1931,279 @@
     }
   }
 
+  function isLightboxImageEntry(entry) {
+    if (!entry || entry.is_dir || !entry.path) return false;
+    if (isGDrivePath(entry.path) || isTrashPath(entry.path)) return false;
+    if (entry.size && entry.size > 32 * 1024 * 1024) return false;
+    return LIGHTBOX_IMAGE_EXTS.has(entryExtOf(entry));
+  }
+
+  function getDisplayedEntriesInPaneOrder() {
+    const vp = document.getElementById('fileViewport');
+    const visible = getVisibleEntries();
+    if (!vp) return visible;
+    const byPath = new Map(visible.map(e => [e.path, e]));
+    const domEntries = [];
+    for (const node of vp.querySelectorAll('[data-entry-path]')) {
+      const item = byPath.get(node.dataset.entryPath);
+      if (item) domEntries.push(item);
+    }
+    return domEntries.length ? domEntries : visible;
+  }
+
+  function getDisplayedPhotoEntries() {
+    return getDisplayedEntriesInPaneOrder().filter(isLightboxImageEntry);
+  }
+
+  /* =====================================================================
+     BUILT-IN SORTED M3E PHOTO VIEWER (LIGHTBOX — ISSUE #22)
+     ===================================================================== */
+  let lightboxState = null; // { items: FsEntry[], index: number, zoom: number, panX: number, panY: number, rot: number }
+
+  function isLightboxOpen() {
+    return Boolean(lightboxState);
+  }
+
+  function closePhotoLightbox() {
+    const el = document.getElementById('rikaLightbox');
+    const lastItem = lightboxState?.items?.[lightboxState.index] || null;
+    lightboxState = null;
+    if (el) {
+      el.classList.remove('open');
+      el.setAttribute('aria-hidden', 'true');
+      el.innerHTML = '';
+    }
+    if (lastItem && state.listing?.entries?.some(e => e.path === lastItem.path)) {
+      state.selected = new Set([lastItem.path]);
+      state.lastSelectedPath = lastItem.path;
+      state.selectionAnchorPath = lastItem.path;
+      syncSelectionDomOnly();
+      if (state.config.right_mode === 'preview') loadPreviewForSelection();
+      const vp = document.getElementById('fileViewport');
+      if (vp) {
+        for (const node of vp.querySelectorAll('[data-entry-path]')) {
+          if (node.dataset.entryPath === lastItem.path) {
+            node.scrollIntoView({ block: 'nearest' });
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  function applyLightboxTransform() {
+    const img = document.querySelector('#rikaLightbox img.lb-img');
+    const pct = document.getElementById('lbZoomLabel');
+    if (!lightboxState) return;
+    if (img) {
+      img.style.transform = `translate(${lightboxState.panX}px, ${lightboxState.panY}px) scale(${lightboxState.zoom}) rotate(${lightboxState.rot}deg)`;
+    }
+    if (pct) pct.textContent = `${Math.round(lightboxState.zoom * 100)}%`;
+  }
+
+  function stepPhotoLightbox(delta) {
+    if (!lightboxState || lightboxState.items.length <= 1) return;
+    const len = lightboxState.items.length;
+    lightboxState.index = (lightboxState.index + delta + len) % len;
+    lightboxState.zoom = 1;
+    lightboxState.panX = 0;
+    lightboxState.panY = 0;
+    lightboxState.rot = 0;
+    renderPhotoLightbox();
+  }
+
+  function renderPhotoLightbox() {
+    const el = document.getElementById('rikaLightbox');
+    if (!el || !lightboxState || !lightboxState.items.length) {
+      closePhotoLightbox();
+      return;
+    }
+    const items = lightboxState.items;
+    const idx = Math.max(0, Math.min(items.length - 1, lightboxState.index));
+    lightboxState.index = idx;
+    const item = items[idx];
+    const url = localFileUrl(item.path, item.modified_ms || 0);
+    const metaParts = [
+      `${idx + 1} / ${items.length}`,
+      formatSize(item.size),
+      item.modified_str || ''
+    ].filter(Boolean);
+
+    // Preload immediate neighbors in browser cache for instant switching.
+    if (items.length > 1) {
+      const nextIt = items[(idx + 1) % items.length];
+      const prevIt = items[(idx - 1 + items.length) % items.length];
+      new Image().src = localFileUrl(nextIt.path, nextIt.modified_ms || 0);
+      new Image().src = localFileUrl(prevIt.path, prevIt.modified_ms || 0);
+    }
+
+    const showStrip = items.length > 1 && items.length <= 240;
+    const stripWindowStart = items.length > 80 ? Math.max(0, idx - 30) : 0;
+    const stripWindowEnd = items.length > 80 ? Math.min(items.length, stripWindowStart + 60) : items.length;
+
+    el.innerHTML = `
+      <div class="lb-topbar">
+        <div class="lb-title-group">
+          <div class="lb-title" title="${escapeHtml(item.path)}">${escapeHtml(item.name)}</div>
+          <div class="lb-meta" id="lbMetaLine">${escapeHtml(metaParts.join(' · '))}</div>
+        </div>
+        <div class="lb-tools">
+          <button class="lb-btn" id="lbZoomOut" title="Уменьшить (-)">${ICONS.zoomOut}</button>
+          <button class="lb-btn" id="lbZoomReset" title="Сбросить масштаб (0)"><span id="lbZoomLabel">${Math.round(lightboxState.zoom * 100)}%</span></button>
+          <button class="lb-btn" id="lbZoomIn" title="Увеличить (+)">${ICONS.zoomIn}</button>
+          <button class="lb-btn" id="lbRotate" title="Повернуть (R)">${ICONS.rotateCw}</button>
+          <button class="lb-btn" id="lbOpenSys" title="Открыть в системном просмотрщике (O)">${ICONS.newWindow} <span>В системе</span></button>
+          <button class="lb-btn danger" id="lbDelete" title="Удалить в Корзину (Del)">${ICONS.trash}</button>
+          <button class="lb-btn" id="lbClose" title="Закрыть (Esc)">${ICONS.close}</button>
+        </div>
+      </div>
+      <div class="lb-stage" id="lbStage">
+        ${items.length > 1 ? `<button class="lb-nav-btn prev" id="lbPrev" title="Предыдущее (←)">${ICONS.chevLeft}</button>` : ''}
+        <img class="lb-img" id="lbImg" src="${escapeHtml(url)}" draggable="false" alt="${escapeHtml(item.name)}">
+        ${items.length > 1 ? `<button class="lb-nav-btn next" id="lbNext" title="Следующее (→)">${ICONS.chevRight}</button>` : ''}
+      </div>
+      ${showStrip ? `
+        <div class="lb-strip" id="lbStrip">
+          ${items.slice(stripWindowStart, stripWindowEnd).map((it, offset) => {
+            const realIdx = stripWindowStart + offset;
+            return `<button class="lb-thumb ${realIdx === idx ? 'active' : ''}" data-lb-idx="${realIdx}" title="${escapeHtml(it.name)}"><img src="${escapeHtml(localFileUrl(it.path, it.modified_ms || 0))}" loading="lazy" decoding="async" draggable="false" alt=""></button>`;
+          }).join('')}
+        </div>` : ''}
+    `;
+
+    el.classList.add('open');
+    el.setAttribute('aria-hidden', 'false');
+
+    const imgEl = document.getElementById('lbImg');
+    if (imgEl) {
+      const updateDims = () => {
+        if (!lightboxState || lightboxState.items[lightboxState.index]?.path !== item.path) return;
+        const metaEl = document.getElementById('lbMetaLine');
+        if (metaEl && imgEl.naturalWidth > 0) {
+          const full = [
+            `${idx + 1} / ${items.length}`,
+            `${imgEl.naturalWidth}×${imgEl.naturalHeight}`,
+            formatSize(item.size),
+            item.modified_str || ''
+          ].filter(Boolean);
+          metaEl.textContent = full.join(' · ');
+        }
+      };
+      imgEl.onload = updateDims;
+      if (imgEl.complete && imgEl.naturalWidth > 0) updateDims();
+    }
+
+    document.getElementById('lbClose').onclick = closePhotoLightbox;
+    const prevBtn = document.getElementById('lbPrev');
+    const nextBtn = document.getElementById('lbNext');
+    if (prevBtn) prevBtn.onclick = e => { e.stopPropagation(); stepPhotoLightbox(-1); };
+    if (nextBtn) nextBtn.onclick = e => { e.stopPropagation(); stepPhotoLightbox(1); };
+
+    document.getElementById('lbZoomIn').onclick = () => {
+      lightboxState.zoom = Math.min(6, Number((lightboxState.zoom * 1.25).toFixed(2)));
+      applyLightboxTransform();
+    };
+    document.getElementById('lbZoomOut').onclick = () => {
+      lightboxState.zoom = Math.max(0.25, Number((lightboxState.zoom / 1.25).toFixed(2)));
+      if (lightboxState.zoom <= 1) { lightboxState.panX = 0; lightboxState.panY = 0; }
+      applyLightboxTransform();
+    };
+    document.getElementById('lbZoomReset').onclick = () => {
+      lightboxState.zoom = 1; lightboxState.panX = 0; lightboxState.panY = 0; lightboxState.rot = 0;
+      applyLightboxTransform();
+    };
+    document.getElementById('lbRotate').onclick = () => {
+      lightboxState.rot = (lightboxState.rot + 90) % 360;
+      applyLightboxTransform();
+    };
+    document.getElementById('lbOpenSys').onclick = () => {
+      const siblings = items.map(x => x.path);
+      rika('open_item', { path: item.path, sibling_paths: siblings }).catch(err => showToast(err.message));
+    };
+    document.getElementById('lbDelete').onclick = async () => {
+      const targetPath = item.path;
+      try {
+        const res = await rika('delete_items', { paths: [targetPath] });
+        if (res?.deleted > 0) {
+          showToast(`Удалено в Корзину: ${item.name}`);
+          lightboxState.items = lightboxState.items.filter(x => x.path !== targetPath);
+          await refreshCurrentDir(true);
+          if (!lightboxState || !lightboxState.items.length) closePhotoLightbox();
+          else {
+            lightboxState.index = Math.min(lightboxState.index, lightboxState.items.length - 1);
+            lightboxState.zoom = 1; lightboxState.panX = 0; lightboxState.panY = 0; lightboxState.rot = 0;
+            renderPhotoLightbox();
+          }
+        }
+      } catch (err) { showToast(err.message); }
+    };
+
+    const stage = document.getElementById('lbStage');
+    if (stage) {
+      let dragStart = null;
+      stage.onmousedown = e => {
+        if (e.button !== 0 || e.target.closest('button')) return;
+        if (lightboxState.zoom <= 1) return;
+        dragStart = { x: e.clientX, y: e.clientY, px: lightboxState.panX, py: lightboxState.panY };
+        stage.classList.add('dragging');
+      };
+      stage.onmousemove = e => {
+        if (!dragStart || !lightboxState) return;
+        lightboxState.panX = dragStart.px + (e.clientX - dragStart.x);
+        lightboxState.panY = dragStart.py + (e.clientY - dragStart.y);
+        applyLightboxTransform();
+      };
+      const endDrag = () => {
+        dragStart = null;
+        stage.classList.remove('dragging');
+      };
+      stage.onmouseup = endDrag;
+      stage.onmouseleave = endDrag;
+      stage.ondblclick = e => {
+        if (e.target.closest('button')) return;
+        if (lightboxState.zoom > 1.05) {
+          lightboxState.zoom = 1; lightboxState.panX = 0; lightboxState.panY = 0;
+        } else {
+          lightboxState.zoom = 2.25;
+        }
+        applyLightboxTransform();
+      };
+      stage.onwheel = e => {
+        e.preventDefault();
+        if (e.ctrlKey || lightboxState.zoom > 1.02) {
+          const factor = e.deltaY < 0 ? 1.18 : (1 / 1.18);
+          lightboxState.zoom = Math.max(0.5, Math.min(6, Number((lightboxState.zoom * factor).toFixed(2))));
+          if (lightboxState.zoom <= 1) { lightboxState.panX = 0; lightboxState.panY = 0; }
+          applyLightboxTransform();
+        } else if (items.length > 1) {
+          stepPhotoLightbox(e.deltaY > 0 ? 1 : -1);
+        }
+      };
+      stage.onclick = e => {
+        if (e.target === stage && lightboxState.zoom <= 1) closePhotoLightbox();
+      };
+    }
+
+    el.querySelectorAll('[data-lb-idx]').forEach(btn => {
+      btn.onclick = () => {
+        lightboxState.index = Number(btn.dataset.lbIdx);
+        lightboxState.zoom = 1; lightboxState.panX = 0; lightboxState.panY = 0; lightboxState.rot = 0;
+        renderPhotoLightbox();
+      };
+    });
+    el.querySelector('.lb-thumb.active')?.scrollIntoView({ inline: 'center', block: 'nearest' });
+    applyLightboxTransform();
+  }
+
+  function openPhotoLightbox(entry) {
+    const photos = getDisplayedPhotoEntries();
+    let idx = photos.findIndex(x => x.path === entry.path);
+    const items = idx >= 0 ? photos : [entry];
+    if (idx < 0) idx = 0;
+    lightboxState = { items, index: idx, zoom: 1, panX: 0, panY: 0, rot: 0 };
+    renderPhotoLightbox();
+  }
+
   async function openEntry(entry) {
     if (!entry) return;
     if (isTrashPath(entry.path)) {
@@ -1802,9 +2220,14 @@
     }
     if (entry.is_dir) {
       navigateTo(entry.path);
+    } else if (state.config.builtin_image_viewer !== false && isLightboxImageEntry(entry)) {
+      openPhotoLightbox(entry);
     } else {
       try {
-        await rika('open_item', { path: entry.path });
+        const siblings = isLightboxImageEntry(entry)
+          ? getDisplayedPhotoEntries().map(x => x.path)
+          : undefined;
+        await rika('open_item', siblings ? { path: entry.path, sibling_paths: siblings } : { path: entry.path });
       } catch (err) {
         showToast(err.message);
       }
@@ -1869,8 +2292,17 @@
     };
   }
 
-  async function doTrashEmpty() {
-    const total = state.listing?.entries?.length || 0;
+  async function doTrashEmpty(fromSidebar = false) {
+    let total = isInTrash() ? (state.listing?.entries?.length || 0) : 0;
+    if (!isInTrash() || fromSidebar) {
+      try {
+        const items = await rika('trash_list');
+        total = Array.isArray(items) ? items.length : 0;
+      } catch (err) {
+        showToast(err.message);
+        return;
+      }
+    }
     if (!total) { showToast('Корзина уже пуста'); return; }
     openModal(`
       <div class="simple-modal">
@@ -1892,9 +2324,9 @@
       closeModal();
       try {
         const res = await rika('trash_empty');
-        state.selected.clear();
+        if (isInTrash()) state.selected.clear();
         showToast(`Корзина очищена (удалено: ${res.purged || total})`);
-        await refreshCurrentDir(true);
+        if (isInTrash()) await refreshCurrentDir(true);
       } catch (err) { showToast(err.message); }
     };
   }
@@ -2051,9 +2483,139 @@
     }
   }
 
+  /* =====================================================================
+     TRANSFER CONFLICT DIALOG (#24) & SAFE CTRL+Z UNDO (#26)
+     ===================================================================== */
+  function formatTransferToast(isMove, createdCount, skippedCount, targetLabel) {
+    const dest = targetLabel ? ` в «${targetLabel}»` : '';
+    if (createdCount === 0 && skippedCount > 0) {
+      return `Пропущено: ${skippedCount}`;
+    }
+    const base = `${isMove ? 'Перемещено' : 'Скопировано'}${dest}: ${createdCount}`;
+    return skippedCount > 0 ? `${base} (пропущено: ${skippedCount})` : base;
+  }
+
+  function askSingleConflictDecision(conflict, index, total, isMove) {
+    return new Promise(resolve => {
+      const remaining = total - index;
+      const heading = total > 1
+        ? `Конфликт имён (${index + 1} из ${total})`
+        : (conflict.is_dir ? 'Папка уже существует' : 'Файл уже существует');
+      const srcVal = conflict.is_dir ? 'Папка' : formatSize(conflict.source_size);
+      const dstVal = conflict.is_dir ? 'Папка' : formatSize(conflict.target_size);
+      const replaceLabel = conflict.is_dir ? 'Объединить и заменить' : 'Заменить';
+      const copyLabel = isMove ? 'Копировать оба' : 'Копировать рядом';
+
+      openModal(`
+        <div class="conflict-modal">
+          <div class="modal-head">
+            <h3>${escapeHtml(heading)}</h3>
+            <button class="pill-btn icon sm sl" id="cfClose">${ICONS.close}</button>
+          </div>
+          <div class="conflict-file-banner">
+            ${conflict.is_dir ? ICONS.folder : ICONS.fileText}
+            <div class="conflict-file-name" title="${escapeHtml(conflict.name)}">${escapeHtml(conflict.name)}</div>
+          </div>
+          <div class="conflict-compare">
+            <div class="conflict-side">
+              <span class="conflict-side-label">Переносимый</span>
+              <span class="conflict-side-val">${escapeHtml(srcVal)}</span>
+              <span class="conflict-side-sub">${escapeHtml(conflict.source_modified_str || '—')}</span>
+            </div>
+            <div class="conflict-side">
+              <span class="conflict-side-label">Уже в папке</span>
+              <span class="conflict-side-val">${escapeHtml(dstVal)}</span>
+              <span class="conflict-side-sub">${escapeHtml(conflict.target_modified_str || '—')}</span>
+            </div>
+          </div>
+          ${remaining > 1 ? `
+            <label class="conflict-apply-all">
+              <input type="checkbox" id="cfApplyAll" />
+              <span>Применить ко всем оставшимся (${remaining})</span>
+            </label>` : ''}
+          <div class="conflict-actions">
+            <button class="pill-btn sm sl" id="cfCancel">Отмена</button>
+            <button class="pill-btn sm sl" id="cfSkip">Пропустить</button>
+            <button class="pill-btn sm tonal sl" id="cfKeepBoth">${escapeHtml(copyLabel)}</button>
+            <button class="pill-btn sm primary sl" id="cfReplace">${escapeHtml(replaceLabel)}</button>
+          </div>
+        </div>`);
+
+      const finish = (policy) => {
+        const applyAll = Boolean(document.getElementById('cfApplyAll')?.checked);
+        closeModal();
+        resolve(policy ? { policy, applyAll } : null);
+      };
+      document.getElementById('cfClose').onclick = () => finish(null);
+      document.getElementById('cfCancel').onclick = () => finish(null);
+      document.getElementById('cfSkip').onclick = () => finish('skip');
+      document.getElementById('cfKeepBoth').onclick = () => finish('keep_both');
+      document.getElementById('cfReplace').onclick = () => finish('replace');
+      const bd = document.getElementById('modalBackdrop');
+      const prevBackdropClick = bd.onclick;
+      bd.onclick = (e) => {
+        if (e.target === bd) finish(null);
+        else if (prevBackdropClick) prevBackdropClick(e);
+      };
+    });
+  }
+
+  async function performCopyOrMoveWithConflicts({ sources, targetDir, isMove }) {
+    const conflicts = await rika('check_transfer_conflicts', {
+      sources,
+      target_dir: targetDir,
+      is_move: Boolean(isMove)
+    });
+    const resolutions = {};
+    if (Array.isArray(conflicts) && conflicts.length > 0) {
+      for (let i = 0; i < conflicts.length; i++) {
+        const decision = await askSingleConflictDecision(conflicts[i], i, conflicts.length, Boolean(isMove));
+        if (!decision) return null; // User cancelled transfer
+        if (decision.applyAll) {
+          for (let j = i; j < conflicts.length; j++) {
+            resolutions[conflicts[j].source_path] = decision.policy;
+          }
+          break;
+        }
+        resolutions[conflicts[i].source_path] = decision.policy;
+      }
+    }
+    return rika('copy_or_move', {
+      sources,
+      target_dir: targetDir,
+      is_move: Boolean(isMove),
+      conflict_resolutions: resolutions
+    });
+  }
+
+  async function doUndoLastAction() {
+    try {
+      const res = await rika('undo_last_action');
+      state.undoLabel = res?.next_undo_label || null;
+      const restored = Array.isArray(res?.restored_paths) ? res.restored_paths : [];
+      const cur = currentPath();
+      const inCurrent = restored.filter(p => pathEq(parentOf(p), cur));
+      if (inCurrent.length) {
+        state.selected = new Set(inCurrent);
+        state.lastSelectedPath = inCurrent[0];
+        state.selectionAnchorPath = inCurrent[0];
+      }
+      showToast(`Отменено: ${res?.label || 'последнее действие'}`);
+      if (!isInSettings() && cur !== '__PC__') {
+        await refreshCurrentDir(true);
+      }
+      if (state.config.right_mode === 'dual' && state.dualPath && state.dualPath !== '__PC__') {
+        await loadDualDir(state.dualPath);
+      }
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
   async function doClipboardPaste() {
     const target = currentPath();
     if (isTrashPath(target)) { showToast('Вставка в Корзину недоступна — перетащите файл или нажмите Delete'); return; }
+    if (isTagPath(target)) { showToast('Вставка в раздел тегов недоступна — откройте папку'); return; }
     if (target === '__PC__' || target === '__SETTINGS__') { showToast('Откройте папку или диск для вставки'); return; }
     try {
       const clip = await rika('clipboard_get_files');
@@ -2069,17 +2631,25 @@
         await refreshCurrentDir(true);
         return;
       }
-      const res = await rika('copy_or_move', { sources: clip.paths, target_dir: target, is_move: clip.is_cut });
+      const res = await performCopyOrMoveWithConflicts({
+        sources: clip.paths,
+        targetDir: target,
+        isMove: Boolean(clip.is_cut)
+      });
+      if (!res) return;
       const created = Array.isArray(res?.created) ? res.created : [];
-      if (clip.is_cut) {
+      if (clip.is_cut && (created.length > 0 || (res.skipped || 0) === 0)) {
         state.cutPaths.clear();
         state.clipboardCount = 0;
         state.clipboardIsCut = false;
         rika('clipboard_clear').catch(() => {});
       }
       state.selected = new Set(created);
-      if (created.length) state.lastSelectedPath = created[created.length - 1];
-      showToast(clip.is_cut ? `Перемещено: ${created.length}` : `Вставлено: ${created.length}`);
+      if (created.length) {
+        state.lastSelectedPath = created[created.length - 1];
+        state.selectionAnchorPath = state.lastSelectedPath;
+      }
+      showToast(formatTransferToast(Boolean(clip.is_cut), created.length, res.skipped || 0, null));
       await refreshCurrentDir(true);
     } catch (err) {
       showToast(err.message);
@@ -2245,7 +2815,7 @@
       rpcError = err;
     } finally {
       deleteInFlight = false;
-      if (folderSizes) measureNextFolder(folderSizes);
+      if (folderSizes) pumpFolderSizeQueue(folderSizes);
     }
 
     if (rpcError) {
@@ -2309,7 +2879,7 @@
           showToast(err.message, 4800);
         } finally {
           deleteInFlight = false;
-          if (folderSizes) measureNextFolder(folderSizes);
+          if (folderSizes) pumpFolderSizeQueue(folderSizes);
         }
       };
       if (state.config.confirm_delete || permanent) {
@@ -2513,7 +3083,7 @@
 
   function openBatchRenameModal() {
     const dir = currentPath();
-    if (isInGDrive() || isInTrash() || dir === '__PC__' || (state.search.trim() && state.config.search_subfolders)) {
+    if (isInGDrive() || isInTrash() || isInTagView() || dir === '__PC__' || (state.search.trim() && state.config.search_subfolders)) {
       showToast('Для массового переименования откройте папку с файлами');
       return;
     }
@@ -3571,6 +4141,171 @@
     });
   }
 
+  function openTagEditorModal(existingTag = null, assignToPaths = null) {
+    const isEdit = Boolean(existingTag);
+    let selectedColor = existingTag?.color || 'coral';
+    const isPreset = TAG_COLOR_PRESETS.some(p => p.id === selectedColor);
+    const customHexInit = /^#[0-9a-fA-F]{6}$/.test(selectedColor) ? selectedColor : '#EC7B52';
+
+    openModal(`
+      <form class="simple-modal" id="tagEditorForm">
+        <div class="modal-head">
+          <h3>${isEdit ? 'Редактировать тег' : 'Новый тег'}</h3>
+          <button type="button" class="pill-btn icon sm sl" id="mClose">${ICONS.close}</button>
+        </div>
+        <label for="tagNameInput">Название тега</label>
+        <input class="modal-input" id="tagNameInput" maxlength="40" required autocomplete="off" placeholder="Например: Важное, Работа, Фото…" value="${escapeHtml(existingTag?.name || '')}" />
+        <label>Цвет выделения</label>
+        <div class="tag-color-grid" id="tagColorGrid">
+          ${TAG_COLOR_PRESETS.map(p => `
+            <button type="button" class="tag-color-btn ${selectedColor === p.id ? 'active' : ''}" data-tag-color="${p.id}" style="--tag-c:${p.hex}" title="${p.label}">
+              ${selectedColor === p.id ? ICONS.check : ''}
+            </button>`).join('')}
+          <input type="color" id="tagCustomColor" value="${escapeHtml(customHexInit)}" title="Свой цвет" style="width:30px;height:28px;border:none;border-radius:8px;background:transparent;cursor:pointer;padding:0" />
+        </div>
+        <div class="modal-footer">
+          ${isEdit ? `<button type="button" class="pill-btn sm danger-outline sl" id="tagDeleteBtn" style="margin-right:auto">${ICONS.trash} Удалить</button>` : ''}
+          <button type="button" class="pill-btn sm sl" id="tagCancelBtn">Отмена</button>
+          <button type="submit" class="pill-btn sm primary sl">${isEdit ? 'Сохранить' : 'Создать'}</button>
+        </div>
+      </form>
+    `);
+
+    const form = document.getElementById('tagEditorForm');
+    const nameInp = document.getElementById('tagNameInput');
+    const customInp = document.getElementById('tagCustomColor');
+    const syncColorBtns = () => {
+      document.querySelectorAll('#tagColorGrid [data-tag-color]').forEach(btn => {
+        const on = btn.dataset.tagColor === selectedColor;
+        btn.classList.toggle('active', on);
+        btn.innerHTML = on ? ICONS.check : '';
+      });
+    };
+    document.querySelectorAll('#tagColorGrid [data-tag-color]').forEach(btn => {
+      btn.onclick = () => {
+        selectedColor = btn.dataset.tagColor;
+        syncColorBtns();
+      };
+    });
+    customInp.oninput = () => {
+      selectedColor = customInp.value.toUpperCase();
+      syncColorBtns();
+    };
+    if (!isPreset && /^#[0-9a-fA-F]{6}$/.test(selectedColor)) {
+      customInp.value = selectedColor;
+    }
+
+    document.getElementById('mClose').onclick = closeModal;
+    document.getElementById('tagCancelBtn').onclick = closeModal;
+    const delBtn = document.getElementById('tagDeleteBtn');
+    if (delBtn && existingTag) {
+      delBtn.onclick = async () => {
+        closeModal();
+        try {
+          const res = await rika('tags_delete', { id: existingTag.id });
+          if (res?.state) state.tagsState = res.state;
+          showToast(`Тег «${existingTag.name}» удалён`);
+          if (pathEq(currentPath(), `__TAG__::${existingTag.id}`)) await navigateTo('__PC__');
+          else render();
+        } catch (err) { showToast(err.message); }
+      };
+    }
+
+    nameInp.focus();
+    nameInp.select();
+
+    form.onsubmit = async e => {
+      e.preventDefault();
+      const name = nameInp.value.trim();
+      if (!name) return;
+      closeModal();
+      try {
+        if (isEdit) {
+          const res = await rika('tags_update', { id: existingTag.id, name, color: selectedColor });
+          if (res?.state) state.tagsState = res.state;
+          showToast(`Тег «${name}» обновлён`);
+        } else {
+          const res = await rika('tags_create', { name, color: selectedColor });
+          if (res?.state) state.tagsState = res.state;
+          if (res?.tag && Array.isArray(assignToPaths) && assignToPaths.length) {
+            const setRes = await rika('tags_set_items', {
+              paths: assignToPaths,
+              tag_id: res.tag.id,
+              assign: true
+            });
+            if (setRes?.state) state.tagsState = setRes.state;
+          }
+          showToast(`Создан тег «${name}»`);
+        }
+        render();
+      } catch (err) { showToast(err.message); }
+    };
+  }
+
+  function showTrashSidebarContextMenu(x, y) {
+    const menu = document.getElementById('ctxMenu');
+    ++ctxMenuOpenSeq;
+    clearAllCtxSubTimers();
+    menu.innerHTML = `
+      <div class="ctx-island">
+        <div class="ctx-target-head">${ICONS.trash} <span>Корзина</span></div>
+        <button class="ctx-item accent sl" data-tctx="open">${ICONS.folderOpen} <span>Открыть Корзину</span></button>
+        <button class="ctx-item sl" data-tctx="open-tab">${ICONS.plus} <span>Открыть в новой вкладке</span></button>
+      </div>
+      <div class="ctx-island">
+        <button class="ctx-item danger sl" data-tctx="empty">${ICONS.trashForever} <span>Очистить Корзину</span></button>
+      </div>`;
+    menu.classList.add('open');
+    positionContextMenu(menu, x, y);
+    menu.querySelectorAll('[data-tctx]').forEach(btn => {
+      btn.onclick = () => {
+        const a = btn.dataset.tctx;
+        hideContextMenu();
+        if (a === 'open') navigateTo('__TRASH__');
+        else if (a === 'open-tab') openInNewTab('__TRASH__');
+        else if (a === 'empty') doTrashEmpty(true);
+      };
+    });
+  }
+
+  function showTagContextMenu(tag, x, y) {
+    if (!tag) return;
+    const menu = document.getElementById('ctxMenu');
+    ++ctxMenuOpenSeq;
+    clearAllCtxSubTimers();
+    const tagPath = `__TAG__::${tag.id}`;
+    menu.innerHTML = `
+      <div class="ctx-island">
+        <div class="ctx-target-head"><span class="tag-swatch-mark" style="--tag-c:${escapeHtml(tagColorCss(tag.color))}"></span> <span>${escapeHtml(tag.name)}</span></div>
+        <button class="ctx-item accent sl" data-tagctx="open">${ICONS.folderOpen} <span>Показать элементы</span></button>
+        <button class="ctx-item sl" data-tagctx="open-tab">${ICONS.plus} <span>Открыть в новой вкладке</span></button>
+        <button class="ctx-item sl" data-tagctx="edit">${ICONS.rename} <span>Изменить тег…</span></button>
+      </div>
+      <div class="ctx-island">
+        <button class="ctx-item danger sl" data-tagctx="delete">${ICONS.trash} <span>Удалить тег</span></button>
+      </div>`;
+    menu.classList.add('open');
+    positionContextMenu(menu, x, y);
+    menu.querySelectorAll('[data-tagctx]').forEach(btn => {
+      btn.onclick = async () => {
+        const a = btn.dataset.tagctx;
+        hideContextMenu();
+        if (a === 'open') navigateTo(tagPath);
+        else if (a === 'open-tab') openInNewTab(tagPath);
+        else if (a === 'edit') openTagEditorModal(tag);
+        else if (a === 'delete') {
+          try {
+            const res = await rika('tags_delete', { id: tag.id });
+            if (res?.state) state.tagsState = res.state;
+            showToast(`Тег «${tag.name}» удалён`);
+            if (pathEq(currentPath(), tagPath)) await navigateTo('__PC__');
+            else render();
+          } catch (err) { showToast(err.message); }
+        }
+      };
+    });
+  }
+
   function showContextMenu(x, y, entry) {
     const menu = document.getElementById('ctxMenu');
     const myCtxSeq = ++ctxMenuOpenSeq;
@@ -3604,7 +4339,26 @@
       }
       menu.classList.add('open');
       positionContextMenu(menu, x, y);
-      menu.querySelectorAll('[data-ctx]').forEach(btn => {
+      menu.querySelectorAll('[data-ctx-tag]').forEach(btn => {
+      btn.onclick = async () => {
+        const tagId = btn.dataset.ctxTag;
+        const assign = btn.dataset.ctxTagOn !== '1';
+        const selPaths = [...state.selected];
+        const activePaths = selPaths.length ? selPaths : (entry ? [entry.path] : []);
+        hideContextMenu();
+        if (!activePaths.length) return;
+        try {
+          const res = await rika('tags_set_items', { paths: activePaths, tag_id: tagId, assign });
+          if (res?.state) state.tagsState = res.state;
+          const tag = getTagById(tagId);
+          showToast(assign ? `Тег «${tag?.name || ''}» добавлен` : `Тег «${tag?.name || ''}» снят`);
+          if (isInTagView()) await refreshCurrentDir(true);
+          else render();
+        } catch (err) { showToast(err.message); }
+      };
+    });
+
+    menu.querySelectorAll('[data-ctx]').forEach(btn => {
         btn.onclick = async () => {
           const a = btn.dataset.ctx;
           hideContextMenu();
@@ -3644,7 +4398,26 @@
       }
       menu.classList.add('open');
       positionContextMenu(menu, x, y);
-      menu.querySelectorAll('[data-ctx]').forEach(btn => {
+      menu.querySelectorAll('[data-ctx-tag]').forEach(btn => {
+      btn.onclick = async () => {
+        const tagId = btn.dataset.ctxTag;
+        const assign = btn.dataset.ctxTagOn !== '1';
+        const selPaths = [...state.selected];
+        const activePaths = selPaths.length ? selPaths : (entry ? [entry.path] : []);
+        hideContextMenu();
+        if (!activePaths.length) return;
+        try {
+          const res = await rika('tags_set_items', { paths: activePaths, tag_id: tagId, assign });
+          if (res?.state) state.tagsState = res.state;
+          const tag = getTagById(tagId);
+          showToast(assign ? `Тег «${tag?.name || ''}» добавлен` : `Тег «${tag?.name || ''}» снят`);
+          if (isInTagView()) await refreshCurrentDir(true);
+          else render();
+        } catch (err) { showToast(err.message); }
+      };
+    });
+
+    menu.querySelectorAll('[data-ctx]').forEach(btn => {
         btn.onclick = async () => {
           const a = btn.dataset.ctx;
           hideContextMenu();
@@ -3702,6 +4475,27 @@
           </div>
         </div>` : '';
 
+      const allTags = state.tagsState?.tags || [];
+      const tagSub = `
+        <div class="ctx-sub-wrap">
+          <button class="ctx-item has-sub sl">${ICONS.tag} <span>Теги</span></button>
+          <div class="ctx-submenu">
+            ${allTags.map(t => {
+              const allHave = activePathsNow.length > 0 && activePathsNow.every(ap =>
+                (state.tagsState?.by_path?.[normalizeTagPathKey(ap)] || []).includes(t.id)
+              );
+              return `
+                <button class="ctx-item sl" data-ctx-tag="${escapeHtml(t.id)}" data-ctx-tag-on="${allHave ? '1' : '0'}">
+                  <span class="tag-swatch-mark" style="--tag-c:${escapeHtml(tagColorCss(t.color))}"></span>
+                  <span>${escapeHtml(t.name)}</span>
+                  <span class="ctx-tag-check ${allHave ? 'on' : ''}" style="--tag-c:${escapeHtml(tagColorCss(t.color))}">${allHave ? ICONS.check : ''}</span>
+                </button>`;
+            }).join('')}
+            ${allTags.length ? '<div class="ctx-sep"></div>' : ''}
+            <button class="ctx-item sl" data-ctx="tag-new">${ICONS.plus} <span>Создать тег…</span></button>
+          </div>
+        </div>`;
+
       const archiveRow = showExtractRow ? `
         <div class="ctx-inline-row">
           ${ICONS.archive}
@@ -3755,6 +4549,7 @@
             ${openWithSub}
           `}
           ${archiveRow}
+          ${tagSub}
           <button class="ctx-item sl" data-ctx="shelf">${ICONS.shelf} <span>Добавить на полку</span></button>
           <div class="ctx-inline-row">
             ${ICONS.link}
@@ -3783,13 +4578,14 @@
         </div>
       `;
     } else {
-      const canEdit = curDir !== '__PC__' && curDir !== '__SETTINGS__';
+      const canEdit = curDir !== '__PC__' && curDir !== '__SETTINGS__' && !isTagPath(curDir);
       menu.innerHTML = `
         <div class="ctx-island">
           ${canEdit ? `
             <button class="ctx-item accent sl" data-ctx="new-folder">${ICONS.newFolder} <span>Создать папку</span></button>
             <button class="ctx-item sl" data-ctx="new-txt">${ICONS.fileText} <span>Создать текстовый файл</span></button>
             <button class="ctx-item sl" data-ctx="paste">${ICONS.paste} <span>Вставить (Ctrl+V)</span></button>
+            ${state.undoLabel ? `<button class="ctx-item sl" data-ctx="undo">${ICONS.undo} <span>Отменить: ${escapeHtml(state.undoLabel)} (Ctrl+Z)</span></button>` : ''}
             <button class="ctx-item sl" data-ctx="pin-cur">${isPinned(curDir) ? ICONS.pinFill : ICONS.pin} <span>${isPinned(curDir) ? 'Убрать из избранного' : 'Закрепить в избранном'}</span></button>
             ${cfg.ctx_show_terminal ? `
               <button class="ctx-item sl" data-ctx="terminal">${ICONS.terminal} <span>Открыть в Терминале</span></button>
@@ -3888,6 +4684,25 @@
       });
     }
 
+    menu.querySelectorAll('[data-ctx-tag]').forEach(btn => {
+      btn.onclick = async () => {
+        const tagId = btn.dataset.ctxTag;
+        const assign = btn.dataset.ctxTagOn !== '1';
+        const selPaths = [...state.selected];
+        const activePaths = selPaths.length ? selPaths : (entry ? [entry.path] : []);
+        hideContextMenu();
+        if (!activePaths.length) return;
+        try {
+          const res = await rika('tags_set_items', { paths: activePaths, tag_id: tagId, assign });
+          if (res?.state) state.tagsState = res.state;
+          const tag = getTagById(tagId);
+          showToast(assign ? `Тег «${tag?.name || ''}» добавлен` : `Тег «${tag?.name || ''}» снят`);
+          if (isInTagView()) await refreshCurrentDir(true);
+          else render();
+        } catch (err) { showToast(err.message); }
+      };
+    });
+
     menu.querySelectorAll('[data-ctx]').forEach(btn => {
       btn.onclick = async (ev) => {
         const a = btn.dataset.ctx;
@@ -3958,7 +4773,9 @@
         else if (a === 'rename') startRename();
         else if (a === 'delete') doDelete(activePaths, { permanent: Boolean(ev?.shiftKey) });
         else if (a === 'delete-permanent') doDelete(activePaths, { permanent: true });
-        else if (a === 'refresh') refreshCurrentDir(false);
+        else if (a === 'tag-new') openTagEditorModal(null, activePaths);
+        else if (a === 'undo') doUndoLastAction();
+        else if (a === 'refresh') refreshCurrentDir(false, { forceRefresh: true });
       };
     });
   }
@@ -3987,10 +4804,26 @@
       const tokens = (cs ? qRaw : qRaw.toLowerCase()).split(/\s+/).filter(Boolean);
       list = list.filter(e => {
         const name = cs ? e.name : e.name.toLowerCase();
-        return tokens.every(t => name.includes(t));
+        const itemTags = tagsForPath(e.path);
+        return tokens.every(t => {
+          if (t.startsWith('#') && t.length > 1) {
+            const needle = t.slice(1).toLowerCase();
+            return itemTags.some(tag => tag.name.toLowerCase().includes(needle));
+          }
+          return name.includes(t) || itemTags.some(tag => tag.name.toLowerCase().includes(t.toLowerCase()));
+        });
       });
     }
     return sortEntries(list);
+  }
+
+  function effectiveItemSize(item) {
+    if (!item.is_dir) return item.size || 0;
+    if (folderSizes?.listing === state.listing) {
+      const rec = folderSizes.results.get(item.path);
+      if (rec && typeof rec.bytes === 'number') return rec.bytes;
+    }
+    return typeof item._measuredSize === 'number' ? item._measuredSize : -1;
   }
 
   function sortEntries(list) {
@@ -4003,7 +4836,7 @@
       if (fp === 'after' && a.is_dir !== b.is_dir) return a.is_dir ? 1 : -1;
       let cmp = 0;
       if (by === 'name') cmp = compareFileNames(a.name, b.name);
-      else if (by === 'size') cmp = (a.size - b.size) || compareFileNames(a.name, b.name);
+      else if (by === 'size') cmp = (effectiveItemSize(a) - effectiveItemSize(b)) || compareFileNames(a.name, b.name);
       else if (by === 'type') cmp = compareFileNames(a.is_dir ? '0' : (a.ext || 'z'), b.is_dir ? '0' : (b.ext || 'z')) || compareFileNames(a.name, b.name);
       else cmp = (a.modified_ms - b.modified_ms) || compareFileNames(a.name, b.name);
       return asc ? cmp : -cmp;
@@ -4094,10 +4927,12 @@
 
       { sec: 'files', title: 'Скрытые и системные файлы', kw: 'hidden system скрытые системные файлы', html: toggleRow('show_hidden', 'Показывать скрытые и системные файлы', 'Файлы с атрибутами Hidden и System', ICONS.eye) },
       { sec: 'files', title: 'Показывать расширения файлов', kw: 'extensions расширения файлов .txt .rs', html: toggleRow('show_extensions', 'Показывать расширения файлов', 'Отображать .txt, .png, .7z в именах', ICONS.fileCode) },
-      { sec: 'files', title: 'Размеры папок', kw: 'размер папок папки folder size', html: toggleRow('show_folder_sizes', 'Показывать размеры папок', 'В фоне, только для видимых папок на локальных дисках', ICONS.folderOpen) },
+      { sec: 'files', title: 'Размеры папок', kw: 'размер папок папки вес folder size', html: toggleRow('show_folder_sizes', 'Показывать размеры папок', 'Автоматический фоновый подсчёт веса видимых папок на локальных дисках', ICONS.folderOpen) },
+      { sec: 'files', title: 'Встроенный просмотрщик изображений', kw: 'фото просмотрщик картинки lightbox photo viewer сортировка', html: toggleRow('builtin_image_viewer', 'Встроенный просмотрщик изображений', 'Листает фото строго в порядке текущей сортировки и группировки Rika', ICONS.fileImage) },
       { sec: 'files', title: 'Миниатюры изображений', kw: 'thumbnails preview миниатюры превью картинки', html: toggleRow('show_thumbnails', 'Миниатюры изображений в плитках', 'Загружать превью фото в режиме плиток', ICONS.fileImage) },
       { sec: 'files', title: 'Открытие одиночным кликом', kw: 'single click double click клик открытие', html: toggleRow('single_click_open', 'Открывать папки и файлы одним кликом', 'Вместо двойного клика', ICONS.folderOpen) },
       { sec: 'files', title: 'Подтверждение удаления', kw: 'confirm delete подтверждение удаление корзина', html: toggleRow('confirm_delete', 'Подтверждать удаление в Корзину', 'Спрашивать перед отправкой файлов в Корзину', ICONS.trash) },
+      { sec: 'startup', title: 'Сворачивать в трей при активных операциях', kw: 'трей фон tray background закрытие распаковка копирование', html: toggleRow('tray_on_close_while_busy', 'Сворачивать в трей при активных операциях', 'Закрытие окна не прерывает распаковку, копирование и перемещение', ICONS.tray) },
 
       { sec: 'sorting', title: 'Режим просмотра', kw: 'view mode вид таблица список плитки компактный details grid', html: selectRow('view_mode', 'Вид по умолчанию', 'Список, плитки или компактный', [['list','Таблица (Список)'],['grid','Плитки'],['compact','Компактный']], ICONS.viewList) },
       { sec: 'sorting', title: 'Сортировка по столбцу', kw: 'sort сортировка имя дата размер тип name date size type', html: selectRow('sort_by', 'Сортировать по', 'Для папок без собственной сортировки', [['name','Имя'],['modified','Дата изменения'],['size','Размер'],['type','Тип']], ICONS.sort) },
@@ -4183,7 +5018,7 @@
     const cfg = state.config;
     const u = state.updater || {};
     const status = u.status || 'idle';
-    const curVer = u.current_version || state.appVersion || '1.4.0';
+    const curVer = u.current_version || state.appVersion || '1.5.0';
     const latVer = u.latest_version || '';
     const pct = Math.max(0, Math.min(100, Math.round(Number(u.percent) || 0)));
 
@@ -4669,8 +5504,12 @@
               <div class="st-row-right"><button data-st-toggle="show_extensions"><span class="m3-switch ${cfg.show_extensions ? 'on' : ''}"></span></button></div>
             </div>
             <div class="st-row-item">
-              <div class="st-row-left"><span class="st-row-ico">${ICONS.folderOpen}</span><div class="st-row-text"><span class="st-row-title">Показывать размеры папок</span><span class="st-row-sub">В фоне, только для видимых папок на локальных дисках</span></div></div>
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.folderOpen}</span><div class="st-row-text"><span class="st-row-title">Показывать размеры папок</span><span class="st-row-sub">Фоновый подсчёт веса видимых папок с кэшированием (обновляется по F5)</span></div></div>
               <div class="st-row-right"><button data-st-toggle="show_folder_sizes"><span class="m3-switch ${cfg.show_folder_sizes ? 'on' : ''}"></span></button></div>
+            </div>
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.fileImage}</span><div class="st-row-text"><span class="st-row-title">Встроенный просмотрщик изображений</span><span class="st-row-sub">Открывать фото внутри Rika в точном порядке текущей сортировки</span></div></div>
+              <div class="st-row-right"><button data-st-toggle="builtin_image_viewer"><span class="m3-switch ${cfg.builtin_image_viewer ? 'on' : ''}"></span></button></div>
             </div>
             <div class="st-row-item">
               <div class="st-row-left"><span class="st-row-ico">${ICONS.fileImage}</span><div class="st-row-text"><span class="st-row-title">Миниатюры изображений</span><span class="st-row-sub">Показывать превью картинок в режиме плиток</span></div></div>
@@ -4789,6 +5628,10 @@
                 </select>
               </div>
             </div>
+            <div class="st-row-item">
+              <div class="st-row-left"><span class="st-row-ico">${ICONS.tray}</span><div class="st-row-text"><span class="st-row-title">Сворачивать в трей при активных операциях</span><span class="st-row-sub">Закрытие окна не прерывает распаковку, копирование и перемещение</span></div></div>
+              <div class="st-row-right"><button data-st-toggle="tray_on_close_while_busy"><span class="m3-switch ${cfg.tray_on_close_while_busy ? 'on' : ''}"></span></button></div>
+            </div>
           </div>
         </div>`;
     }
@@ -4852,6 +5695,7 @@
         ['Открыть настройки', 'Ctrl + ,'],
         ['Новая папка', 'Ctrl + Shift + N'],
         ['Копировать / Вырезать / Вставить', 'Ctrl + C / X / V'],
+        ['Отменить последнее действие', 'Ctrl + Z'],
         ['Перемещение по строкам', '↑ / ↓'],
         ['Соседний элемент в плитках и компактном виде', '← / →'],
         ['Выделить всё', 'Ctrl + A'],
@@ -5011,6 +5855,13 @@
       return [
         { label: 'Этот ПК', path: '__PC__', isRoot: true },
         { label: 'Корзина', path: '__TRASH__', isRoot: false }
+      ];
+    }
+    if (isTagPath(p)) {
+      const tag = getTagById(tagIdOf(p));
+      return [
+        { label: 'Этот ПК', path: '__PC__', isRoot: true },
+        { label: tag ? `Тег: ${tag.name}` : 'Тег', path: p, isRoot: false }
       ];
     }
     const out = [{ label: 'Этот ПК', path: '__PC__', isRoot: true }];
@@ -5180,7 +6031,7 @@
     const tab = activeTab();
     const inSet = isInSettings();
     const allCrumbs = buildCrumbs(cur);
-    const pinned = !inSet && cur !== '__PC__' && cur !== '__TRASH__' && !isGDrivePath(cur) && isPinned(cur);
+    const pinned = !inSet && cur !== '__PC__' && cur !== '__TRASH__' && !isGDrivePath(cur) && !isTagPath(cur) && isPinned(cur);
     const canBack = inSet || Boolean(tab && tab.historyIdx > 0) || (cur !== '__PC__' && cur !== '__SETTINGS__');
     const canForward = !inSet && Boolean(tab && tab.historyIdx < tab.history.length - 1);
     const canUp = !inSet && cur !== '__PC__';
@@ -5214,7 +6065,7 @@
 
         <span class="cap-sep"></span>
         <button class="tb-icon-btn sl" data-act="refresh" title="Обновить (F5)">${ICONS.refresh}</button>
-        ${!inSet && cur !== '__PC__' && cur !== '__TRASH__' && !isGDrivePath(cur) ? `
+        ${!inSet && cur !== '__PC__' && cur !== '__TRASH__' && !isGDrivePath(cur) && !isTagPath(cur) ? `
           <button class="pin-cur-btn sl ${pinned ? 'pinned' : ''}" data-act="pin-cur" title="${pinned ? 'Открепить из избранного' : 'Закрепить в избранном'}">
             ${pinned ? ICONS.pinFill : ICONS.pin}
           </button>` : ''}
@@ -5366,16 +6217,58 @@
         </div>
       </div>` : '';
 
+    const tagsList = state.tagsState?.tags || [];
+    const pinnedOpen = cfg.sidebar_pinned_open !== false;
+    const systemOpen = cfg.sidebar_system_open !== false;
+    const cloudOpen = cfg.sidebar_cloud_open !== false;
+    const tagsOpen = Boolean(cfg.sidebar_tags_open);
+    const drivesOpen = cfg.sidebar_drives_open !== false;
+    const networkOpen = cfg.sidebar_network_open !== false;
+    const isClassicSb = cfg.sidebar_style === 'classic';
+    const canPinCurrent = cur !== '__PC__' && cur !== '__TRASH__' && cur !== '__SETTINGS__' && !isGDrivePath(cur) && !isTagPath(cur) && !isPinned(cur);
+    const tagsSectionHtml = `
+      <div>
+        <div class="nav-sec-head">
+          ${isClassicSb ? `
+            <button class="nav-sec-title nav-sec-toggle" id="toggleTagsBtn" data-sb-toggle-sec="sidebar_tags_open" aria-expanded="${tagsOpen ? 'true' : 'false'}" title="${tagsOpen ? 'Свернуть теги' : 'Развернуть теги'}">
+              <span>Теги${tagsList.length ? ` · ${tagsList.length}` : ''}</span>
+              <span class="nav-sec-chev ${tagsOpen ? 'open' : ''}">▾</span>
+            </button>
+          ` : `
+            <button class="nav-sec-head-btn sl" id="toggleTagsBtn" data-sb-toggle-sec="sidebar_tags_open" aria-expanded="${tagsOpen ? 'true' : 'false'}" title="${tagsOpen ? 'Свернуть теги' : 'Развернуть теги'}">
+              ${ICONS.tag}
+              <span>Теги</span>
+              <span class="nav-sec-chev ${tagsOpen ? 'open' : ''}">▾</span>
+            </button>
+          `}
+          <button class="nav-plus-btn sl" id="openNewTagBtn" title="Создать новый тег">${ICONS.plus}</button>
+        </div>
+        ${tagsOpen ? `
+          <div class="nav-list">
+            ${tagsList.map(t => {
+              const tp = `__TAG__::${t.id}`;
+              return `
+                <button class="nav-row sl ${cur === tp ? 'active' : ''}" data-goto="${escapeHtml(tp)}" data-tag-id="${escapeHtml(t.id)}" title="${escapeHtml(t.name)} (перетащите сюда папки/файлы или нажмите ПКМ)">
+                  <span class="tag-swatch-mark" style="--tag-c:${escapeHtml(tagColorCss(t.color))}"></span>
+                  <span class="nr-label">${escapeHtml(t.name)}</span>
+                  ${t.count > 0 ? `<span class="nav-tag-count">${t.count}</span>` : ''}
+                </button>`;
+            }).join('')}
+            ${!tagsList.length ? `<button class="nav-row sl" id="openNewTagEmptyBtn" style="opacity:.82;font-size:12px">${ICONS.plus} <span class="nr-label">Создать тег…</span></button>` : ''}
+          </div>` : ''}
+      </div>`;
+
     const networkSectionHtml = `
       <div>
         <div class="nav-sec-head">
-          <button class="nav-sec-head-btn sl" id="toggleNetworkBtn">
+          <button class="nav-sec-head-btn sl" id="toggleNetworkBtn" data-sb-toggle-sec="sidebar_network_open" aria-expanded="${networkOpen ? 'true' : 'false'}">
             ${ICONS.globe}
             <span>Сеть</span>
+            <span class="nav-sec-chev ${networkOpen ? 'open' : ''}">▾</span>
           </button>
           <button class="nav-plus-btn sl" id="openConnectModalBtn" title="Подключить сетевой диск или Google Диск">${ICONS.plus}</button>
         </div>
-        ${state.sidebarNetworkOpen ? `
+        ${networkOpen ? `
           <div class="nav-list">
             ${state.networkDrives.map(nd => `
               <div class="nav-row sl ${pathEq(nd.path, cur) ? 'active' : ''}" data-goto="${escapeHtml(nd.path)}" role="button" tabindex="0" title="${escapeHtml(nd.remote)}">
@@ -5398,70 +6291,89 @@
 
     if (cfg.sidebar_style === 'classic') {
       const compactDrives = drives.length >= 4;
+      const sysCount = state.systemFolders.length + (cfg.show_recycle_bin ? 1 : 0);
       return `
         <aside class="nav-island" aria-label="Навигация">
           ${sbBgHtml}
           <div class="nav-scroll">
             <div id="favGridDrop" data-fav-mode="classic">
               <div class="nav-sec-head">
-                <span class="nav-sec-title">Закреплённые</span>
-                <span class="nav-sec-badge num">${cfg.pinned_paths.length}</span>
+                <button class="nav-sec-title nav-sec-toggle" id="togglePinnedBtn" data-sb-toggle-sec="sidebar_pinned_open" aria-expanded="${pinnedOpen ? 'true' : 'false'}" title="${pinnedOpen ? 'Свернуть закреплённые' : 'Развернуть закреплённые'}">
+                  <span>Закреплённые${cfg.pinned_paths.length ? ` · ${cfg.pinned_paths.length}` : ''}</span>
+                  <span class="nav-sec-chev ${pinnedOpen ? 'open' : ''}">▾</span>
+                </button>
+                ${canPinCurrent ? `<button class="nav-plus-btn sl" data-act="pin-cur" title="Закрепить текущую папку">${ICONS.plus}</button>` : ''}
               </div>
-              <div class="nav-list">
-                ${cfg.pinned_paths.map((pp, idx) => `
-                  <div class="nav-row fav-draggable sl ${pathEq(pp, cur) ? 'active' : ''}" data-goto="${escapeHtml(pp)}" data-fav-idx="${idx}" data-fav-label="${escapeHtml(baseNameOf(pp))}" role="button" tabindex="0" title="${escapeHtml(pp)}${cfg.pinned_paths.length > 1 ? ' (перетащите для изменения порядка)' : ''}">
-                    ${ICONS.pinFill}
-                    <span class="nr-label">${escapeHtml(baseNameOf(pp))}</span>
-                    <button class="unpin-btn" data-unpin-idx="${idx}" title="Открепить">${ICONS.close}</button>
-                  </div>`).join('')}
-              </div>
-            </div>
-
-            <div>
-              <div class="nav-sec-head"><span class="nav-sec-title">Системные папки</span></div>
-              <div class="nav-list">
-                ${state.systemFolders.map(sf => `
-                  <button class="nav-row sl ${pathEq(sf.path, cur) ? 'active' : ''}" data-goto="${escapeHtml(sf.path)}">
-                    ${iconForSysKey(sf.key).svg}
-                    <span class="nr-label">${escapeHtml(sf.label)}</span>
-                  </button>`).join('')}
-                ${cfg.show_recycle_bin ? `<button class="nav-row sl ${cur === '__TRASH__' ? 'active' : ''}" data-goto="__TRASH__">${ICONS.trash}<span class="nr-label">Корзина</span></button>` : ''}
-              </div>
+              ${pinnedOpen ? `
+                <div class="nav-list">
+                  ${cfg.pinned_paths.map((pp, idx) => `
+                    <div class="nav-row fav-draggable sl ${pathEq(pp, cur) ? 'active' : ''}" data-goto="${escapeHtml(pp)}" data-fav-idx="${idx}" data-fav-label="${escapeHtml(baseNameOf(pp))}" role="button" tabindex="0" title="${escapeHtml(pp)}${cfg.pinned_paths.length > 1 ? ' (перетащите для изменения порядка)' : ''}">
+                      ${ICONS.pinFill}
+                      <span class="nr-label">${escapeHtml(baseNameOf(pp))}</span>
+                      <button class="unpin-btn" data-unpin-idx="${idx}" title="Открепить">${ICONS.close}</button>
+                    </div>`).join('')}
+                </div>` : ''}
             </div>
 
             <div>
               <div class="nav-sec-head">
-                <span class="nav-sec-title">Облако</span>
-                <button class="nav-plus-btn sl" data-open-connect="network" title="Подключить сетевой диск или облако">${ICONS.plus}</button>
-              </div>
-              <div class="nav-list">
-                ${cloudGdriveRowHtml}
-                ${clouds.map(c => `
-                  <div class="nav-row sl ${pathEq(c.path, cur) ? 'active' : ''}" data-goto="${escapeHtml(c.path)}" role="button" tabindex="0" title="${escapeHtml(c.path)}">
-                    ${cloudIcon(c.provider)}
-                    <span class="nr-label">${escapeHtml(c.name)}</span>
-                    <button class="unpin-btn" data-hide-cloud="${escapeHtml(c.id)}" data-cloud-prov="${escapeHtml(c.provider)}" title="Убрать с боковой панели">${ICONS.close}</button>
-                  </div>`).join('')}
-                ${(cfg.network_shortcuts || []).map((ns, idx) => `
-                  <div class="nav-row sl ${pathEq(ns.path, cur) ? 'active' : ''}" data-goto="${escapeHtml(ns.path)}" role="button" tabindex="0" title="${escapeHtml(ns.path)}">
-                    ${ICONS.link}
-                    <span class="nr-label">${escapeHtml(ns.name)}</span>
-                    <button class="unpin-btn" data-rm-net-sc="${idx}" title="Удалить ярлык">${ICONS.close}</button>
-                  </div>`).join('')}
-                <button class="nav-row sl" data-open-connect="network" style="opacity:.82;font-size:12px">
-                  ${ICONS.plus} <span class="nr-label">Подключить диск / облако…</span>
+                <button class="nav-sec-title nav-sec-toggle" id="toggleSystemBtn" data-sb-toggle-sec="sidebar_system_open" aria-expanded="${systemOpen ? 'true' : 'false'}" title="${systemOpen ? 'Свернуть системные папки' : 'Развернуть системные папки'}">
+                  <span>Системные папки${sysCount ? ` · ${sysCount}` : ''}</span>
+                  <span class="nav-sec-chev ${systemOpen ? 'open' : ''}">▾</span>
                 </button>
               </div>
+              ${systemOpen ? `
+                <div class="nav-list">
+                  ${state.systemFolders.map(sf => `
+                    <button class="nav-row sl ${pathEq(sf.path, cur) ? 'active' : ''}" data-goto="${escapeHtml(sf.path)}">
+                      ${iconForSysKey(sf.key).svg}
+                      <span class="nr-label">${escapeHtml(sf.label)}</span>
+                    </button>`).join('')}
+                  ${cfg.show_recycle_bin ? `<button class="nav-row sl ${cur === '__TRASH__' ? 'active' : ''}" data-goto="__TRASH__">${ICONS.trash}<span class="nr-label">Корзина</span></button>` : ''}
+                </div>` : ''}
             </div>
 
+            <div>
+              <div class="nav-sec-head">
+                <button class="nav-sec-title nav-sec-toggle" id="toggleCloudBtn" data-sb-toggle-sec="sidebar_cloud_open" aria-expanded="${cloudOpen ? 'true' : 'false'}" title="${cloudOpen ? 'Свернуть облачные диски' : 'Развернуть облачные диски'}">
+                  <span>Облако${(clouds.length + (gd?.connected ? 1 : 0)) > 0 ? ` · ${clouds.length + (gd?.connected ? 1 : 0)}` : ''}</span>
+                  <span class="nav-sec-chev ${cloudOpen ? 'open' : ''}">▾</span>
+                </button>
+                <button class="nav-plus-btn sl" data-open-connect="network" title="Подключить сетевой диск или облако">${ICONS.plus}</button>
+              </div>
+              ${cloudOpen ? `
+                <div class="nav-list">
+                  ${cloudGdriveRowHtml}
+                  ${clouds.map(c => `
+                    <div class="nav-row sl ${pathEq(c.path, cur) ? 'active' : ''}" data-goto="${escapeHtml(c.path)}" role="button" tabindex="0" title="${escapeHtml(c.path)}">
+                      ${cloudIcon(c.provider)}
+                      <span class="nr-label">${escapeHtml(c.name)}</span>
+                      <button class="unpin-btn" data-hide-cloud="${escapeHtml(c.id)}" data-cloud-prov="${escapeHtml(c.provider)}" title="Убрать с боковой панели">${ICONS.close}</button>
+                    </div>`).join('')}
+                  ${(cfg.network_shortcuts || []).map((ns, idx) => `
+                    <div class="nav-row sl ${pathEq(ns.path, cur) ? 'active' : ''}" data-goto="${escapeHtml(ns.path)}" role="button" tabindex="0" title="${escapeHtml(ns.path)}">
+                      ${ICONS.link}
+                      <span class="nr-label">${escapeHtml(ns.name)}</span>
+                      <button class="unpin-btn" data-rm-net-sc="${idx}" title="Удалить ярлык">${ICONS.close}</button>
+                    </div>`).join('')}
+                  <button class="nav-row sl" data-open-connect="network" style="opacity:.82;font-size:12px">
+                    ${ICONS.plus} <span class="nr-label">Подключить диск / облако…</span>
+                  </button>
+                </div>` : ''}
+            </div>
+
+            ${tagsSectionHtml}
             ${shelfHtml}
 
             <div style="margin-top:auto">
               <div class="nav-sec-head">
-                <span class="nav-sec-title">Диски · ${drives.length}</span>
+                <button class="nav-sec-title nav-sec-toggle" id="toggleDrivesBtn" data-sb-toggle-sec="sidebar_drives_open" aria-expanded="${drivesOpen ? 'true' : 'false'}" title="${drivesOpen ? 'Свернуть диски' : 'Развернуть диски'}">
+                  <span>Диски · ${drives.length}</span>
+                  <span class="nav-sec-chev ${drivesOpen ? 'open' : ''}">▾</span>
+                </button>
                 <button class="nav-sec-badge sl" data-goto="__PC__">Все</button>
               </div>
-              ${compactDrives ? `
+              ${drivesOpen ? (compactDrives ? `
                 <div class="drive-mini-grid">
                   ${drives.map(d => {
                     const act = cur !== '__PC__' && !isGDrivePath(cur) && cur.toUpperCase().startsWith(d.letter);
@@ -5486,7 +6398,7 @@
                         <div class="drive-meta num">${formatSize(d.free_bytes)} свободно</div>
                       </button>`;
                   }).join('')}
-                </div>`}
+                </div>`) : ''}
             </div>
           </div>
           ${footerHtml}
@@ -5503,22 +6415,25 @@
         <div class="nav-scroll">
           <div id="favGridDrop" data-fav-mode="modern">
             <div class="nav-sec-head">
-              <span style="display:inline-flex;align-items:center;gap:7px;font-size:12.5px;font-weight:600;color:var(--on-surface)">
-                ${ICONS.pin} Избранное
-              </span>
-              ${cur !== '__PC__' && cur !== '__TRASH__' && cur !== '__SETTINGS__' && !isGDrivePath(cur) && !isPinned(cur) ? `<button class="nav-plus-btn sl" data-act="pin-cur" title="Закрепить текущую папку">${ICONS.plus}</button>` : ''}
+              <button class="nav-sec-head-btn sl" id="togglePinnedBtn" data-sb-toggle-sec="sidebar_pinned_open" aria-expanded="${pinnedOpen ? 'true' : 'false'}" title="${pinnedOpen ? 'Свернуть избранное' : 'Развернуть избранное'}">
+                ${ICONS.pin}
+                <span>Избранное</span>
+                <span class="nav-sec-chev ${pinnedOpen ? 'open' : ''}">▾</span>
+              </button>
+              ${canPinCurrent ? `<button class="nav-plus-btn sl" data-act="pin-cur" title="Закрепить текущую папку">${ICONS.plus}</button>` : ''}
             </div>
-            <div class="fav-grid">
-              ${favPaths.map((pp, idx) => {
-                const m = favTileMeta(pp);
-                return `
-                  <div class="fav-tile fav-draggable sl ${pathEq(pp, cur) ? 'active' : ''}" data-goto="${escapeHtml(pp)}" data-fav-idx="${idx}" data-fav-label="${escapeHtml(m.label)}" role="button" tabindex="0" title="${escapeHtml(pp)}${favPaths.length > 1 ? ' (перетащите для изменения порядка)' : ''}">
-                    <div class="fav-tile-ico ${m.cls}">${m.svg}</div>
-                    <span class="fav-tile-label">${escapeHtml(m.label)}</span>
-                    ${cfg.pinned_paths.length ? `<button class="fav-tile-unpin" data-unpin-idx="${idx}" title="Открепить">${ICONS.close}</button>` : ''}
-                  </div>`;
-              }).join('')}
-            </div>
+            ${pinnedOpen ? `
+              <div class="fav-grid">
+                ${favPaths.map((pp, idx) => {
+                  const m = favTileMeta(pp);
+                  return `
+                    <div class="fav-tile fav-draggable sl ${pathEq(pp, cur) ? 'active' : ''}" data-goto="${escapeHtml(pp)}" data-fav-idx="${idx}" data-fav-label="${escapeHtml(m.label)}" role="button" tabindex="0" title="${escapeHtml(pp)}${favPaths.length > 1 ? ' (перетащите для изменения порядка)' : ''}">
+                      <div class="fav-tile-ico ${m.cls}">${m.svg}</div>
+                      <span class="fav-tile-label">${escapeHtml(m.label)}</span>
+                      ${cfg.pinned_paths.length ? `<button class="fav-tile-unpin" data-unpin-idx="${idx}" title="Открепить">${ICONS.close}</button>` : ''}
+                    </div>`;
+                }).join('')}
+              </div>` : ''}
           </div>
 
           ${cfg.show_recycle_bin ? `
@@ -5535,29 +6450,33 @@
                 ${ICONS.pc}
                 <span>Этот компьютер</span>
               </button>
+              <button class="nav-plus-btn sl" id="toggleDrivesBtn" data-sb-toggle-sec="sidebar_drives_open" aria-expanded="${drivesOpen ? 'true' : 'false'}" title="${drivesOpen ? 'Свернуть диски' : 'Развернуть диски'}">
+                <span class="nav-sec-chev ${drivesOpen ? 'open' : ''}">▾</span>
+              </button>
             </div>
 
-            <div class="nav-list">
-              ${state.userHome ? `
-                <button class="nav-row sl ${pathEq(state.userHome.path, cur) ? 'active' : ''}" data-goto="${escapeHtml(state.userHome.path)}" title="${escapeHtml(state.userHome.path)}">
-                  <span class="user-home-ico">${ICONS.user}</span>
-                  <span class="nr-label">${escapeHtml(state.userHome.name)}</span>
-                </button>` : ''}
+            ${drivesOpen ? `
+              <div class="nav-list">
+                ${state.userHome ? `
+                  <button class="nav-row sl ${pathEq(state.userHome.path, cur) ? 'active' : ''}" data-goto="${escapeHtml(state.userHome.path)}" title="${escapeHtml(state.userHome.path)}">
+                    <span class="user-home-ico">${ICONS.user}</span>
+                    <span class="nr-label">${escapeHtml(state.userHome.name)}</span>
+                  </button>` : ''}
 
-              ${drives.map(d => {
-                const act = cur !== '__PC__' && !isGDrivePath(cur) && cur.toUpperCase().startsWith(d.letter);
-                const warn = d.used_pct >= 88;
-                return `
-                  <button class="sb-drive-row sl ${act ? 'active' : ''}" data-goto="${escapeHtml(d.path)}" title="${escapeHtml(d.label)} (${escapeHtml(d.letter)}) · ${formatSize(d.free_bytes)} свободно из ${formatSize(d.total_bytes)}">
-                    <div class="sb-drive-top">
-                      ${d.is_network ? ICONS.globe : ICONS.drive}
-                      <span class="sb-drive-name">${escapeHtml(d.label)} (${escapeHtml(d.letter)})</span>
-                      <span class="sb-drive-free num">${formatSizeCompactGb(d.free_bytes)}</span>
-                    </div>
-                    <div class="sb-drive-bar"><div class="sb-drive-fill ${warn ? 'warn' : ''}" style="width:${d.used_pct}%"></div></div>
-                  </button>`;
-              }).join('')}
-            </div>
+                ${drives.map(d => {
+                  const act = cur !== '__PC__' && !isGDrivePath(cur) && cur.toUpperCase().startsWith(d.letter);
+                  const warn = d.used_pct >= 88;
+                  return `
+                    <button class="sb-drive-row sl ${act ? 'active' : ''}" data-goto="${escapeHtml(d.path)}" title="${escapeHtml(d.label)} (${escapeHtml(d.letter)}) · ${formatSize(d.free_bytes)} свободно из ${formatSize(d.total_bytes)}">
+                      <div class="sb-drive-top">
+                        ${d.is_network ? ICONS.globe : ICONS.drive}
+                        <span class="sb-drive-name">${escapeHtml(d.label)} (${escapeHtml(d.letter)})</span>
+                        <span class="sb-drive-free num">${formatSizeCompactGb(d.free_bytes)}</span>
+                      </div>
+                      <div class="sb-drive-bar"><div class="sb-drive-fill ${warn ? 'warn' : ''}" style="width:${d.used_pct}%"></div></div>
+                    </button>`;
+                }).join('')}
+              </div>` : ''}
           </div>
 
           ${(clouds.length || gd?.connected) ? `
@@ -5565,23 +6484,28 @@
 
             <div>
               <div class="nav-sec-head">
-                <span class="nav-sec-head-label">
+                <button class="nav-sec-head-btn sl" id="toggleCloudBtn" data-sb-toggle-sec="sidebar_cloud_open" aria-expanded="${cloudOpen ? 'true' : 'false'}" title="${cloudOpen ? 'Свернуть облачные диски' : 'Развернуть облачные диски'}">
                   ${ICONS.cloud}
                   <span>Облако</span>
-                </span>
+                  <span class="nav-sec-chev ${cloudOpen ? 'open' : ''}">▾</span>
+                </button>
                 <button class="nav-plus-btn sl" data-open-connect="gdrive" title="Подключить Google Диск">${ICONS.plus}</button>
               </div>
-              <div class="nav-list">
-                ${cloudGdriveRowHtml}
-                ${clouds.map(c => `
-                  <div class="nav-row sl ${pathEq(c.path, cur) ? 'active' : ''}" data-goto="${escapeHtml(c.path)}" role="button" tabindex="0" title="${escapeHtml(c.path)}">
-                    ${cloudIcon(c.provider)}
-                    <span class="nr-label">${escapeHtml(c.name)}</span>
-                    <button class="unpin-btn" data-hide-cloud="${escapeHtml(c.id)}" data-cloud-prov="${escapeHtml(c.provider)}" title="Убрать с боковой панели">${ICONS.close}</button>
-                  </div>`).join('')}
-              </div>
+              ${cloudOpen ? `
+                <div class="nav-list">
+                  ${cloudGdriveRowHtml}
+                  ${clouds.map(c => `
+                    <div class="nav-row sl ${pathEq(c.path, cur) ? 'active' : ''}" data-goto="${escapeHtml(c.path)}" role="button" tabindex="0" title="${escapeHtml(c.path)}">
+                      ${cloudIcon(c.provider)}
+                      <span class="nr-label">${escapeHtml(c.name)}</span>
+                      <button class="unpin-btn" data-hide-cloud="${escapeHtml(c.id)}" data-cloud-prov="${escapeHtml(c.provider)}" title="Убрать с боковой панели">${ICONS.close}</button>
+                    </div>`).join('')}
+                </div>` : ''}
             </div>` : ''}
 
+          <div class="nav-sep"></div>
+
+          ${tagsSectionHtml}
           <div class="nav-sep"></div>
 
           ${networkSectionHtml}
@@ -5716,16 +6640,24 @@
     return false;
   }
 
-  // Sizes belong to this directory snapshot, not the global preview or Properties
-  // scan. Selection and view changes reuse them; a new listing (including F5) does not.
+  // Concurrent cached folder-size scanner (up to 3 folders at once so one huge
+  // folder like C:\Windows never starves smaller siblings).
   let folderSizes = null;
+  const MAX_CONCURRENT_FOLDER_SIZES = 3;
+
+  function isLocalDrivePathJs(p) {
+    if (!p || !/^[a-z]:[\\/]/i.test(p)) return false;
+    const drvLetter = p.slice(0, 2).toUpperCase();
+    const drv = state.drives.find(d => String(d.letter || '').toUpperCase() === drvLetter);
+    return !drv || !drv.is_network;
+  }
 
   function canShowFolderSizes() {
     const cur = currentPath();
     if (!state.config.show_folder_sizes || !state.listing || state.loadingDir ||
-        !pathEq(cur, state.listing.path) || (state.search.trim() && state.config.search_subfolders) ||
-        !/^[a-z]:[\\/]/i.test(cur)) return false;
-    return state.drives.some(d => d.letter === cur.slice(0, 2).toUpperCase() && !d.is_network);
+        !pathEq(cur, state.listing.path) || (state.search.trim() && state.config.search_subfolders)) return false;
+    if (isTagPath(cur)) return true;
+    return isLocalDrivePathJs(cur);
   }
 
   function stopFolderSizes() {
@@ -5734,38 +6666,87 @@
     folderSizes = null;
     view.observer?.disconnect();
     clearTimeout(view.timer);
-    if (view.running) rika('cancel_folder_size').catch(() => {});
+    clearTimeout(view.sortTimer);
+    if (view.inFlight?.size) rika('cancel_folder_size').catch(() => {});
   }
 
-  function folderSizeTitle(bytes) {
-    return bytes === null ? 'Не удалось прочитать папку. F5 — повторить' : 'Размер содержимого без ссылок и точек повторного анализа';
-  }
-
-  async function measureNextFolder(view) {
-    if (view !== folderSizes || view.running || view.timer || deleteInFlight) return;
-    const path = view.visible.keys().next().value;
-    if (!path) return;
-    view.running = path;
-    let bytes;
-    try {
-      bytes = await rika('folder_size', { path });
-    } catch (err) {
-      // Keep interrupted items eligible when they come back into view.
-      if (err.message !== 'cancelled') bytes = null;
+  function normalizeFolderSizeReply(raw) {
+    if (typeof raw === 'number' && Number.isFinite(raw)) {
+      return { bytes: raw, partial: false, skipped_dirs: 0 };
     }
+    if (raw && typeof raw === 'object' && typeof raw.bytes === 'number') {
+      return {
+        bytes: raw.bytes,
+        partial: Boolean(raw.partial),
+        skipped_dirs: Number(raw.skipped_dirs) || 0
+      };
+    }
+    return { bytes: null, partial: false, skipped_dirs: 0 };
+  }
+
+  function folderSizeTitle(rec) {
+    if (!rec || rec.bytes === null) return 'Не удалось прочитать папку. F5 — повторить';
+    if (rec.partial) {
+      return `Размер без учёта защищённых подпапок (${rec.skipped_dirs}) и ссылок`;
+    }
+    return 'Размер содержимого без ссылок и точек повторного анализа';
+  }
+
+  function scheduleSizeSortIfNeeded(view) {
     if (view !== folderSizes) return;
-    view.running = null;
-    if (bytes !== undefined) {
-      view.results.set(path, bytes);
+    if ((state.activeSortBy || state.config.sort_by) !== 'size') return;
+    clearTimeout(view.sortTimer);
+    view.sortTimer = setTimeout(() => {
+      if (view !== folderSizes || state.renamingPath) return;
+      updateFileListOnly();
+    }, 260);
+  }
+
+  function pumpFolderSizeQueue(view) {
+    if (view !== folderSizes || view.timer || deleteInFlight) return;
+    while (view.inFlight.size < MAX_CONCURRENT_FOLDER_SIZES) {
+      let nextPath = null;
+      for (const path of view.visible.keys()) {
+        if (!view.results.has(path) && !view.inFlight.has(path) && isLocalDrivePathJs(path)) {
+          nextPath = path;
+          break;
+        }
+      }
+      if (!nextPath) break;
+      launchFolderSizeMeasure(view, nextPath);
+    }
+  }
+
+  async function launchFolderSizeMeasure(view, path) {
+    view.inFlight.add(path);
+    let rec = null;
+    try {
+      const raw = await rika('folder_size', { path });
+      rec = normalizeFolderSizeReply(raw);
+    } catch (err) {
+      if (err.message !== 'cancelled') {
+        rec = { bytes: null, partial: false, skipped_dirs: 0 };
+      }
+    }
+    view.inFlight.delete(path);
+    if (view !== folderSizes) return;
+    if (rec !== null) {
+      view.results.set(path, rec);
+      const listItem = state.listing?.entries?.find(e => e.path === path);
+      if (listItem && typeof rec.bytes === 'number') {
+        listItem._measuredSize = rec.bytes;
+      }
       const cell = view.visible.get(path);
       if (cell) {
-        cell.textContent = formatSize(bytes);
-        cell.title = folderSizeTitle(bytes);
+        cell.textContent = formatSize(rec.bytes);
+        cell.title = folderSizeTitle(rec);
         view.observer.unobserve(cell);
         view.visible.delete(path);
       }
+      if (state.selected.has(path)) renderStatusbar();
+      scheduleSizeSortIfNeeded(view);
     }
-    measureNextFolder(view);
+    pumpFolderSizeQueue(view);
   }
 
   function bindFolderSizes(vp) {
@@ -5774,7 +6755,12 @@
       return;
     }
     if (folderSizes?.listing !== state.listing) stopFolderSizes();
-    const view = folderSizes ||= { listing: state.listing, results: new Map(), visible: new Map() };
+    const view = folderSizes ||= {
+      listing: state.listing,
+      results: new Map(),
+      visible: new Map(),
+      inFlight: new Set()
+    };
     if (view.first === vp.firstElementChild) return;
     view.first = vp.firstElementChild;
     view.observer?.disconnect();
@@ -5786,10 +6772,9 @@
       for (const { target, isIntersecting } of records) {
         const path = target.dataset.folderSize;
         if (view.results.has(path)) {
-          // A response can arrive between replacing the list DOM and this callback.
-          const bytes = view.results.get(path);
-          target.textContent = formatSize(bytes);
-          target.title = folderSizeTitle(bytes);
+          const rec = view.results.get(path);
+          target.textContent = formatSize(rec.bytes);
+          target.title = folderSizeTitle(rec);
           observer.unobserve(target);
         } else if (isIntersecting) {
           view.visible.set(path, target);
@@ -5800,16 +6785,16 @@
       clearTimeout(view.timer);
       view.timer = setTimeout(() => {
         view.timer = null;
-        if (view.running && !view.visible.has(view.running)) {
+        if (view.inFlight.size > 0 && [...view.inFlight].every(p => !view.visible.has(p))) {
           rika('cancel_folder_size').catch(() => {});
         }
-        measureNextFolder(view);
-      }, 160);
+        pumpFolderSizeQueue(view);
+      }, 90);
     }, { root: vp });
     view.observer = observer;
     const cells = vp.querySelectorAll('[data-folder-size]');
     cells.forEach(cell => observer.observe(cell));
-    if (!cells.length && view.running) rika('cancel_folder_size').catch(() => {});
+    if (!cells.length && view.inFlight.size) rika('cancel_folder_size').catch(() => {});
   }
 
   function renderFileViewportHtml() {
@@ -5878,6 +6863,13 @@
     }
 
     if (state.dirError) {
+      if (isInTagView()) {
+        const tag = getTagById(tagIdOf(cur));
+        return `<div style="padding:64px 20px;text-align:center;color:var(--on-surface-variant)">
+          <div style="font-family:var(--font-display);font-size:15px;font-weight:700;color:var(--on-surface);margin-bottom:5px">Нет элементов с тегом «${escapeHtml(tag?.name || '')}»</div>
+          <div style="font-size:12.5px">Нажмите ПКМ по любой папке или файлу → «Теги» или перетащите их на этот тег в боковой панели.</div>
+        </div>`;
+      }
       return `<div style="padding:64px 20px;text-align:center;color:var(--on-surface-variant)">
         <div style="font-family:var(--font-display);font-size:15px;font-weight:700;color:var(--danger);margin-bottom:6px">Не удалось открыть папку</div>
         <div style="font-size:12.5px">${escapeHtml(state.dirError)}</div>
@@ -5885,6 +6877,13 @@
     }
 
     if (state.loadingDir && !state.listing) {
+      if (isInTagView()) {
+        const tag = getTagById(tagIdOf(cur));
+        return `<div style="padding:64px 20px;text-align:center;color:var(--on-surface-variant)">
+          <div style="font-family:var(--font-display);font-size:15px;font-weight:700;color:var(--on-surface);margin-bottom:5px">Нет элементов с тегом «${escapeHtml(tag?.name || '')}»</div>
+          <div style="font-size:12.5px">Нажмите ПКМ по любой папке или файлу → «Теги» или перетащите их на этот тег в боковой панели.</div>
+        </div>`;
+      }
       return `<div style="padding:64px 20px;text-align:center;color:var(--on-surface-variant)">Загрузка…</div>`;
     }
 
@@ -5967,6 +6966,13 @@
           <div style="font-size:12.5px">Удалённые файлы и папки будут отображаться здесь — их можно восстановить или удалить навсегда.</div>
         </div>`;
       }
+      if (isInTagView()) {
+        const tag = getTagById(tagIdOf(cur));
+        return `<div style="padding:64px 20px;text-align:center;color:var(--on-surface-variant)">
+          <div style="font-family:var(--font-display);font-size:15px;font-weight:700;color:var(--on-surface);margin-bottom:5px">Нет элементов с тегом «${escapeHtml(tag?.name || '')}»</div>
+          <div style="font-size:12.5px">Нажмите ПКМ по любой папке или файлу → «Теги» или перетащите их на этот тег в боковой панели.</div>
+        </div>`;
+      }
       return `<div style="padding:64px 20px;text-align:center;color:var(--on-surface-variant)">
         <div style="font-family:var(--font-display);font-size:15px;font-weight:700;color:var(--on-surface);margin-bottom:5px">Папка пуста</div>
         <div style="font-size:12.5px">Нажмите «+ Новая папка» снизу или вставьте файлы (Ctrl+V).</div>
@@ -5982,9 +6988,9 @@
     const showFolderSizes = canShowFolderSizes();
     const entrySize = (item, fallback) => {
       if (!item.is_dir) return formatSize(item.size);
-      if (!showFolderSizes) return fallback;
-      const bytes = folderSizes?.listing === state.listing ? folderSizes.results.get(item.path) : undefined;
-      if (bytes !== undefined) return `<span title="${folderSizeTitle(bytes)}">${formatSize(bytes)}</span>`;
+      if (!showFolderSizes || !isLocalDrivePathJs(item.path)) return fallback;
+      const rec = folderSizes?.listing === state.listing ? folderSizes.results.get(item.path) : undefined;
+      if (rec !== undefined) return `<span title="${escapeHtml(folderSizeTitle(rec))}">${formatSize(rec.bytes)}</span>`;
       return `<span data-folder-size="${escapeHtml(item.path)}" title="Подсчёт размера папки…">…</span>`;
     };
 
@@ -5994,6 +7000,9 @@
           const ic = iconForEntry(item);
           const sel = state.selected.has(item.path);
           const isCut = state.cutPaths.has(item.path);
+          const itemTags = tagsForPath(item.path);
+          const tagCls = itemTags.length ? ' has-tag' : '';
+          const tagStyle = itemTags.length ? ` style="--item-tag-c:${escapeHtml(tagColorCss(itemTags[0].color))}"` : '';
           const useThumb = cfg.show_thumbnails && !isGDrivePath(item.path) && !isTrashPath(item.path) && item.kind === 'image' && item.size < 12 * 1024 * 1024;
           const useVideoThumb = !useThumb && cfg.show_thumbnails && isVideoThumbEntry(item);
           const visual = useThumb
@@ -6001,12 +7010,14 @@
             : useVideoThumb
               ? renderFileVisual(ic, videoThumbUrl(item.path, 256, item.modified_ms || 0), 'file-thumb-img')
               : renderFileVisual(ic, embeddedIconUrl(item, 64));
+          const hitCls = visual.hit ? ((useThumb || useVideoThumb) ? ' has-thumb' : ' has-real-ico') : '';
           return `
-            <div class="file-tile sl ${sel ? 'selected' : ''} ${isCut ? 'cut' : ''}" data-entry-path="${escapeHtml(item.path)}">
-              <div class="tile-visual ${ic.cls}">${visual}</div>
+            <div class="file-tile sl ${sel ? 'selected' : ''} ${isCut ? 'cut' : ''}${tagCls}"${tagStyle} data-entry-path="${escapeHtml(item.path)}">
+              <div class="tile-visual ${ic.cls}${hitCls}">${visual.html}</div>
               ${state.renamingPath === item.path
                 ? `<input class="rename-input" data-rename-path="${escapeHtml(item.path)}" value="${escapeHtml(item.name)}" />`
                 : `<div class="tile-name" title="${escapeHtml(item.name)}">${escapeHtml(displayNameOf(item))}</div>`}
+              ${itemTags.length ? `<div class="tile-tag-row">${renderInlineTagsHtml(itemTags, 1)}</div>` : ''}
               <div class="tile-sub num"><span>${escapeHtml(ic.label)}</span><span>${entrySize(item, 'Папка')}</span></div>
             </div>`;
         }).join('')}</div>`;
@@ -6015,12 +7026,15 @@
       if (viewMode === 'compact') {
         return `<div class="file-compact">${list.map(item => {
           const ic = iconForEntry(item);
+          const itemTags = tagsForPath(item.path);
+          const tagCls = itemTags.length ? ' has-tag' : '';
+          const tagStyle = itemTags.length ? ` style="--item-tag-c:${escapeHtml(tagColorCss(itemTags[0].color))}"` : '';
           return `
-            <div class="compact-item sl ${state.selected.has(item.path) ? 'selected' : ''} ${state.cutPaths.has(item.path) ? 'cut' : ''}" data-entry-path="${escapeHtml(item.path)}">
+            <div class="compact-item sl ${state.selected.has(item.path) ? 'selected' : ''} ${state.cutPaths.has(item.path) ? 'cut' : ''}${tagCls}"${tagStyle} data-entry-path="${escapeHtml(item.path)}">
               ${renderFileIconBoxHtml(item, ic, 32)}
               ${state.renamingPath === item.path
                 ? `<input class="rename-input" data-rename-path="${escapeHtml(item.path)}" value="${escapeHtml(item.name)}" />`
-                : `<span class="c-name" title="${escapeHtml(item.name)}">${escapeHtml(displayNameOf(item))}</span>`}
+                : `<span class="c-name" title="${escapeHtml(item.name)}">${escapeHtml(displayNameOf(item))}</span>${itemTags.length ? renderInlineTagsHtml(itemTags, 1) : ''}`}
               <span class="c-size num">${entrySize(item, '')}</span>
             </div>`;
         }).join('')}</div>`;
@@ -6034,16 +7048,19 @@
         const pSel = idx > 0 && state.selected.has(list[idx - 1].path);
         const nSel = idx < list.length - 1 && state.selected.has(list[idx + 1].path);
         const selPos = sel ? (pSel && nSel ? 'sel-mid' : (!pSel && nSel ? 'sel-top' : (pSel && !nSel ? 'sel-bot' : ''))) : '';
+        const itemTags = tagsForPath(item.path);
+        const tagCls = itemTags.length ? ' has-tag' : '';
+        const tagVar = itemTags.length ? `;--item-tag-c:${escapeHtml(tagColorCss(itemTags[0].color))}` : '';
         let searchLoc = '';
         let searchLocTitle = '';
         if (isTrashPath(item.path) && item.original_parent) {
           searchLoc = item.original_parent;
           searchLocTitle = item.original_parent;
-        } else if (isDeepSearch && item.path) {
+        } else if ((isDeepSearch || isInTagView()) && item.path) {
           const par = parentOf(item.path);
           if (par && par.toLowerCase() !== curLower) {
             searchLocTitle = par;
-            if (cur !== '__PC__' && par.toLowerCase().startsWith(curLower)) {
+            if (cur !== '__PC__' && !isInTagView() && par.toLowerCase().startsWith(curLower)) {
               searchLoc = par.slice(cur.length).replace(/^\\+/, '');
             } else {
               searchLoc = par;
@@ -6051,12 +7068,12 @@
           }
         }
         return `
-          <div class="file-row sl ${sel ? 'selected ' + selPos : ''} ${state.cutPaths.has(item.path) ? 'cut' : ''} ${item.is_hidden ? 'hidden-file' : ''}" style="grid-template-columns:${template}" data-entry-path="${escapeHtml(item.path)}">
+          <div class="file-row sl ${sel ? 'selected ' + selPos : ''} ${state.cutPaths.has(item.path) ? 'cut' : ''} ${item.is_hidden ? 'hidden-file' : ''}${tagCls}" style="grid-template-columns:${template}${tagVar}" data-entry-path="${escapeHtml(item.path)}">
             ${renderFileIconBoxHtml(item, ic, 32)}
             <div class="f-name ${item.is_dir ? 'is-folder' : ''}">
               ${state.renamingPath === item.path
                 ? `<input class="rename-input" data-rename-path="${escapeHtml(item.path)}" value="${escapeHtml(item.name)}" />`
-                : `<span title="${escapeHtml(item.path || item.name)}">${escapeHtml(displayNameOf(item))}</span>${!item.is_dir && item.ext ? `<span class="f-badge">${escapeHtml(item.ext)}</span>` : ''}${searchLoc ? `<span class="f-search-loc" title="${escapeHtml(searchLocTitle || searchLoc)}">${escapeHtml(searchLoc)}</span>` : ''}`}
+                : `<span title="${escapeHtml(item.path || item.name)}">${escapeHtml(displayNameOf(item))}</span>${itemTags.length ? renderInlineTagsHtml(itemTags, 2) : ''}${!item.is_dir && item.ext ? `<span class="f-badge">${escapeHtml(item.ext)}</span>` : ''}${searchLoc ? `<span class="f-search-loc" title="${escapeHtml(searchLocTitle || searchLoc)}">${escapeHtml(searchLoc)}</span>` : ''}`}
             </div>
             ${cols.map(c => {
               if (c.key === 'modified') return `<div class="f-col right num">${escapeHtml(formatDateMs(item.modified_ms, item.modified_str))}</div>`;
@@ -6185,7 +7202,7 @@
         </div>`;
     }
 
-    if (searching) return '';
+    if (searching || isInTagView()) return '';
 
     return `
       <div class="floating-dock">
@@ -6318,9 +7335,13 @@
             ${prev.ext ? `<span class="meta-pill">${escapeHtml(prev.ext.toUpperCase())}</span>` : ''}
             ${prev.mode === 'text' ? `<span class="meta-pill">${prev.lines} строк${prev.truncated ? ' (фрагмент)' : ''}</span>` : ''}
           </div>
+          ${(() => {
+            const pTags = tagsForPath(prev.path);
+            return pTags.length ? `<div class="preview-tags-strip">${pTags.map(t => `<span class="f-tag-label" style="--tag-c:${escapeHtml(tagColorCss(t.color))}">${escapeHtml(t.name)}</span>`).join('')}</div>` : '';
+          })()}
           ${prev.mode === 'image' || prev.mode === 'video' ? `
             <div class="preview-folder-box">
-              <div class="preview-img-box">
+              <div class="preview-img-box" ${prev.mode === 'image' ? 'data-act="open-prev-lightbox" style="cursor:zoom-in" title="Открыть в просмотрщике"' : ''}>
                 <img class="preview-media" src="${prev.mode === 'image' ? localFileUrl(prev.path, prev.modified_ms) : videoThumbUrl(prev.path, 512, prev.modified_ms)}" decoding="async" draggable="false" alt="">
                 <div class="preview-placeholder">${ic.svg}<span>Загрузка…</span></div>
               </div>
@@ -6471,6 +7492,52 @@
     return dock.classList.contains('selection-mode') ? 'selection' : 'idle';
   }
 
+  // Fast in-place selection update (zero innerHTML rebuild, zero thumbnail flicker,
+  // zero IntersectionObserver teardown on click or arrow-key navigation!).
+  function syncSelectionDomOnly() {
+    if (clearStalePreview() && state.config.right_mode === 'preview') renderRightPaneOnly();
+    const vp = document.getElementById('fileViewport');
+    if (vp) {
+      const lists = vp.querySelectorAll('.file-list');
+      if (lists.length) {
+        lists.forEach(listEl => {
+          const rows = [...listEl.children].filter(n => n.classList.contains('file-row'));
+          for (let i = 0; i < rows.length; i++) {
+            const row = rows[i];
+            const sel = state.selected.has(row.dataset.entryPath);
+            const pSel = i > 0 && state.selected.has(rows[i - 1].dataset.entryPath);
+            const nSel = i < rows.length - 1 && state.selected.has(rows[i + 1].dataset.entryPath);
+            row.classList.toggle('selected', sel);
+            row.classList.toggle('sel-top', sel && !pSel && nSel);
+            row.classList.toggle('sel-mid', sel && pSel && nSel);
+            row.classList.toggle('sel-bot', sel && pSel && !nSel);
+          }
+        });
+      } else {
+        vp.querySelectorAll('[data-entry-path]').forEach(node => {
+          node.classList.toggle('selected', state.selected.has(node.dataset.entryPath));
+        });
+      }
+    }
+    const dockSlot = document.getElementById('floatingDockSlot');
+    let dockChanged = false;
+    if (dockSlot) {
+      const nextDockHtml = renderFloatingDockHtml();
+      if (dockSlot.dataset.lastHtml !== nextDockHtml) {
+        const prevMode = getDockModeFromDom(dockSlot);
+        dockSlot.innerHTML = nextDockHtml;
+        dockSlot.dataset.lastHtml = nextDockHtml;
+        const nextMode = getDockModeFromDom(dockSlot);
+        if (prevMode !== 'none' && prevMode === nextMode) {
+          dockSlot.querySelector('.floating-dock')?.classList.add('no-pop');
+        }
+        dockChanged = true;
+      }
+    }
+    renderStatusbar();
+    if (dockChanged) bindDockActionEvents();
+  }
+
   // Incremental File List update (ZERO full-DOM thrashing during search typing!)
   function updateFileListOnly() {
     if (clearStalePreview() && state.config.right_mode === 'preview') renderRightPaneOnly();
@@ -6518,7 +7585,11 @@
     const entries = getVisibleEntries();
     const total = cur === '__PC__' ? state.drives.length : entries.length;
     const sel = entries.filter(e => state.selected.has(e.path));
-    const selBytes = sel.reduce((s, x) => s + (x.is_dir ? 0 : x.size), 0);
+    const selBytes = sel.reduce((s, x) => {
+      if (!x.is_dir) return s + (x.size || 0);
+      const measured = effectiveItemSize(x);
+      return measured > 0 ? s + measured : s;
+    }, 0);
 
     const rightText = cur === '__PC__'
       ? `${state.drives.length} дисков · ${allCloudDrives(false).length + (state.gdriveStatus?.connected ? 1 : 0)} облаков`
@@ -6549,6 +7620,7 @@
   function bindRightPaneEvents() {
     const rp = document.getElementById('rightPane');
     if (!rp) return;
+    syncAlreadyLoadedImages(rp);
     rp.querySelectorAll('[data-rmode]').forEach(el => {
       el.onclick = () => {
         rika('cancel_properties_scan', { scope: 'preview' }).catch(() => {});
@@ -6580,7 +7652,28 @@
     rp.querySelectorAll('[data-act]').forEach(el => {
       el.onclick = async () => {
         const a = el.dataset.act;
-        if (a === 'open-prev' && state.previewData) rika('open_item', { path: state.previewData.path });
+        if (a === 'open-prev-lightbox' && state.previewData?.mode === 'image') {
+          const entry = getVisibleEntries().find(e => e.path === state.previewData.path) || {
+            path: state.previewData.path,
+            name: state.previewData.name,
+            size: state.previewData.size,
+            ext: state.previewData.ext,
+            modified_ms: state.previewData.modified_ms || 0,
+            is_dir: false
+          };
+          openPhotoLightbox(entry);
+        }
+        else if (a === 'open-prev' && state.previewData) {
+          const entry = getVisibleEntries().find(e => e.path === state.previewData.path);
+          if (entry && state.config.builtin_image_viewer !== false && isLightboxImageEntry(entry)) {
+            openPhotoLightbox(entry);
+          } else {
+            const siblings = isLightboxImageEntry(entry)
+              ? getDisplayedPhotoEntries().map(x => x.path)
+              : undefined;
+            rika('open_item', siblings ? { path: state.previewData.path, sibling_paths: siblings } : { path: state.previewData.path });
+          }
+        }
         else if (a === 'copy-prev-txt' && state.previewData) { rika('clipboard_set_text', { text: state.previewData.content }); showToast('Текст скопирован'); }
         else if (a === 'props-prev' && state.previewData) openPropertiesDialog(state.previewData.path);
         else if (a === 'props-focus') openPropertiesDialog(state.previewPath || currentPath());
@@ -6600,8 +7693,9 @@
           }
           try {
             const isMove = a === 'dual-move';
-            const res = await rika('copy_or_move', { sources, target_dir: state.dualPath, is_move: isMove });
-            showToast(`${isMove ? 'Перенесено' : 'Скопировано'} во 2-ю панель: ${res.created.length}`);
+            const res = await performCopyOrMoveWithConflicts({ sources, targetDir: state.dualPath, isMove });
+            if (!res) return;
+            showToast(formatTransferToast(isMove, (res.created || []).length, res.skipped || 0, '2-ю панель'));
             if (isMove) await refreshCurrentDir(true);
             await loadDualDir(state.dualPath);
           } catch (e) { showToast(e.message); }
@@ -7071,6 +8165,7 @@
     const btnQuickCmd = vp.querySelector('#quickCmdLaunchBtn');
     if (btnQuickCmd) btnQuickCmd.onclick = () => tryRunQuickCommand(btnQuickCmd.dataset.quickCmd || state.search, 'search', true);
 
+    syncAlreadyLoadedImages(vp);
     bindFolderSizes(vp);
 
     const btnTrashAll = vp.querySelector('#trashRestoreAllBtn');
@@ -7288,6 +8383,10 @@
               if (!dragFromGDrive && !isInTrash()) {
                 return { el: gotoEl, kind: 'trash', path: '__TRASH__', label: 'Корзину' };
               }
+            } else if (isTagPath(gp)) {
+              if (!dragFromGDrive && !isInTrash()) {
+                return { el: gotoEl, kind: 'tag', path: gp, tagId: tagIdOf(gp), label: baseNameOf(gp) };
+              }
             } else if (!dragPaths.some(dp => pathEq(dp, gp)) && !pathEq(gp, curNow)) {
               return { el: gotoEl, kind: 'folder', path: gp, label: baseNameOf(gp) };
             }
@@ -7338,6 +8437,7 @@
             let actionTxt = isCopy ? 'Копировать' : 'Переместить';
             let ghostIcon = ICONS.moveFolder;
             if (tgt?.kind === 'pin') { actionTxt = 'Закрепить в Избранном:'; ghostIcon = ICONS.pinFill; }
+            else if (tgt?.kind === 'tag') { actionTxt = 'Назначить тег:'; ghostIcon = ICONS.tag; }
             else if (tgt?.kind === 'shelf') actionTxt = 'На полку:';
             else if (tgt && dragFromGDrive && isGDrivePath(tgt.path)) actionTxt = 'Переместить в Google Диске:';
             else if (tgt && !dragFromGDrive && isGDrivePath(tgt.path)) actionTxt = 'Загрузить в Google Диск:';
@@ -7425,6 +8525,16 @@
             await doDelete(dragPaths, { permanent: Boolean(up.shiftKey) });
             return;
           }
+          if (tgt.kind === 'tag' && tgt.tagId) {
+            try {
+              const res = await rika('tags_set_items', { paths: dragPaths, tag_id: tgt.tagId, assign: true });
+              if (res?.state) state.tagsState = res.state;
+              const tag = getTagById(tgt.tagId);
+              showToast(`Тег «${tag?.name || tgt.label}» назначен (${dragPaths.length})`);
+              render();
+            } catch (err) { showToast(err.message); }
+            return;
+          }
           if (tgt.kind === 'shelf') {
             addToShelf(dragEntries);
             return;
@@ -7475,12 +8585,17 @@
             if (tgt.kind === 'dual') await loadDualDir(state.dualPath);
             return;
           }
-          // Standard local move / copy (Ctrl = copy; supports spring-opened viewport drop too!)
-          if (!dragFromGDrive && !isGDrivePath(tgt.path)) {
+          // Standard local move / copy (Ctrl = copy; supports conflict prompt & spring-opened viewport!)
+          if (!dragFromGDrive && !isGDrivePath(tgt.path) && !isTagPath(tgt.path)) {
             const isCopy = up.ctrlKey || up.metaKey;
             try {
-              const res = await rika('copy_or_move', { sources: dragPaths, target_dir: tgt.path, is_move: !isCopy });
-              showToast(`${isCopy ? 'Скопировано' : 'Перемещено'} в «${tgt.label}»: ${(res.created || []).length}`);
+              const res = await performCopyOrMoveWithConflicts({
+                sources: dragPaths,
+                targetDir: tgt.path,
+                isMove: !isCopy
+              });
+              if (!res) return;
+              showToast(formatTransferToast(!isCopy, (res.created || []).length, res.skipped || 0, tgt.label));
               if (!isCopy) state.selected.clear();
               if (!isCopy || tgt.kind === 'viewport' || pathEq(tgt.path, currentPath())) {
                 await refreshCurrentDir(true);
@@ -7512,18 +8627,22 @@
         if (e.ctrlKey || e.metaKey) {
           state.selected.has(p) ? state.selected.delete(p) : state.selected.add(p);
           state.lastSelectedPath = p;
-        } else if (e.shiftKey && state.lastSelectedPath) {
-          const i1 = entries.findIndex(x => x.path === state.lastSelectedPath);
+          state.selectionAnchorPath = p;
+        } else if (e.shiftKey && (state.selectionAnchorPath || state.lastSelectedPath)) {
+          const anchor = state.selectionAnchorPath || state.lastSelectedPath;
+          const i1 = entries.findIndex(x => x.path === anchor);
           const i2 = entries.findIndex(x => x.path === p);
           if (i1 >= 0 && i2 >= 0) {
             const [lo, hi] = i1 < i2 ? [i1, i2] : [i2, i1];
             state.selected = new Set(entries.slice(lo, hi + 1).map(x => x.path));
+            state.lastSelectedPath = p;
           }
         } else {
           state.selected = new Set([p]);
           state.lastSelectedPath = p;
+          state.selectionAnchorPath = p;
         }
-        updateFileListOnly();
+        syncSelectionDomOnly();
         loadPreviewForSelection();
       };
       el.ondblclick = e => { e.stopPropagation(); openEntry(entry); };
@@ -7904,7 +9023,7 @@
         if (a === 'back') { if (isInSettings()) exitSettingsToFiles(); else goBack(); }
         else if (a === 'forward') goForward();
         else if (a === 'up') goUp();
-        else if (a === 'refresh') refreshCurrentDir(false);
+        else if (a === 'refresh') refreshCurrentDir(false, { forceRefresh: true });
         else if (a === 'toggle-sidebar') {
           if (isInSettings()) return;
           state.config.sidebar_collapsed = !state.config.sidebar_collapsed;
@@ -7915,15 +9034,20 @@
         else if (a === 'clear-shelf') { state.shelf = []; render(); }
         else if (a === 'shelf-copy' || a === 'shelf-move') {
           const dst = currentPath();
-          if (dst === '__PC__' || dst === '__SETTINGS__' || isGDrivePath(dst)) {
+          if (dst === '__PC__' || dst === '__SETTINGS__' || isGDrivePath(dst) || isTagPath(dst)) {
             showToast('Откройте локальную папку для переноса с полки');
             return;
           }
           try {
             const isMove = a === 'shelf-move';
-            const res = await rika('copy_or_move', { sources: state.shelf.map(s => s.path), target_dir: dst, is_move: isMove });
+            const res = await performCopyOrMoveWithConflicts({
+              sources: state.shelf.map(s => s.path),
+              targetDir: dst,
+              isMove
+            });
+            if (!res) return;
             state.shelf = [];
-            showToast(`${isMove ? 'Перенесено' : 'Скопировано'} с полки: ${res.created.length}`);
+            showToast(formatTransferToast(isMove, (res.created || []).length, res.skipped || 0, null));
             await refreshCurrentDir(true);
           } catch (err) { showToast(err.message); }
         }
@@ -8172,8 +9296,22 @@
     // Sidebar controls
     bindSidebarFooterEvents();
 
-    const togNet = document.getElementById('toggleNetworkBtn');
-    if (togNet) togNet.onclick = () => { state.sidebarNetworkOpen = !state.sidebarNetworkOpen; render(); };
+    app.querySelectorAll('[data-sb-toggle-sec]').forEach(btn => {
+      btn.onclick = () => {
+        const key = btn.dataset.sbToggleSec;
+        if (!key) return;
+        const curVal = key === 'sidebar_tags_open'
+          ? Boolean(state.config[key])
+          : state.config[key] !== false;
+        state.config[key] = !curVal;
+        persistConfig();
+        render();
+      };
+    });
+    const newTagBtn = document.getElementById('openNewTagBtn');
+    if (newTagBtn) newTagBtn.onclick = () => openTagEditorModal();
+    const newTagEmpty = document.getElementById('openNewTagEmptyBtn');
+    if (newTagEmpty) newTagEmpty.onclick = () => openTagEditorModal();
 
     const connBtn = document.getElementById('openConnectModalBtn');
     if (connBtn) connBtn.onclick = () => openConnectModal('network');
@@ -8232,7 +9370,20 @@
         }
         navigateTo(el.dataset.goto);
       };
-      if (isDriveRootPath(el.dataset.goto)) {
+      if (el.dataset.goto === '__TRASH__') {
+        el.oncontextmenu = e => {
+          e.preventDefault();
+          e.stopPropagation();
+          showTrashSidebarContextMenu(e.clientX, e.clientY);
+        };
+      } else if (isTagPath(el.dataset.goto)) {
+        el.oncontextmenu = e => {
+          e.preventDefault();
+          e.stopPropagation();
+          const tag = getTagById(tagIdOf(el.dataset.goto));
+          if (tag) showTagContextMenu(tag, e.clientX, e.clientY);
+        };
+      } else if (isDriveRootPath(el.dataset.goto)) {
         el.oncontextmenu = e => {
           e.preventDefault();
           e.stopPropagation();
@@ -8441,20 +9592,36 @@
 
   const fileNavigationKeys = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End']);
 
-  // CSS auto-fill changes with the viewport, zoom and pane widths. Read the
-  // adjacent rendered row, not a guessed column count or a hovered tile's transform.
-  function adjacentFileRow(nodes, index, step) {
-    const current = nodes[index];
+  // Compute layout position relative to `#fileViewport` using offset chains so nested
+  // containers with `position: relative` work accurately and `:hover` transforms never skew it.
+  function offsetInViewport(node, vp) {
+    let top = 0;
+    let left = 0;
+    let cur = node;
+    while (cur && cur !== vp) {
+      top += cur.offsetTop || 0;
+      left += cur.offsetLeft || 0;
+      cur = cur.offsetParent;
+    }
+    return { top, left };
+  }
+
+  function adjacentFileRow(nodes, index, step, vp) {
+    const curPos = offsetInViewport(nodes[index], vp);
     let i = index + step;
-    while (nodes[i] && nodes[i].offsetTop === current.offsetTop) i += step;
+    while (nodes[i] && Math.abs(offsetInViewport(nodes[i], vp).top - curPos.top) <= 2) i += step;
     if (!nodes[i]) return index;
 
     // A group boundary or an incomplete last row may lack the current column.
-    const top = nodes[i].offsetTop;
-    const left = current.offsetLeft;
+    const rowTop = offsetInViewport(nodes[i], vp).top;
     let best = i;
-    for (; nodes[i] && nodes[i].offsetTop === top; i += step) {
-      if (Math.abs(nodes[i].offsetLeft - left) < Math.abs(nodes[best].offsetLeft - left)) best = i;
+    let bestDist = Math.abs(offsetInViewport(nodes[i], vp).left - curPos.left);
+    for (; nodes[i] && Math.abs(offsetInViewport(nodes[i], vp).top - rowTop) <= 2; i += step) {
+      const d = Math.abs(offsetInViewport(nodes[i], vp).left - curPos.left);
+      if (d < bestDist) {
+        best = i;
+        bestDist = d;
+      }
     }
     return best;
   }
@@ -8484,20 +9651,29 @@
     else if (key === 'End') nextIdx = nodes.length - 1;
     else if (curIdx < 0) nextIdx = step > 0 ? 0 : nodes.length - 1;
     else if (horizontal || list) nextIdx = Math.max(0, Math.min(nodes.length - 1, curIdx + step));
-    else nextIdx = adjacentFileRow(nodes, curIdx, step);
+    else nextIdx = adjacentFileRow(nodes, curIdx, step, vp);
 
     const nextPath = nodes[nextIdx].dataset.entryPath;
     if (extendRange && curIdx >= 0) {
-      const lo = Math.min(curIdx, nextIdx);
-      const hi = Math.max(curIdx, nextIdx);
+      let anchorIdx = state.selectionAnchorPath
+        ? nodes.findIndex(node => node.dataset.entryPath === state.selectionAnchorPath)
+        : curIdx;
+      if (anchorIdx < 0) {
+        anchorIdx = curIdx;
+        state.selectionAnchorPath = nodes[curIdx].dataset.entryPath;
+      }
+      const lo = Math.min(anchorIdx, nextIdx);
+      const hi = Math.max(anchorIdx, nextIdx);
+      state.selected = new Set();
       for (let i = lo; i <= hi; i++) state.selected.add(nodes[i].dataset.entryPath);
     } else {
       state.selected = new Set([nextPath]);
+      state.selectionAnchorPath = nextPath;
     }
     state.lastSelectedPath = nextPath;
-    updateFileListOnly();
+    syncSelectionDomOnly();
     if (state.config.right_mode === 'preview') loadPreviewForSelection();
-    vp.querySelectorAll('[data-entry-path]')[nextIdx]?.scrollIntoView({ block: 'nearest' });
+    nodes[nextIdx]?.scrollIntoView({ block: 'nearest' });
     return true;
   }
 
@@ -8519,6 +9695,42 @@
     if (key === 'BrowserForward') {
       e.preventDefault();
       handleSideNav('forward');
+      return;
+    }
+
+    if (isLightboxOpen()) {
+      if (key === 'Escape') { e.preventDefault(); closePhotoLightbox(); }
+      else if (code === 'ArrowLeft' || key === 'ArrowLeft') { e.preventDefault(); stepPhotoLightbox(-1); }
+      else if (code === 'ArrowRight' || key === 'ArrowRight' || code === 'Space' || key === ' ') { e.preventDefault(); stepPhotoLightbox(1); }
+      else if (key === '+' || key === '=' || code === 'NumpadAdd') {
+        e.preventDefault();
+        lightboxState.zoom = Math.min(6, Number((lightboxState.zoom * 1.25).toFixed(2)));
+        applyLightboxTransform();
+      }
+      else if (key === '-' || code === 'NumpadSubtract') {
+        e.preventDefault();
+        lightboxState.zoom = Math.max(0.25, Number((lightboxState.zoom / 1.25).toFixed(2)));
+        if (lightboxState.zoom <= 1) { lightboxState.panX = 0; lightboxState.panY = 0; }
+        applyLightboxTransform();
+      }
+      else if (key === '0' || code === 'Digit0' || code === 'Numpad0') {
+        e.preventDefault();
+        lightboxState.zoom = 1; lightboxState.panX = 0; lightboxState.panY = 0; lightboxState.rot = 0;
+        applyLightboxTransform();
+      }
+      else if (code === 'KeyR' || k === 'r') {
+        e.preventDefault();
+        lightboxState.rot = (lightboxState.rot + 90) % 360;
+        applyLightboxTransform();
+      }
+      else if (code === 'KeyO' || k === 'o') {
+        e.preventDefault();
+        document.getElementById('lbOpenSys')?.click();
+      }
+      else if (code === 'Delete' || key === 'Delete') {
+        e.preventDefault();
+        document.getElementById('lbDelete')?.click();
+      }
       return;
     }
 
@@ -8544,7 +9756,7 @@
     }
     if ((noMod && !e.shiftKey && (code === 'F5' || key === 'F5')) || (mod && !e.shiftKey && (code === 'KeyR' || k === 'r'))) {
       e.preventDefault();
-      refreshCurrentDir(false);
+      refreshCurrentDir(false, { forceRefresh: true });
       return;
     }
     if (mod && !e.shiftKey && (code === 'KeyL' || k === 'l') && !isInSettings()) {
@@ -8606,7 +9818,7 @@
       if (vis.length) state.lastSelectedPath = vis[vis.length - 1].path;
       updateFileListOnly();
     }
-    else if (!isInSettings() && !isInTrash() && !state.search.trim() && mod && e.shiftKey && (code === 'KeyN' || k === 'n')) {
+    else if (!isInSettings() && !isInTrash() && !isInTagView() && !state.search.trim() && mod && e.shiftKey && (code === 'KeyN' || k === 'n')) {
       e.preventDefault();
       openNewFolderModal(currentPath());
     }
@@ -8628,6 +9840,10 @@
     else if (!isInSettings() && mod && !e.shiftKey && (code === 'KeyX' || k === 'x')) {
       e.preventDefault();
       doClipboardCopy(true);
+    }
+    else if (!isInSettings() && mod && !e.shiftKey && (code === 'KeyZ' || k === 'z')) {
+      e.preventDefault();
+      doUndoLastAction();
     }
     else if (!isInSettings() && ((mod && !e.shiftKey && (code === 'KeyV' || k === 'v')) || (noMod && e.shiftKey && (code === 'Insert' || key === 'Insert')))) {
       e.preventDefault();
@@ -8795,6 +10011,13 @@
       if (data.default_fm_status) state.defaultFmStatus = { ...state.defaultFmStatus, ...data.default_fm_status };
       if (data.app_version) state.appVersion = data.app_version;
       if (data.updater_state) state.updater = { ...state.updater, ...data.updater_state };
+      if (data.tags_state && typeof data.tags_state === 'object') {
+        state.tagsState = {
+          tags: Array.isArray(data.tags_state.tags) ? data.tags_state.tags : [],
+          by_path: data.tags_state.by_path && typeof data.tags_state.by_path === 'object' ? data.tags_state.by_path : {}
+        };
+      }
+      state.undoLabel = typeof data.undo_label === 'string' && data.undo_label ? data.undo_label : null;
 
       const start = data.initial_path || '__PC__';
       state.tabs = [makeTab('tab-init', start)];

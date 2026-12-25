@@ -41,24 +41,20 @@ for (const mode of ['grid', 'compact']) {
   });
 }
 
-test('list: changing sort keeps the selected photo and previews its new neighbors', async t => {
-  const page = await openFiles(t, ['A.png', 'B.png', 'C.png'], { right_mode: 'preview' });
+test('list: changing sort keeps the selected photo and built-in lightbox follows the exact new sort order', async t => {
+  const page = await openFiles(t, ['1.png', '2.png', '3.png'], { right_mode: 'preview', builtin_image_viewer: true });
   await page.keyboard.press('ArrowDown');
   await page.keyboard.press('ArrowDown');
   await page.keyboard.press('ArrowRight');
-  assert.deepEqual(await selected(page), ['B.png']);
-  await page.click('[data-sort="modified"]'); // C B A
-  await page.keyboard.press('ArrowUp');
-  assert.deepEqual(await selected(page), ['C.png']);
-  assert.equal(await page.textContent('.preview-title'), 'C.png');
-  await page.keyboard.press('ArrowDown');
-  await page.keyboard.press('ArrowDown');
-  assert.equal(await page.textContent('.preview-title'), 'A.png');
-  const imagePath = await page.locator('.preview-img-box img').evaluate(img => new URL(img.src).searchParams.get('path'));
-  assert.equal(imagePath, 'C:\\Images\\A.png');
+  assert.deepEqual(await selected(page), ['2.png']);
+  await page.click('[data-sort="name"]'); // Descending: 3.png, 2.png, 1.png
   await page.keyboard.press('Enter');
-  await page.locator('#fileViewport [data-entry-path]').first().dblclick();
-  assert.deepEqual(await page.evaluate(() => window.opened), ['C:\\Images\\A.png', 'C:\\Images\\C.png']);
+  await page.locator('#rikaLightbox.open').waitFor();
+  assert.equal(await page.textContent('.lb-title'), '2.png');
+  await page.keyboard.press('ArrowRight');
+  assert.equal(await page.textContent('.lb-title'), '1.png'); // In descending sort, after 2 comes 1!
+  await page.keyboard.press('Escape');
+  assert.deepEqual(await selected(page), ['1.png']);
 });
 
 test('date groups: keyboard and preview follow displayed order and skip collapsed pictures', async t => {

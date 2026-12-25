@@ -11,7 +11,9 @@ mod gdrive;
 mod network;
 mod preview;
 mod shell_actions;
+mod tags;
 mod tray;
+mod undo;
 mod updater;
 mod video_thumb;
 mod win_shell;
@@ -51,6 +53,10 @@ const SVG_SANDBOX_CSP: &str = "default-src 'none'; sandbox";
 enum UserEvent {
     RpcRequest(RpcIncoming, Option<background::Operation>),
     Tray(tray::Action),
+    BackgroundOpsChanged(usize),
+    BackgroundIdleCheck(u64),
+    TagsState(Value),
+    UndoState(Option<String>),
     RpcResponse {
         id: u64,
         ok: bool,
@@ -108,6 +114,8 @@ struct BootstrapPayload {
     updater_state: updater::UpdaterState,
     default_fm_status: win_shell::DefaultFileManagerStatus,
     app_version: String,
+    tags_state: tags::TagsPublicState,
+    undo_label: Option<String>,
 }
 
 struct DirWatchState {
@@ -119,6 +127,8 @@ struct DirWatchState {
 struct SharedState {
     cfg: Arc<Mutex<config::RikaConfig>>,
     gdrive: Arc<Mutex<gdrive::GDriveAuthConfig>>,
+    tags: Arc<Mutex<tags::TagsStore>>,
+    undo: Arc<Mutex<undo::UndoStack>>,
     watch: Arc<Mutex<DirWatchState>>,
     active_dirs: Arc<Mutex<Vec<PathBuf>>>,
     updater: Arc<updater::UpdaterManager>,
@@ -126,6 +136,8 @@ struct SharedState {
     props_modal_gen: Arc<AtomicU64>,
     props_preview_gen: Arc<AtomicU64>,
     folder_size_gen: Arc<AtomicU64>,
+    media_gen: Arc<AtomicU64>,
+    folder_size_pool: Arc<rayon::ThreadPool>,
     hwnd: Arc<AtomicIsize>,
 }
 
@@ -134,6 +146,8 @@ impl Clone for SharedState {
         Self {
             cfg: Arc::clone(&self.cfg),
             gdrive: Arc::clone(&self.gdrive),
+            tags: Arc::clone(&self.tags),
+            undo: Arc::clone(&self.undo),
             watch: Arc::clone(&self.watch),
             active_dirs: Arc::clone(&self.active_dirs),
             updater: Arc::clone(&self.updater),
@@ -141,6 +155,8 @@ impl Clone for SharedState {
             props_modal_gen: Arc::clone(&self.props_modal_gen),
             props_preview_gen: Arc::clone(&self.props_preview_gen),
             folder_size_gen: Arc::clone(&self.folder_size_gen),
+            media_gen: Arc::clone(&self.media_gen),
+            folder_size_pool: Arc::clone(&self.folder_size_pool),
             hwnd: Arc::clone(&self.hwnd),
         }
     }
@@ -306,16 +322,36 @@ fn build_response(
 
 // WebView2 enters this callback on the window thread. Keep embedded resources
 // immediate, but defer disk access, Shell/COM calls and PNG encoding to workers.
-// Pass the original request through the same validation and cache paths.
+// Cancel stale per-folder /video-thumb and /file-icon requests when navigation moves on.
 fn dispatch_custom_protocol(
     media_pool: &rayon::ThreadPool,
     req: Request<Vec<u8>>,
     cfg_state: &Arc<Mutex<config::RikaConfig>>,
     active_dirs: &Arc<Mutex<Vec<PathBuf>>>,
+    media_gen: &Arc<AtomicU64>,
     reply: impl FnOnce(Response<Cow<'static, [u8]>>) + Send + 'static,
 ) {
     match req.uri().path() {
-        "/file-icon" | "/app-icon" | "/video-thumb" | "/local-file" => {
+        "/file-icon" | "/video-thumb" => {
+            let cfg = Arc::clone(cfg_state);
+            let dirs = Arc::clone(active_dirs);
+            let gen_ref = Arc::clone(media_gen);
+            let expected_gen = gen_ref.load(Ordering::Relaxed);
+            media_pool.spawn_fifo(move || {
+                if gen_ref.load(Ordering::Relaxed) != expected_gen {
+                    reply(build_response(
+                        StatusCode::NOT_FOUND,
+                        "text/plain",
+                        b"Cancelled".as_slice().into(),
+                        None,
+                        true,
+                    ));
+                    return;
+                }
+                reply(handle_custom_protocol(req, &cfg, &dirs));
+            });
+        }
+        "/app-icon" | "/local-file" => {
             let cfg = Arc::clone(cfg_state);
             let dirs = Arc::clone(active_dirs);
             media_pool.spawn_fifo(move || reply(handle_custom_protocol(req, &cfg, &dirs)));
@@ -658,14 +694,30 @@ fn handle_custom_protocol(
                 );
             }
 
+            let has_version = query.split('&').any(|kv| kv.starts_with("v="));
             match std::fs::read(&canon) {
-                Ok(bytes) => build_response(
-                    StatusCode::OK,
-                    mime,
-                    bytes.into(),
-                    if is_svg { Some(SVG_SANDBOX_CSP) } else { None },
-                    true,
-                ),
+                Ok(bytes) => {
+                    let mut builder = Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, mime)
+                        .header(
+                            header::CACHE_CONTROL,
+                            if has_version {
+                                "public, max-age=3600"
+                            } else {
+                                "no-cache"
+                            },
+                        )
+                        .header("X-Content-Type-Options", "nosniff");
+                    if is_svg {
+                        builder = builder.header("Content-Security-Policy", SVG_SANDBOX_CSP);
+                    }
+                    builder
+                        .body(bytes.into())
+                        .unwrap_or_else(|_| {
+                            Response::new(Cow::Borrowed(b"Response build error".as_slice()))
+                        })
+                }
                 Err(_) => build_response(
                     StatusCode::NOT_FOUND,
                     "text/plain",
@@ -1098,7 +1150,7 @@ fn dispatch_rpc(
     // Fast window controls on main thread
     if matches!(
         req.method.as_str(),
-        "win_drag" | "win_minimize" | "win_maximize" | "win_close"
+        "win_drag" | "win_minimize" | "win_maximize" | "win_close" | "win_to_tray"
     ) {
         let _ = proxy.send_event(UserEvent::WindowAction(req.method));
         let _ = proxy.send_event(UserEvent::RpcResponse {
@@ -1141,15 +1193,84 @@ fn dispatch_rpc(
         return;
     }
 
-    // Assign generations on the event loop: a late-starting RPC worker must not
-    // restart a cancelled scan or invalidate a newer folder's result.
-    let folder_size_ticket = if matches!(req.method.as_str(), "folder_size" | "cancel_folder_size") {
-        state
-            .folder_size_gen
-            .fetch_add(1, Ordering::SeqCst)
-            .wrapping_add(1)
-    } else {
-        0
+    // Cancel active folder-size scans only when explicitly requested (e.g. navigation / F5 / toggle off).
+    // Individual `folder_size` queries share the current generation so up to 3 folders can scan concurrently
+    // without a single huge folder (like C:\Windows) starving small siblings.
+    if req.method == "cancel_folder_size" {
+        state.folder_size_gen.fetch_add(1, Ordering::SeqCst);
+        let _ = proxy.send_event(UserEvent::RpcResponse {
+            id: req.id,
+            ok: true,
+            payload: json!(null),
+        });
+        return;
+    }
+
+    if req.method == "folder_size" {
+        let path = req.params["path"].as_str().unwrap_or("").to_string();
+        let bypass_cache = req.params["bypass_cache"].as_bool().unwrap_or(false);
+        let expected_gen = state.folder_size_gen.load(Ordering::SeqCst);
+        let gen_ref = Arc::clone(&state.folder_size_gen);
+        let req_id = req.id;
+        state.folder_size_pool.spawn(move || {
+            let res: Result<Value, String> = if is_virtual_path(&path)
+                || !Path::new(&path).is_absolute()
+                || path.starts_with(['\\', '/'])
+            {
+                Err("Размер недоступен для этой папки".into())
+            } else {
+                folder_size::measure_cached(Path::new(&path), bypass_cache, || {
+                    gen_ref.load(Ordering::Relaxed) != expected_gen
+                })
+                .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
+            };
+            let (ok, payload) = match res {
+                Ok(v) => (true, v),
+                Err(e) => (false, json!(e)),
+            };
+            let _ = proxy.send_event(UserEvent::RpcResponse {
+                id: req_id,
+                ok,
+                payload,
+            });
+        });
+        return;
+    }
+
+    let push_undo_and_notify = |state: &SharedState, proxy: &EventLoopProxy<UserEvent>, entry: undo::UndoEntry| {
+        if let Ok(mut guard) = state.undo.lock() {
+            guard.push(entry);
+            let label = guard.peek_label().map(str::to_string);
+            let _ = proxy.send_event(UserEvent::UndoState(label));
+        }
+    };
+
+    let remap_tags_and_notify = |state: &SharedState, proxy: &EventLoopProxy<UserEvent>, pairs: &[(String, String)]| {
+        if pairs.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = state.tags.lock()
+            && guard.remap_paths(pairs)
+        {
+            let _ = tags::save_tags(&guard);
+            if let Ok(val) = serde_json::to_value(guard.to_public_state()) {
+                let _ = proxy.send_event(UserEvent::TagsState(val));
+            }
+        }
+    };
+
+    let prune_tags_and_notify = |state: &SharedState, proxy: &EventLoopProxy<UserEvent>, paths: &[String]| {
+        if paths.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = state.tags.lock()
+            && guard.prune_deleted_paths(paths)
+        {
+            let _ = tags::save_tags(&guard);
+            if let Ok(val) = serde_json::to_value(guard.to_public_state()) {
+                let _ = proxy.send_event(UserEvent::TagsState(val));
+            }
+        }
     };
 
     thread::spawn(move || {
@@ -1192,6 +1313,16 @@ fn dispatch_rpc(
                     updater_state: state.updater.get_state(),
                     default_fm_status: win_shell::get_default_file_manager_status(),
                     app_version: env!("CARGO_PKG_VERSION").to_string(),
+                    tags_state: state
+                        .tags
+                        .lock()
+                        .map(|g| g.to_public_state())
+                        .unwrap_or_else(|_| tags::TagsStore::default().to_public_state()),
+                    undo_label: state
+                        .undo
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.peek_label().map(str::to_string)),
                 };
                 serde_json::to_value(payload).map_err(|e| e.to_string())
             }
@@ -1331,12 +1462,32 @@ fn dispatch_rpc(
                 let path = req.params["path"].as_str().unwrap_or("");
                 let show_hidden = req.params["show_hidden"].as_bool().unwrap_or(false);
                 let watch = req.params["watch"].as_bool().unwrap_or(true);
-                if watch {
-                    update_watcher(&state.watch, &proxy, path);
+                let force_refresh = req.params["force_refresh"].as_bool().unwrap_or(false);
+                if force_refresh {
+                    folder_size::clear_cache();
                 }
-                record_active_dir(&state.active_dirs, path);
-                fs_ops::read_directory(path, show_hidden)
-                    .and_then(|d| serde_json::to_value(d).map_err(|e| e.to_string()))
+                if let Some(tag_id) = path.strip_prefix(tags::TAG_PREFIX) {
+                    if watch {
+                        stop_watcher(&state.watch);
+                        state.media_gen.fetch_add(1, Ordering::Relaxed);
+                        state.folder_size_gen.fetch_add(1, Ordering::SeqCst);
+                    }
+                    let listing = state
+                        .tags
+                        .lock()
+                        .map_err(|_| "Ошибка блокировки тегов".to_string())
+                        .and_then(|g| g.list_entries_for_tag(tag_id));
+                    listing.and_then(|d| serde_json::to_value(d).map_err(|e| e.to_string()))
+                } else {
+                    if watch {
+                        update_watcher(&state.watch, &proxy, path);
+                        state.media_gen.fetch_add(1, Ordering::Relaxed);
+                        state.folder_size_gen.fetch_add(1, Ordering::SeqCst);
+                    }
+                    record_active_dir(&state.active_dirs, path);
+                    fs_ops::read_directory(path, show_hidden)
+                        .and_then(|d| serde_json::to_value(d).map_err(|e| e.to_string()))
+                }
             }
             "read_preview" => {
                 let path = req.params["path"].as_str().unwrap_or("");
@@ -1347,21 +1498,107 @@ fn dispatch_rpc(
                         .and_then(|p| serde_json::to_value(p).map_err(|e| e.to_string()))
                 }
             }
-            "cancel_folder_size" => Ok(json!(null)),
-            "folder_size" => {
-                let path = req.params["path"].as_str().unwrap_or("");
-                if is_virtual_path(path)
-                    || !Path::new(path).is_absolute()
-                    || path.starts_with(['\\', '/'])
-                {
-                    Err("Размер недоступен для этой папки".into())
-                } else {
-                    folder_size::measure(Path::new(path), || {
-                        state.folder_size_gen.load(Ordering::Relaxed) != folder_size_ticket
-                    })
-                    .map(|bytes| json!(bytes))
+            "tags_get_state" => state
+                .tags
+                .lock()
+                .map_err(|_| "Ошибка блокировки тегов".to_string())
+                .and_then(|g| serde_json::to_value(g.to_public_state()).map_err(|e| e.to_string())),
+            "tags_create" => (|| -> Result<Value, String> {
+                let name = req.params["name"].as_str().unwrap_or("");
+                let color = req.params["color"].as_str().unwrap_or("blue");
+                let mut guard = state
+                    .tags
+                    .lock()
+                    .map_err(|_| "Ошибка блокировки тегов".to_string())?;
+                let tag = guard.create_tag(name, color)?;
+                tags::save_tags(&guard)?;
+                let pub_state = guard.to_public_state();
+                if let Ok(v) = serde_json::to_value(&pub_state) {
+                    let _ = proxy.send_event(UserEvent::TagsState(v));
                 }
+                Ok(json!({ "tag": tag, "state": pub_state }))
+            })(),
+            "tags_update" => (|| -> Result<Value, String> {
+                let id = req.params["id"].as_str().unwrap_or("");
+                let name = req.params["name"].as_str().unwrap_or("");
+                let color = req.params["color"].as_str().unwrap_or("blue");
+                let mut guard = state
+                    .tags
+                    .lock()
+                    .map_err(|_| "Ошибка блокировки тегов".to_string())?;
+                let tag = guard.update_tag(id, name, color)?;
+                tags::save_tags(&guard)?;
+                let pub_state = guard.to_public_state();
+                if let Ok(v) = serde_json::to_value(&pub_state) {
+                    let _ = proxy.send_event(UserEvent::TagsState(v));
+                }
+                Ok(json!({ "tag": tag, "state": pub_state }))
+            })(),
+            "tags_delete" => (|| -> Result<Value, String> {
+                let id = req.params["id"].as_str().unwrap_or("");
+                let mut guard = state
+                    .tags
+                    .lock()
+                    .map_err(|_| "Ошибка блокировки тегов".to_string())?;
+                guard.delete_tag(id)?;
+                tags::save_tags(&guard)?;
+                let pub_state = guard.to_public_state();
+                if let Ok(v) = serde_json::to_value(&pub_state) {
+                    let _ = proxy.send_event(UserEvent::TagsState(v));
+                }
+                Ok(json!({ "state": pub_state }))
+            })(),
+            "tags_set_items" => (|| -> Result<Value, String> {
+                let paths: Vec<String> =
+                    serde_json::from_value(req.params["paths"].clone()).unwrap_or_default();
+                let tag_id = req.params["tag_id"].as_str().unwrap_or("");
+                let assign = req.params["assign"].as_bool().unwrap_or(true);
+                let mut guard = state
+                    .tags
+                    .lock()
+                    .map_err(|_| "Ошибка блокировки тегов".to_string())?;
+                let changed = guard.set_items_tag(&paths, tag_id, assign)?;
+                tags::save_tags(&guard)?;
+                let pub_state = guard.to_public_state();
+                if let Ok(v) = serde_json::to_value(&pub_state) {
+                    let _ = proxy.send_event(UserEvent::TagsState(v));
+                }
+                Ok(json!({ "changed": changed, "state": pub_state }))
+            })(),
+            "undo_status" => {
+                let (len, label) = state
+                    .undo
+                    .lock()
+                    .map(|g| (g.len(), g.peek_label().map(str::to_string)))
+                    .unwrap_or((0, None));
+                Ok(json!({ "count": len, "label": label }))
             }
+            "undo_last_action" => (|| -> Result<Value, String> {
+                let entry = state
+                    .undo
+                    .lock()
+                    .map_err(|_| "Ошибка блокировки истории отмены".to_string())?
+                    .pop();
+                let Some(entry) = entry else {
+                    return Err("Нечего отменять".into());
+                };
+                let next_label = state
+                    .undo
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.peek_label().map(str::to_string));
+                let _ = proxy.send_event(UserEvent::UndoState(next_label.clone()));
+
+                let outcome = undo::execute_undo(entry)?;
+                folder_size::invalidate_paths(&outcome.affected_paths);
+                remap_tags_and_notify(&state, &proxy, &outcome.tag_remaps);
+                Ok(json!({
+                    "label": outcome.label,
+                    "restored_paths": outcome.restored_paths,
+                    "affected_paths": outcome.affected_paths,
+                    "next_undo_label": next_label,
+                }))
+            })(),
             "analyze_properties" => {
                 let path = req.params["path"].as_str().unwrap_or("");
                 if is_virtual_path(path) {
@@ -1396,31 +1633,129 @@ fn dispatch_rpc(
             "create_folder" => {
                 let parent = req.params["parent"].as_str().unwrap_or("");
                 let name = req.params["name"].as_str().unwrap_or("Новая папка");
-                fs_ops::create_folder(parent, name).map(|p| json!({ "path": p }))
+                let res = fs_ops::create_folder(parent, name);
+                if let Ok(ref created) = res {
+                    folder_size::invalidate_paths(&[created.clone()]);
+                    push_undo_and_notify(
+                        &state,
+                        &proxy,
+                        undo::UndoEntry::Created {
+                            path: created.clone(),
+                            is_dir: true,
+                            label: format!("Создание папки «{}»", first_item_label(std::slice::from_ref(created))),
+                        },
+                    );
+                }
+                res.map(|p| json!({ "path": p }))
             }
             "create_file" => {
                 let parent = req.params["parent"].as_str().unwrap_or("");
                 let name = req.params["name"].as_str().unwrap_or("Новый файл.txt");
                 let content = req.params["content"].as_str().unwrap_or("");
-                fs_ops::create_file(parent, name, content).map(|p| json!({ "path": p }))
+                let res = fs_ops::create_file(parent, name, content);
+                if let Ok(ref created) = res {
+                    folder_size::invalidate_paths(&[created.clone()]);
+                    push_undo_and_notify(
+                        &state,
+                        &proxy,
+                        undo::UndoEntry::Created {
+                            path: created.clone(),
+                            is_dir: false,
+                            label: format!("Создание файла «{}»", first_item_label(std::slice::from_ref(created))),
+                        },
+                    );
+                }
+                res.map(|p| json!({ "path": p }))
             }
             "rename_item" => {
                 let old_path = req.params["path"].as_str().unwrap_or("");
                 let new_name = req.params["new_name"].as_str().unwrap_or("");
-                fs_ops::rename_item(old_path, new_name).map(|p| json!({ "path": p }))
+                let res = fs_ops::rename_item(old_path, new_name);
+                if let Ok(ref new_path) = res {
+                    let pair = vec![(old_path.to_string(), new_path.clone())];
+                    folder_size::invalidate_paths(&[old_path.to_string(), new_path.clone()]);
+                    remap_tags_and_notify(&state, &proxy, &pair);
+                    push_undo_and_notify(
+                        &state,
+                        &proxy,
+                        undo::UndoEntry::Renamed {
+                            pairs: pair,
+                            label: format!("Переименование «{new_name}»"),
+                        },
+                    );
+                }
+                res.map(|p| json!({ "path": p }))
             }
             "rename_batch" => {
                 let paths: Vec<String> =
                     serde_json::from_value(req.params["paths"].clone()).unwrap_or_default();
                 let base = req.params["base"].as_str().unwrap_or("");
-                fs_ops::rename_batch(&paths, base).map(|paths| json!({ "paths": paths }))
+                let res = fs_ops::rename_batch(&paths, base);
+                if let Ok(ref new_paths) = res {
+                    let pairs: Vec<(String, String)> = paths
+                        .iter()
+                        .zip(new_paths.iter())
+                        .map(|(old_p, new_p)| (old_p.clone(), new_p.to_string_lossy().into_owned()))
+                        .collect();
+                    let mut inv: Vec<String> = paths.clone();
+                    inv.extend(pairs.iter().map(|(_, n)| n.clone()));
+                    folder_size::invalidate_paths(&inv);
+                    remap_tags_and_notify(&state, &proxy, &pairs);
+                    push_undo_and_notify(
+                        &state,
+                        &proxy,
+                        undo::UndoEntry::Renamed {
+                            pairs,
+                            label: format!("Массовое переименование ({})", new_paths.len()),
+                        },
+                    );
+                }
+                res.map(|paths| json!({ "paths": paths }))
             }
             "delete_items" => {
                 let paths: Vec<String> =
                     serde_json::from_value(req.params["paths"].clone()).unwrap_or_default();
+                let deleted_at_sec = chrono::Utc::now().timestamp();
                 let prev_watched = prepare_for_delete(&state, &paths);
                 let res = delete_ops::delete_to_trash_checked(&paths);
                 resume_after_delete(&state, &proxy, prev_watched, &paths);
+                if let Ok(ref del_res) = res {
+                    folder_size::invalidate_paths(&paths);
+                    if del_res.deleted > 0 {
+                        let failed_set: std::collections::HashSet<String> = del_res
+                            .failed
+                            .iter()
+                            .map(|f| fs_ops::normalize_path_key_raw(Path::new(&f.path)))
+                            .chain(
+                                del_res
+                                    .needs_permanent_confirm
+                                    .iter()
+                                    .map(|p| fs_ops::normalize_path_key_raw(Path::new(p))),
+                            )
+                            .collect();
+                        let trashed_paths: Vec<String> = paths
+                            .iter()
+                            .filter(|p| !failed_set.contains(&fs_ops::normalize_path_key_raw(Path::new(p))))
+                            .cloned()
+                            .collect();
+                        if !trashed_paths.is_empty() {
+                            let label = if trashed_paths.len() == 1 {
+                                format!("Удаление «{}»", first_item_label(&trashed_paths))
+                            } else {
+                                format!("Удаление ({})", trashed_paths.len())
+                            };
+                            push_undo_and_notify(
+                                &state,
+                                &proxy,
+                                undo::UndoEntry::Trashed {
+                                    paths: trashed_paths,
+                                    deleted_at_sec,
+                                    label,
+                                },
+                            );
+                        }
+                    }
+                }
                 res.and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
             }
             "delete_items_permanent" => {
@@ -1429,13 +1764,43 @@ fn dispatch_rpc(
                 let prev_watched = prepare_for_delete(&state, &paths);
                 let res = delete_ops::delete_permanently(&paths);
                 resume_after_delete(&state, &proxy, prev_watched, &paths);
+                if let Ok(ref del_res) = res
+                    && del_res.deleted > 0
+                {
+                    folder_size::invalidate_paths(&paths);
+                    let failed_set: std::collections::HashSet<String> = del_res
+                        .failed
+                        .iter()
+                        .map(|f| fs_ops::normalize_path_key_raw(Path::new(&f.path)))
+                        .collect();
+                    let removed: Vec<String> = paths
+                        .iter()
+                        .filter(|p| !failed_set.contains(&fs_ops::normalize_path_key_raw(Path::new(p))))
+                        .cloned()
+                        .collect();
+                    prune_tags_and_notify(&state, &proxy, &removed);
+                }
                 res.and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
+            }
+            "check_transfer_conflicts" => {
+                let sources: Vec<String> =
+                    serde_json::from_value(req.params["sources"].clone()).unwrap_or_default();
+                let target_dir = req.params["target_dir"].as_str().unwrap_or("");
+                let is_move = req.params["is_move"].as_bool().unwrap_or(false);
+                fs_ops::check_transfer_conflicts(&sources, target_dir, is_move)
+                    .and_then(|list| serde_json::to_value(list).map_err(|e| e.to_string()))
             }
             "copy_or_move" => {
                 let sources: Vec<String> =
                     serde_json::from_value(req.params["sources"].clone()).unwrap_or_default();
                 let target_dir = req.params["target_dir"].as_str().unwrap_or("");
                 let is_move = req.params["is_move"].as_bool().unwrap_or(false);
+                let conflict_resolutions: std::collections::HashMap<String, fs_ops::ConflictPolicy> =
+                    serde_json::from_value(req.params["conflict_resolutions"].clone())
+                        .unwrap_or_default();
+                let default_policy: fs_ops::ConflictPolicy =
+                    serde_json::from_value(req.params["default_policy"].clone())
+                        .unwrap_or(fs_ops::ConflictPolicy::KeepBoth);
                 let title = if is_move { "Перемещение" } else { "Копирование" };
                 let kind = if is_move { "move" } else { "copy" };
                 let initial_detail = first_item_label(&sources);
@@ -1446,27 +1811,73 @@ fn dispatch_rpc(
                     &initial_detail,
                     Some(0),
                 );
-                let res = fs_ops::copy_or_move_items_with_progress(
+                let res = fs_ops::copy_or_move_items_with_policy(
                     &sources,
                     target_dir,
                     is_move,
+                    &conflict_resolutions,
+                    default_policy,
                     |tp| em.update_transfer(tp),
                 );
                 match &res {
-                    Ok(created) => {
-                        let done_txt = if created.len() == 1 {
-                            Path::new(&created[0])
+                    Ok(outcome) => {
+                        let done_txt = if outcome.created.is_empty() && outcome.skipped > 0 {
+                            format!("Пропущено: {}", outcome.skipped)
+                        } else if outcome.created.len() == 1 {
+                            Path::new(&outcome.created[0])
                                 .file_name()
                                 .map(|s| s.to_string_lossy().into_owned())
                                 .unwrap_or_else(|| "Готово".into())
                         } else {
-                            format!("Готово · {} эл.", created.len())
+                            format!("Готово · {} эл.", outcome.created.len())
                         };
                         em.finish_ok(&done_txt);
+
+                        let mut inv = sources.clone();
+                        inv.push(target_dir.to_string());
+                        inv.extend(outcome.created.iter().cloned());
+                        folder_size::invalidate_paths(&inv);
+
+                        if is_move && !outcome.moved_pairs.is_empty() {
+                            remap_tags_and_notify(&state, &proxy, &outcome.moved_pairs);
+                            let label = if outcome.moved_pairs.len() == 1 {
+                                format!("Перемещение «{}»", first_item_label(&outcome.created))
+                            } else {
+                                format!("Перемещение ({})", outcome.moved_pairs.len())
+                            };
+                            push_undo_and_notify(
+                                &state,
+                                &proxy,
+                                undo::UndoEntry::Moved {
+                                    pairs: outcome.moved_pairs.clone(),
+                                    label,
+                                },
+                            );
+                        } else if !is_move && !outcome.created.is_empty() && outcome.replaced_count == 0 {
+                            let label = if outcome.created.len() == 1 {
+                                format!("Копирование «{}»", first_item_label(&outcome.created))
+                            } else {
+                                format!("Копирование ({})", outcome.created.len())
+                            };
+                            push_undo_and_notify(
+                                &state,
+                                &proxy,
+                                undo::UndoEntry::Copied {
+                                    paths: outcome.created.clone(),
+                                    label,
+                                },
+                            );
+                        }
                     }
                     Err(e) => em.finish_err(e),
                 }
-                res.map(|created| json!({ "created": created }))
+                res.map(|outcome| {
+                    json!({
+                        "created": outcome.created,
+                        "skipped": outcome.skipped,
+                        "replaced_count": outcome.replaced_count,
+                    })
+                })
             }
             "duplicate_items" => {
                 let paths: Vec<String> =
@@ -1483,7 +1894,20 @@ fn dispatch_rpc(
                     em.update_transfer(tp);
                 });
                 match &res {
-                    Ok(created) => em.finish_ok(&format!("Создано копий: {}", created.len())),
+                    Ok(created) => {
+                        em.finish_ok(&format!("Создано копий: {}", created.len()));
+                        folder_size::invalidate_paths(created);
+                        if !created.is_empty() {
+                            push_undo_and_notify(
+                                &state,
+                                &proxy,
+                                undo::UndoEntry::Copied {
+                                    paths: created.clone(),
+                                    label: format!("Дублирование ({})", created.len()),
+                                },
+                            );
+                        }
+                    }
                     Err(e) => em.finish_err(e),
                 }
                 res.map(|created| json!({ "created": created }))
@@ -1503,8 +1927,29 @@ fn dispatch_rpc(
                 let res = fs_ops::move_to_new_folder_with_progress(&paths, parent, |tp| {
                     em.update_transfer(tp);
                 });
-                em.finish_path_result(&res);
-                res.map(|folder| json!({ "folder": folder }))
+                let folder_res = res.as_ref().map(|(f, _)| f.clone()).map_err(Clone::clone);
+                em.finish_path_result(&folder_res);
+                if let Ok((ref folder, ref moved_pairs)) = res {
+                    let mut inv = paths.clone();
+                    inv.push(folder.clone());
+                    folder_size::invalidate_paths(&inv);
+                    remap_tags_and_notify(&state, &proxy, moved_pairs);
+                    if !moved_pairs.is_empty() {
+                        push_undo_and_notify(
+                            &state,
+                            &proxy,
+                            undo::UndoEntry::MovedToNewFolder {
+                                folder: folder.clone(),
+                                pairs: moved_pairs.clone(),
+                                label: format!(
+                                    "Перемещение в «{}»",
+                                    first_item_label(std::slice::from_ref(folder))
+                                ),
+                            },
+                        );
+                    }
+                }
+                res.map(|(folder, _)| json!({ "folder": folder }))
             }
             "compress_zip" | "compress_7z" | "compress_rar" => {
                 let sources: Vec<String> =
@@ -1559,11 +2004,18 @@ fn dispatch_rpc(
                     em.update_archive(ap);
                 });
                 em.finish_path_result(&res);
+                if let Ok(ref extracted) = res {
+                    folder_size::invalidate_paths(&[extracted.clone(), path.to_string()]);
+                }
                 res.map(|p| json!({ "path": p }))
             }
             "open_item" => {
                 let path = req.params["path"].as_str().unwrap_or("");
-                win_shell::open_item(path).map(|_| json!(null))
+                let siblings: Option<Vec<String>> = req
+                    .params
+                    .get("sibling_paths")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok());
+                win_shell::open_item_with_siblings(path, siblings.as_deref()).map(|_| json!(null))
             }
             "list_open_with" => {
                 let path = req.params["path"].as_str().unwrap_or("");
@@ -1864,10 +2316,24 @@ enum CloseAction {
     Exit,
 }
 
-fn close_action(event: &Event<'_, UserEvent>, busy: bool) -> Option<CloseAction> {
+fn close_action(
+    event: &Event<'_, UserEvent>,
+    busy: bool,
+    tray_on_busy: bool,
+) -> Option<CloseAction> {
     match event {
-        // Explicit shutdown (e.g. updater restart) is not a request to hide.
+        // Explicit shutdown (e.g. updater restart or tray Exit when idle) is not a request to hide.
         Event::UserEvent(UserEvent::ExitApp) => return Some(CloseAction::Exit),
+        Event::UserEvent(UserEvent::Tray(tray::Action::ForceExit)) => {
+            return Some(if busy {
+                CloseAction::Background
+            } else {
+                CloseAction::Exit
+            });
+        }
+        Event::UserEvent(UserEvent::WindowAction(action)) if action == "win_to_tray" => {
+            return Some(CloseAction::Background);
+        }
         Event::WindowEvent {
             event: WindowEvent::CloseRequested,
             ..
@@ -1875,7 +2341,7 @@ fn close_action(event: &Event<'_, UserEvent>, busy: bool) -> Option<CloseAction>
         Event::UserEvent(UserEvent::WindowAction(action)) if action == "win_close" => {}
         _ => return None,
     }
-    Some(if busy {
+    Some(if busy && tray_on_busy {
         CloseAction::Background
     } else {
         CloseAction::Exit
@@ -1894,12 +2360,21 @@ fn main() -> wry::Result<()> {
 
     let cfg_state = Arc::new(Mutex::new(loaded_cfg));
     let gdrive_state = Arc::new(Mutex::new(loaded_gdrive));
+    let tags_state = Arc::new(Mutex::new(tags::load_tags()));
+    let undo_state = Arc::new(Mutex::new(undo::UndoStack::default()));
     let watch_state = Arc::new(Mutex::new(DirWatchState {
         watcher: None,
         watched_path: String::new(),
         generation: Arc::new(AtomicU64::new(0)),
     }));
     let active_dirs = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let folder_size_pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .thread_name(|i| format!("rika-fsize-{i}"))
+            .build()
+            .map_err(std::io::Error::other)?,
+    );
 
     let updater_proxy = proxy.clone();
     let updater_mgr = Arc::new(updater::UpdaterManager::new(Arc::new(move |st| {
@@ -1913,6 +2388,8 @@ fn main() -> wry::Result<()> {
     let shared_state = SharedState {
         cfg: Arc::clone(&cfg_state),
         gdrive: Arc::clone(&gdrive_state),
+        tags: Arc::clone(&tags_state),
+        undo: Arc::clone(&undo_state),
         watch: Arc::clone(&watch_state),
         active_dirs: Arc::clone(&active_dirs),
         updater: Arc::clone(&updater_mgr),
@@ -1920,6 +2397,8 @@ fn main() -> wry::Result<()> {
         props_modal_gen: Arc::new(AtomicU64::new(0)),
         props_preview_gen: Arc::new(AtomicU64::new(0)),
         folder_size_gen: Arc::new(AtomicU64::new(0)),
+        media_gen: Arc::new(AtomicU64::new(0)),
+        folder_size_pool,
         hwnd: Arc::new(AtomicIsize::new(0)),
     };
 
@@ -1959,7 +2438,11 @@ fn main() -> wry::Result<()> {
 
     let proto_cfg = Arc::clone(&cfg_state);
     let proto_dirs = Arc::clone(&active_dirs);
-    let operations = background::Operations::default();
+    let proto_media_gen = Arc::clone(&shared_state.media_gen);
+    let ops_proxy = proxy.clone();
+    let operations = background::Operations::with_observer(move |active_count| {
+        let _ = ops_proxy.send_event(UserEvent::BackgroundOpsChanged(active_count));
+    });
     let ipc_operations = operations.clone();
     let ipc_proxy = proxy.clone();
     let dnd_proxy = proxy.clone();
@@ -1983,9 +2466,16 @@ fn main() -> wry::Result<()> {
         .map_err(std::io::Error::other)?;
     let webview = webview_builder
         .with_asynchronous_custom_protocol("rika".into(), move |_id, request, responder| {
-            dispatch_custom_protocol(&media_pool, request, &proto_cfg, &proto_dirs, move |resp| {
-                responder.respond(resp);
-            });
+            dispatch_custom_protocol(
+                &media_pool,
+                request,
+                &proto_cfg,
+                &proto_dirs,
+                &proto_media_gen,
+                move |resp| {
+                    responder.respond(resp);
+                },
+            );
         })
         .with_ipc_handler(move |msg| {
             if let Ok(req) = serde_json::from_str::<RpcIncoming>(msg.body()) {
@@ -2065,16 +2555,40 @@ fn main() -> wry::Result<()> {
         .with_url("http://rika.localhost/")
         .build(&window)?;
 
-    let mut tray_icon = None;
+    let mut tray_icon: Option<tray::Icon> = None;
+    let mut exit_when_done = false;
+    let mut bg_idle_gen: u64 = 0;
+
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
 
-        match close_action(&event, operations.busy()) {
+        let tray_on_busy = shared_state
+            .cfg
+            .lock()
+            .map(|g| g.tray_on_close_while_busy)
+            .unwrap_or(true);
+        let active_ops = operations.count();
+
+        match close_action(&event, active_ops > 0, tray_on_busy) {
             Some(CloseAction::Background) => {
                 if tray_icon.is_none() {
-                    tray_icon = tray::Icon::add(&window, &proxy);
-                    if tray_icon.is_some() {
+                    let mut icon = tray::Icon::add(&window, &proxy, active_ops);
+                    if let Some(ref mut ic) = icon {
                         window.set_visible(false);
+                        if active_ops > 0 {
+                            ic.show_balloon(
+                                "Rika работает в фоне",
+                                "Операции продолжаются. Нажмите на иконку в трее, чтобы вернуть окно.",
+                                false,
+                            );
+                        } else {
+                            ic.show_balloon(
+                                "Rika свёрнута в трей",
+                                "Нажмите на иконку в трее, чтобы снова открыть окно.",
+                                false,
+                            );
+                        }
+                        tray_icon = icon;
                     } else {
                         // Explorer or the notification area may not be available.
                         window.set_minimized(true);
@@ -2094,6 +2608,7 @@ fn main() -> wry::Result<()> {
 
         match event {
             Event::UserEvent(UserEvent::Tray(tray::Action::Restore)) => {
+                exit_when_done = false;
                 if tray_icon.take().is_some() {
                     window.set_visible(true);
                     window.set_minimized(false);
@@ -2101,12 +2616,70 @@ fn main() -> wry::Result<()> {
                     let _ = webview.focus();
                 }
             }
+            Event::UserEvent(UserEvent::Tray(tray::Action::ToggleExitWhenDone)) => {
+                exit_when_done = !exit_when_done;
+                if let Some(ref mut icon) = tray_icon {
+                    let msg = if exit_when_done {
+                        "Rika автоматически закроется после завершения текущих операций."
+                    } else {
+                        "Автоматический выход после операций отменён."
+                    };
+                    icon.show_balloon("Rika — фоновый режим", msg, false);
+                }
+            }
             Event::UserEvent(UserEvent::Tray(tray::Action::Menu)) => {
                 if let Some(icon) = &tray_icon
-                    && let Some(action) = icon.menu(operations.busy())
+                    && let Some(action) = icon.menu(operations.busy(), exit_when_done)
                 {
                     let _ = proxy.send_event(action);
                 }
+            }
+            Event::UserEvent(UserEvent::BackgroundOpsChanged(count)) => {
+                if let Some(ref mut icon) = tray_icon {
+                    if count > 0 {
+                        bg_idle_gen = bg_idle_gen.wrapping_add(1);
+                        icon.set_tooltip(&format!("Rika — выполняется в фоне ({count})"));
+                    } else {
+                        icon.set_tooltip("Rika — операции завершены");
+                        bg_idle_gen = bg_idle_gen.wrapping_add(1);
+                        let ticket = bg_idle_gen;
+                        let idle_proxy = proxy.clone();
+                        // Debounce 1.2s so sequential batch operations (e.g. multi-archive extract)
+                        // do not trigger premature idle notifications or auto-exit between items.
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(1200));
+                            let _ = idle_proxy.send_event(UserEvent::BackgroundIdleCheck(ticket));
+                        });
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::BackgroundIdleCheck(ticket)) => {
+                if ticket == bg_idle_gen && !operations.busy() && tray_icon.is_some() {
+                    if exit_when_done {
+                        drop(tray_icon.take());
+                        stop_watcher(&shared_state.watch);
+                        network::cleanup_rclone_mounts();
+                        *control_flow = ControlFlow::Exit;
+                        return;
+                    }
+                    if let Some(ref mut icon) = tray_icon {
+                        icon.show_balloon(
+                            "Rika — готово",
+                            "Все фоновые операции завершены. Нажмите на иконку, чтобы открыть окно.",
+                            false,
+                        );
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::TagsState(val)) => {
+                let payload = val.to_string();
+                let script = format!("window.__rikaTagsUpdated && window.__rikaTagsUpdated({payload});");
+                let _ = webview.evaluate_script(&script);
+            }
+            Event::UserEvent(UserEvent::UndoState(label)) => {
+                let payload = json!({ "label": label }).to_string();
+                let script = format!("window.__rikaUndoUpdated && window.__rikaUndoUpdated({payload});");
+                let _ = webview.evaluate_script(&script);
             }
             Event::UserEvent(UserEvent::RpcRequest(req, operation)) => {
                 dispatch_rpc(req, proxy.clone(), shared_state.clone(), operation);
@@ -2240,12 +2813,15 @@ mod tests {
     #[test]
     fn ordinary_close_and_updater_exit_have_different_policies() {
         let button = Event::UserEvent(UserEvent::WindowAction("win_close".into()));
-        assert_eq!(close_action(&button, true), Some(CloseAction::Background));
-        assert_eq!(close_action(&button, false), Some(CloseAction::Exit));
+        assert_eq!(close_action(&button, true, true), Some(CloseAction::Background));
+        assert_eq!(close_action(&button, true, false), Some(CloseAction::Exit));
+        assert_eq!(close_action(&button, false, true), Some(CloseAction::Exit));
+        let to_tray = Event::UserEvent(UserEvent::WindowAction("win_to_tray".into()));
+        assert_eq!(close_action(&to_tray, false, true), Some(CloseAction::Background));
         let exit = Event::UserEvent(UserEvent::ExitApp);
-        assert_eq!(close_action(&exit, true), Some(CloseAction::Exit));
+        assert_eq!(close_action(&exit, true, true), Some(CloseAction::Exit));
         let minimize = Event::UserEvent(UserEvent::WindowAction("win_minimize".into()));
-        assert_eq!(close_action(&minimize, true), None);
+        assert_eq!(close_action(&minimize, true, true), None);
     }
 
     #[test]
@@ -2325,6 +2901,7 @@ mod tests {
     fn media_protocol_leaves_the_window_thread_and_static_assets_do_not_wait() {
         let cfg = Arc::new(Mutex::new(config::RikaConfig::default()));
         let dirs = Arc::new(Mutex::new(Vec::new()));
+        let media_gen = Arc::new(AtomicU64::new(1));
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(1)
             .build()
@@ -2336,7 +2913,7 @@ mod tests {
                 .uri(format!("http://rika.localhost{route}"))
                 .body(Vec::new())
                 .unwrap();
-            dispatch_custom_protocol(&pool, req, &cfg, &dirs, move |resp| {
+            dispatch_custom_protocol(&pool, req, &cfg, &dirs, &media_gen, move |resp| {
                 send.send((thread::current().id(), resp.status())).unwrap();
             });
             receive
@@ -2449,6 +3026,8 @@ mod tests {
         let state = SharedState {
             cfg: Arc::new(Mutex::new(config::RikaConfig::default())),
             gdrive: Arc::new(Mutex::new(gdrive::GDriveAuthConfig::default())),
+            tags: Arc::new(Mutex::new(tags::TagsStore::default())),
+            undo: Arc::new(Mutex::new(undo::UndoStack::default())),
             watch: Arc::clone(&watch),
             active_dirs: Arc::new(Mutex::new(Vec::new())),
             updater: Arc::new(updater::UpdaterManager::new(Arc::new(|_| {}))),
@@ -2456,6 +3035,10 @@ mod tests {
             props_modal_gen: Arc::new(AtomicU64::new(20)),
             props_preview_gen: Arc::new(AtomicU64::new(30)),
             folder_size_gen: Arc::new(AtomicU64::new(40)),
+            media_gen: Arc::new(AtomicU64::new(50)),
+            folder_size_pool: Arc::new(
+                rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap(),
+            ),
             hwnd: Arc::new(AtomicIsize::new(0)),
         };
 

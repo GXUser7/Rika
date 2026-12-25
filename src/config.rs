@@ -43,6 +43,12 @@ pub struct RikaConfig {
     pub sidebar_style: String,     // "modern" | "classic"
     pub sidebar_width: u32,        // 200..=420
     pub sidebar_collapsed: bool,
+    pub sidebar_pinned_open: bool,
+    pub sidebar_system_open: bool,
+    pub sidebar_cloud_open: bool,
+    pub sidebar_tags_open: bool,
+    pub sidebar_drives_open: bool,
+    pub sidebar_network_open: bool,
 
     // Background photo & glass
     pub bg_photo_path: Option<String>,
@@ -85,8 +91,10 @@ pub struct RikaConfig {
     pub show_extensions: bool,
     pub show_thumbnails: bool,
     pub show_folder_sizes: bool,
+    pub builtin_image_viewer: bool,
     pub single_click_open: bool,
     pub confirm_delete: bool,
+    pub tray_on_close_while_busy: bool,
 
     // Search
     pub search_live: bool,
@@ -133,6 +141,12 @@ impl Default for RikaConfig {
             sidebar_style: "modern".to_string(),
             sidebar_width: 256,
             sidebar_collapsed: false,
+            sidebar_pinned_open: true,
+            sidebar_system_open: true,
+            sidebar_cloud_open: true,
+            sidebar_tags_open: false,
+            sidebar_drives_open: true,
+            sidebar_network_open: true,
 
             bg_photo_path: None,
             bg_scope: "window".to_string(),
@@ -172,9 +186,11 @@ impl Default for RikaConfig {
             show_hidden: false,
             show_extensions: true,
             show_thumbnails: true,
-            show_folder_sizes: false,
+            show_folder_sizes: true,
+            builtin_image_viewer: true,
             single_click_open: false,
             confirm_delete: false,
+            tray_on_close_while_busy: true,
 
             search_live: true,
             search_subfolders: false,
@@ -711,11 +727,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn folder_size_scans_require_opt_in() {
+    fn folder_size_scans_default_on_and_can_be_disabled() {
         let legacy = parse_and_migrate_str("{}").unwrap().config;
-        assert!(!legacy.show_folder_sizes);
-        let enabled = parse_and_migrate_str(r#"{"show_folder_sizes":true}"#).unwrap().config;
-        assert!(enabled.show_folder_sizes);
+        assert!(legacy.show_folder_sizes);
+        assert!(legacy.builtin_image_viewer);
+        assert!(legacy.tray_on_close_while_busy);
+        assert!(legacy.sidebar_pinned_open);
+        assert!(legacy.sidebar_system_open);
+        assert!(legacy.sidebar_cloud_open);
+        assert!(!legacy.sidebar_tags_open);
+        assert!(legacy.sidebar_drives_open);
+        assert!(legacy.sidebar_network_open);
+        let disabled = parse_and_migrate_str(r#"{"show_folder_sizes":false,"sidebar_tags_open":true,"sidebar_cloud_open":false,"sidebar_pinned_open":false,"sidebar_system_open":false,"sidebar_drives_open":false}"#).unwrap().config;
+        assert!(!disabled.show_folder_sizes);
+        assert!(disabled.sidebar_tags_open);
+        assert!(!disabled.sidebar_cloud_open);
+        assert!(!disabled.sidebar_pinned_open);
+        assert!(!disabled.sidebar_system_open);
+        assert!(!disabled.sidebar_drives_open);
     }
 
     #[test]

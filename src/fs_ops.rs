@@ -1,6 +1,7 @@
 use chrono::{DateTime, Local};
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
@@ -10,6 +11,7 @@ use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Storage::FileSystem::{
     CALLBACK_CHUNK_FINISHED, CALLBACK_STREAM_SWITCH, CopyFileExW, GetDiskFreeSpaceExW,
     GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW, LPPROGRESS_ROUTINE_CALLBACK_REASON,
+    MOVEFILE_REPLACE_EXISTING, MoveFileExW,
 };
 
 const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
@@ -319,6 +321,85 @@ pub fn classify_kind(ext: &str) -> &'static str {
     }
 }
 
+pub fn read_entry_metadata(full: &Path) -> Option<FsEntry> {
+    let meta = fs::metadata(full).ok()?;
+    let name = full
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| full.to_string_lossy().into_owned());
+    Some(build_fs_entry(full, name, &meta))
+}
+
+fn build_fs_entry(full: &Path, name: String, meta: &fs::Metadata) -> FsEntry {
+    let attrs = meta.file_attributes();
+    let is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN) != 0;
+    let is_system = (attrs & FILE_ATTRIBUTE_SYSTEM) != 0;
+    let is_dir = meta.is_dir();
+    let ext = if is_dir {
+        String::new()
+    } else {
+        full.extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase()
+    };
+    let kind = if is_dir {
+        "folder".to_string()
+    } else {
+        classify_kind(&ext).to_string()
+    };
+    let size = if is_dir { 0 } else { meta.len() };
+
+    let (modified_ms, modified_str) = meta
+        .modified()
+        .ok()
+        .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
+        .map(|dur| {
+            let ms = dur.as_millis() as i64;
+            let dt: DateTime<Local> =
+                DateTime::from_timestamp_millis(ms).unwrap_or_default().into();
+            (ms, dt.format("%d.%m.%Y %H:%M").to_string())
+        })
+        .unwrap_or((0, String::new()));
+
+    let (created_ms, created_str) = meta
+        .created()
+        .ok()
+        .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
+        .map(|dur| {
+            let ms = dur.as_millis() as i64;
+            let dt: DateTime<Local> =
+                DateTime::from_timestamp_millis(ms).unwrap_or_default().into();
+            (ms, dt.format("%d.%m.%Y %H:%M").to_string())
+        })
+        .unwrap_or((0, String::new()));
+
+    let readonly = meta.permissions().readonly();
+    let mut attr_s = String::new();
+    if is_dir { attr_s.push('D'); }
+    if readonly { attr_s.push('R'); }
+    if is_hidden { attr_s.push('H'); }
+    if is_system { attr_s.push('S'); }
+    if (attrs & 0x20) != 0 { attr_s.push('A'); }
+    if attr_s.is_empty() { attr_s.push('—'); }
+
+    FsEntry {
+        name,
+        path: full.to_string_lossy().into_owned(),
+        is_dir,
+        ext,
+        kind,
+        size,
+        modified_ms,
+        modified_str,
+        created_ms,
+        created_str,
+        attributes_str: attr_s,
+        is_hidden,
+        readonly,
+    }
+}
+
 pub fn read_directory(path_str: &str, show_hidden: bool) -> Result<DirListing, String> {
     let path = PathBuf::from(path_str);
     if !path.exists() {
@@ -343,73 +424,9 @@ pub fn read_directory(path_str: &str, show_hidden: bool) -> Result<DirListing, S
             if !show_hidden && (is_hidden || is_system) {
                 return None;
             }
-
             let name = de.file_name().to_string_lossy().into_owned();
             let full = de.path();
-            let is_dir = meta.is_dir();
-            let ext = if is_dir {
-                String::new()
-            } else {
-                full.extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_lowercase()
-            };
-            let kind = if is_dir {
-                "folder".to_string()
-            } else {
-                classify_kind(&ext).to_string()
-            };
-            let size = if is_dir { 0 } else { meta.len() };
-
-            let (modified_ms, modified_str) = meta
-                .modified()
-                .ok()
-                .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
-                .map(|dur| {
-                    let ms = dur.as_millis() as i64;
-                    let dt: DateTime<Local> =
-                        DateTime::from_timestamp_millis(ms).unwrap_or_default().into();
-                    (ms, dt.format("%d.%m.%Y %H:%M").to_string())
-                })
-                .unwrap_or((0, String::new()));
-
-            let (created_ms, created_str) = meta
-                .created()
-                .ok()
-                .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
-                .map(|dur| {
-                    let ms = dur.as_millis() as i64;
-                    let dt: DateTime<Local> =
-                        DateTime::from_timestamp_millis(ms).unwrap_or_default().into();
-                    (ms, dt.format("%d.%m.%Y %H:%M").to_string())
-                })
-                .unwrap_or((0, String::new()));
-
-            let readonly = meta.permissions().readonly();
-            let mut attr_s = String::new();
-            if is_dir { attr_s.push('D'); }
-            if readonly { attr_s.push('R'); }
-            if is_hidden { attr_s.push('H'); }
-            if is_system { attr_s.push('S'); }
-            if (attrs & 0x20) != 0 { attr_s.push('A'); }
-            if attr_s.is_empty() { attr_s.push('—'); }
-
-            Some(FsEntry {
-                name,
-                path: full.to_string_lossy().into_owned(),
-                is_dir,
-                ext,
-                kind,
-                size,
-                modified_ms,
-                modified_str,
-                created_ms,
-                created_str,
-                attributes_str: attr_s,
-                is_hidden,
-                readonly,
-            })
+            Some(build_fs_entry(&full, name, &meta))
         })
         .collect();
 
@@ -523,86 +540,163 @@ pub fn rename_item(old_path: &str, new_name: &str) -> Result<String, String> {
     Ok(dst.to_string_lossy().into_owned())
 }
 
+/// Normalize a path string for case-insensitive Windows comparisons without touching disk.
+pub fn normalize_path_key_raw(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('/', "\\");
+    let stripped = if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s
+    };
+    let lower = stripped.to_lowercase();
+    if lower.len() > 3 {
+        lower.trim_end_matches('\\').to_string()
+    } else {
+        lower
+    }
+}
+
 /// Unlike fs::rename, never replace an existing target, even if it appeared
 /// after the preflight or while we were rolling back an earlier move.
-fn move_without_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
-    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-
-    let from = to_wide_null(&src.to_string_lossy());
-    let to = to_wide_null(&dst.to_string_lossy());
+pub fn move_item_no_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let from = to_win_wide_path(src);
+    let to = to_win_wide_path(dst);
     if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
 
-pub fn rename_batch(paths: &[String], base: &str) -> Result<Vec<PathBuf>, String> {
-    rename_batch_with(paths, base, move_without_replace)
+fn move_item_replace_existing(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if let Ok(meta) = fs::metadata(dst)
+        && meta.permissions().readonly()
+    {
+        let mut perms = meta.permissions();
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(dst, perms);
+    }
+    let from = to_win_wide_path(src);
+    let to = to_win_wide_path(dst);
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
-// The caller supplies pane order, never selection order. Plan every name
-// before moving anything; only stage sources that block another target.
-fn rename_batch_with(
-    paths: &[String],
-    base: &str,
+fn allocate_staging_tmp(parent: &Path, index: usize, reserved: &mut HashSet<String>) -> PathBuf {
+    let pid = std::process::id();
+    for attempt in 0u32..10_000 {
+        let name = if attempt == 0 {
+            format!(".rika-rename-{pid}-{index}.tmp")
+        } else {
+            format!(".rika-rename-{pid}-{index}-{attempt}.tmp")
+        };
+        let cand = parent.join(name);
+        let key = normalize_path_key_raw(&cand);
+        if !reserved.contains(&key) && fs::symlink_metadata(&cand).is_err() {
+            reserved.insert(key);
+            return cand;
+        }
+    }
+    parent.join(format!(".rika-rename-{pid}-{index}-fallback.tmp"))
+}
+
+/// Transactionally rename explicit `(old_path, new_path)` pairs within the same parent folder,
+/// using case-insensitive NTFS conflict checks, two-phase staging for swaps/case-only renames,
+/// and best-effort rollback on failure.
+pub fn rename_pairs(pairs: &[(String, String)]) -> Result<Vec<PathBuf>, String> {
+    rename_pairs_with(pairs, move_item_no_replace)
+}
+
+fn rename_pairs_with(
+    pairs: &[(String, String)],
     mut move_item: impl FnMut(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<Vec<PathBuf>, String> {
-    use std::collections::HashSet;
-    let base = validate_single_name(base)?;
-    let parent = paths
-        .first()
-        .and_then(|p| Path::new(p).parent())
-        .filter(|p| p.is_absolute() && paths.len() >= 2)
-        .ok_or("Выберите несколько элементов в одной папке")?;
-    let sources: HashSet<&Path> = paths.iter().map(Path::new).collect();
-    if sources.len() != paths.len() {
-        return Err("Повторяющийся путь в выделении".into());
+    if pairs.is_empty() {
+        return Err("Нет элементов для переименования".into());
     }
-    let mut targets = Vec::with_capacity(paths.len());
-    for (i, path) in paths.iter().enumerate() {
-        let src = Path::new(path);
-        if path.contains('\0') || src.parent() != Some(parent) || src.file_name().is_none() {
-            return Err("Выберите элементы из одной папки".into());
+    let mut source_keys: HashSet<String> = HashSet::with_capacity(pairs.len());
+    let mut target_keys: HashSet<String> = HashSet::with_capacity(pairs.len());
+    let mut planned: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(pairs.len());
+
+    for (old_s, new_s) in pairs {
+        if old_s.contains('\0') || new_s.contains('\0') {
+            return Err("Некорректный путь переименования".into());
         }
-        let meta =
-            fs::symlink_metadata(src).map_err(|e| format!("Не удалось проверить «{path}»: {e}"))?;
-        let mut name = format!("{base} ({})", i + 1);
-        if !meta.is_dir()
-            && let Some(ext) = src.extension()
+        let src = PathBuf::from(old_s);
+        let dst = PathBuf::from(new_s);
+        let (Some(src_parent), Some(dst_parent), Some(dst_name)) =
+            (src.parent(), dst.parent(), dst.file_name())
+        else {
+            return Err("Некорректный путь переименования".into());
+        };
+        if !src.is_absolute()
+            || !dst.is_absolute()
+            || normalize_path_key_raw(src_parent) != normalize_path_key_raw(dst_parent)
         {
-            name.push('.');
-            name.push_str(&ext.to_string_lossy());
+            return Err("Переименование возможно только внутри одной папки".into());
         }
-        if name.encode_utf16().count() > 255 {
-            return Err(format!("Слишком длинное имя: «{name}»"));
+        let dst_name_str = dst_name.to_string_lossy();
+        validate_single_name(&dst_name_str)?;
+        if dst_name_str.encode_utf16().count() > 255 {
+            return Err(format!("Слишком длинное имя: «{dst_name_str}»"));
         }
-        let dst = parent.join(validate_single_name(&name)?);
-        if !sources.contains(dst.as_path()) {
-            match fs::symlink_metadata(&dst) {
-                Ok(_) => return Err(format!("Элемент «{name}» уже существует")),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("Не удалось проверить «{name}»: {e}")),
-            }
+        let src_key = normalize_path_key_raw(&src);
+        let dst_key = normalize_path_key_raw(&dst);
+        if !source_keys.insert(src_key) {
+            return Err("Повторяющийся путь в выделении".into());
         }
-        targets.push(dst);
+        if !target_keys.insert(dst_key) {
+            return Err(format!("Конфликт целевых имён: «{dst_name_str}»"));
+        }
+        fs::symlink_metadata(&src)
+            .map_err(|e| format!("Не удалось проверить «{old_s}»: {e}"))?;
+        planned.push((src, dst));
     }
 
-    let target_set: HashSet<&Path> = targets.iter().map(PathBuf::as_path).collect();
+    for (_, dst) in &planned {
+        let dst_key = normalize_path_key_raw(dst);
+        if !source_keys.contains(&dst_key) {
+            match fs::symlink_metadata(dst) {
+                Ok(_) => {
+                    let name = dst
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    return Err(format!("Элемент «{name}» уже существует"));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("Не удалось проверить «{}»: {e}", dst.display())),
+            }
+        }
+    }
+
+    let mut reserved_tmp = source_keys.clone();
+    reserved_tmp.extend(target_keys.iter().cloned());
+
     let mut moves = Vec::new();
     let mut final_moves = Vec::new();
-    for (i, (path, dst)) in paths.iter().zip(&targets).enumerate() {
-        let mut src = PathBuf::from(path);
-        if &src == dst {
+    for (i, (src, dst)) in planned.iter().enumerate() {
+        if src == dst {
             continue;
         }
-        if target_set.contains(src.as_path()) {
-            let tmp = parent.join(format!(".rika-rename-{}-{i}.tmp", std::process::id()));
-            moves.push((src, tmp.clone()));
-            src = tmp;
+        let src_key = normalize_path_key_raw(src);
+        let dst_key = normalize_path_key_raw(dst);
+        // Stage whenever the source path collides (case-insensitively) with any target
+        // — including case-only renames (`photo (1).jpg` -> `Photo (1).jpg`) and cyclic swaps.
+        let mut effective_src = src.clone();
+        if src_key == dst_key || target_keys.contains(&src_key) {
+            let parent = src.parent().unwrap();
+            let tmp = allocate_staging_tmp(parent, i, &mut reserved_tmp);
+            moves.push((effective_src, tmp.clone()));
+            effective_src = tmp;
         }
-        final_moves.push((src, dst.clone()));
+        final_moves.push((effective_src, dst.clone()));
     }
     moves.extend(final_moves);
+
     for (i, (src, dst)) in moves.iter().enumerate() {
         if let Err(e) = move_item(src, dst) {
             let mut msg = format!("Не удалось переименовать «{}»: {e}", src.display());
@@ -625,7 +719,53 @@ fn rename_batch_with(
             return Err(msg);
         }
     }
-    Ok(targets)
+    Ok(planned.into_iter().map(|(_, dst)| dst).collect())
+}
+
+pub fn rename_batch(paths: &[String], base: &str) -> Result<Vec<PathBuf>, String> {
+    rename_batch_with(paths, base, move_item_no_replace)
+}
+
+// The caller supplies pane order, never selection order. Plan every name
+// before moving anything; only stage sources that block another target.
+fn rename_batch_with(
+    paths: &[String],
+    base: &str,
+    move_item: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<Vec<PathBuf>, String> {
+    let base = validate_single_name(base)?;
+    let parent = paths
+        .first()
+        .and_then(|p| Path::new(p).parent())
+        .filter(|p| p.is_absolute() && paths.len() >= 2)
+        .ok_or("Выберите несколько элементов в одной папке")?;
+    let parent_key = normalize_path_key_raw(parent);
+    let mut pairs = Vec::with_capacity(paths.len());
+    for (i, path) in paths.iter().enumerate() {
+        let src = Path::new(path);
+        let src_parent_ok = src
+            .parent()
+            .is_some_and(|p| normalize_path_key_raw(p) == parent_key);
+        if path.contains('\0') || !src_parent_ok || src.file_name().is_none() {
+            return Err("Выберите элементы из одной папки".into());
+        }
+        let meta =
+            fs::symlink_metadata(src).map_err(|e| format!("Не удалось проверить «{path}»: {e}"))?;
+        let mut name = format!("{base} ({})", i + 1);
+        if !meta.is_dir()
+            && let Some(ext) = src.extension()
+            && !ext.is_empty()
+        {
+            name.push('.');
+            name.push_str(&ext.to_string_lossy());
+        }
+        if name.encode_utf16().count() > 255 {
+            return Err(format!("Слишком длинное имя: «{name}»"));
+        }
+        let dst = parent.join(validate_single_name(&name)?);
+        pairs.push((path.clone(), dst.to_string_lossy().into_owned()));
+    }
+    rename_pairs_with(&pairs, move_item)
 }
 
 #[allow(dead_code)]
@@ -780,6 +920,15 @@ fn copy_file_with_progress<F: FnMut(TransferProgress<'_>)>(
     total_bytes: u64,
     on_progress: &mut F,
 ) -> Result<(), String> {
+    // Allow replacing a read-only destination file when overwrite is explicitly requested.
+    if let Ok(meta) = fs::metadata(dst)
+        && meta.is_file()
+        && meta.permissions().readonly()
+    {
+        let mut perms = meta.permissions();
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(dst, perms);
+    }
     let name = src
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -913,6 +1062,7 @@ fn copy_entry_to_dst<F: FnMut(TransferProgress<'_>)>(
     dst: &Path,
     fname: &str,
     is_move_label: bool,
+    remove_dst_on_err: bool,
     done_bytes: &mut u64,
     total_bytes: u64,
     on_progress: &mut F,
@@ -921,18 +1071,151 @@ fn copy_entry_to_dst<F: FnMut(TransferProgress<'_>)>(
         if let Err(e) =
             copy_dir_recursive_with_progress(src, dst, done_bytes, total_bytes, on_progress)
         {
-            let _ = fs::remove_dir_all(dst);
+            if remove_dst_on_err {
+                let _ = fs::remove_dir_all(dst);
+            }
             let verb = if is_move_label { "перенести" } else { "скопировать" };
             return Err(format!("Не удалось {verb} папку «{fname}»: {e}"));
         }
     } else if let Err(e) = copy_file_with_progress(src, dst, done_bytes, total_bytes, on_progress) {
-        let _ = fs::remove_file(dst);
+        if remove_dst_on_err {
+            let _ = fs::remove_file(dst);
+        }
         if is_move_label {
             return Err(format!("Не удалось перенести файл «{fname}»: {e}"));
         }
         return Err(e);
     }
     Ok(())
+}
+
+/// Copy a file or directory to an exact, non-existing destination path (used by Undo).
+pub fn copy_path_to_exact(src: &Path, dst: &Path) -> Result<(), String> {
+    let total = measure_path_bytes(src).max(1);
+    let mut done = 0u64;
+    let fname = src
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    copy_entry_to_dst(src, dst, &fname, true, true, &mut done, total, &mut |_| {})
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictPolicy {
+    Replace,
+    Skip,
+    KeepBoth,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TransferConflict {
+    pub source_path: String,
+    pub target_path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub source_size: u64,
+    pub source_modified_ms: i64,
+    pub source_modified_str: String,
+    pub target_size: u64,
+    pub target_modified_ms: i64,
+    pub target_modified_str: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TransferOutcome {
+    pub created: Vec<String>,
+    pub moved_pairs: Vec<(String, String)>,
+    pub skipped: usize,
+    pub replaced_count: usize,
+}
+
+fn meta_time_pair(meta: &fs::Metadata) -> (i64, String) {
+    meta.modified()
+        .ok()
+        .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
+        .map(|dur| {
+            let ms = dur.as_millis() as i64;
+            let dt: DateTime<Local> =
+                DateTime::from_timestamp_millis(ms).unwrap_or_default().into();
+            (ms, dt.format("%d.%m.%Y %H:%M").to_string())
+        })
+        .unwrap_or((0, String::new()))
+}
+
+/// Inspect `sources` -> `target_dir` before copying/moving and return all name collisions
+/// that need user confirmation (replace / skip / keep_both).
+/// Copying into the item's own parent folder is NOT reported as a conflict: it always
+/// creates a safe `" — копия"` sibling instead of offering to overwrite a file with itself.
+pub fn check_transfer_conflicts(
+    sources: &[String],
+    target_dir: &str,
+    _is_move: bool,
+) -> Result<Vec<TransferConflict>, String> {
+    let dst_root = Path::new(target_dir);
+    if !dst_root.is_dir() {
+        return Err("Целевая папка недоступна".into());
+    }
+    let dst_key = normalize_path_key(dst_root);
+    let mut conflicts = Vec::new();
+
+    for s in sources {
+        let src = Path::new(s);
+        let Ok(src_meta) = fs::metadata(src) else {
+            continue;
+        };
+        let fname = src
+            .file_name()
+            .ok_or("Некорректный путь источника")?
+            .to_string_lossy()
+            .into_owned();
+        if src_meta.is_dir() && is_same_or_subpath_ci(src, dst_root) {
+            return Err(format!("Нельзя перенести «{fname}» внутрь самой себя"));
+        }
+        if let Some(src_parent) = src.parent()
+            && normalize_path_key(src_parent) == dst_key
+        {
+            // Moving into own folder is a no-op; copying into own folder auto-creates "— копия".
+            continue;
+        }
+        let candidate = dst_root.join(&fname);
+        if let Ok(dst_meta) = fs::metadata(&candidate) {
+            if normalize_path_key(src) == normalize_path_key(&candidate) {
+                continue;
+            }
+            let (s_ms, s_str) = meta_time_pair(&src_meta);
+            let (t_ms, t_str) = meta_time_pair(&dst_meta);
+            conflicts.push(TransferConflict {
+                source_path: s.clone(),
+                target_path: candidate.to_string_lossy().into_owned(),
+                name: fname,
+                is_dir: src_meta.is_dir() || dst_meta.is_dir(),
+                source_size: if src_meta.is_dir() { 0 } else { src_meta.len() },
+                source_modified_ms: s_ms,
+                source_modified_str: s_str,
+                target_size: if dst_meta.is_dir() { 0 } else { dst_meta.len() },
+                target_modified_ms: t_ms,
+                target_modified_str: t_str,
+            });
+        }
+    }
+    Ok(conflicts)
+}
+
+fn resolve_policy_for_item(
+    src: &Path,
+    fname: &str,
+    resolutions: &HashMap<String, ConflictPolicy>,
+    default_policy: ConflictPolicy,
+) -> ConflictPolicy {
+    let key_ci = normalize_path_key_raw(src);
+    if let Some(&pol) = resolutions.get(&key_ci) {
+        return pol;
+    }
+    if let Some(&pol) = resolutions.get(&fname.to_lowercase()) {
+        return pol;
+    }
+    default_policy
 }
 
 #[allow(dead_code)]
@@ -944,20 +1227,61 @@ pub fn copy_or_move_items(
     copy_or_move_items_with_progress(sources, target_dir, is_move, |_| {})
 }
 
+#[allow(dead_code)]
 pub fn copy_or_move_items_with_progress<F: FnMut(TransferProgress<'_>)>(
     sources: &[String],
     target_dir: &str,
     is_move: bool,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<Vec<String>, String> {
+    let outcome = copy_or_move_items_with_policy(
+        sources,
+        target_dir,
+        is_move,
+        &HashMap::new(),
+        ConflictPolicy::KeepBoth,
+        on_progress,
+    )?;
+    Ok(outcome.created)
+}
+
+pub fn copy_or_move_items_with_policy<F: FnMut(TransferProgress<'_>)>(
+    sources: &[String],
+    target_dir: &str,
+    is_move: bool,
+    conflict_resolutions: &HashMap<String, ConflictPolicy>,
+    default_policy: ConflictPolicy,
+    mut on_progress: F,
+) -> Result<TransferOutcome, String> {
     let dst_root = Path::new(target_dir);
     if !dst_root.is_dir() {
         return Err("Целевая папка недоступна".into());
     }
     let dst_key = normalize_path_key(dst_root);
-    let mut created = Vec::new();
+    let mut outcome = TransferOutcome::default();
 
-    let mut valid_items: Vec<(&Path, String)> = Vec::with_capacity(sources.len());
+    // Normalize resolution keys once for case-insensitive lookup.
+    let norm_resolutions: HashMap<String, ConflictPolicy> = conflict_resolutions
+        .iter()
+        .map(|(k, &v)| {
+            let nk = if k.contains('\\') || k.contains('/') {
+                normalize_path_key_raw(Path::new(k))
+            } else {
+                k.to_lowercase()
+            };
+            (nk, v)
+        })
+        .collect();
+
+    struct PlannedTransfer<'a> {
+        src: &'a Path,
+        fname: String,
+        dst: PathBuf,
+        replacing: bool,
+        merging_dir: bool,
+    }
+
+    let mut planned: Vec<PlannedTransfer<'_>> = Vec::with_capacity(sources.len());
     for s in sources {
         let src = Path::new(s);
         if !src.exists() {
@@ -973,34 +1297,113 @@ pub fn copy_or_move_items_with_progress<F: FnMut(TransferProgress<'_>)>(
         if src.is_dir() && is_same_or_subpath_ci(src, dst_root) {
             return Err(format!("Нельзя перенести «{fname}» внутрь самой себя"));
         }
-        valid_items.push((src, fname));
+
+        let same_parent = src
+            .parent()
+            .is_some_and(|sp| normalize_path_key(sp) == dst_key);
+
+        if is_move && same_parent {
+            outcome.created.push(src.to_string_lossy().into_owned());
+            continue;
+        }
+
+        let direct_dst = dst_root.join(&fname);
+        if same_parent && !is_move {
+            // Copying into the same folder always produces a safe unique copy name.
+            let uniq = unique_target_path(dst_root, &fname);
+            planned.push(PlannedTransfer {
+                src,
+                fname,
+                dst: uniq,
+                replacing: false,
+                merging_dir: false,
+            });
+            continue;
+        }
+
+        if direct_dst.exists() {
+            if normalize_path_key(src) == normalize_path_key(&direct_dst) {
+                outcome.created.push(src.to_string_lossy().into_owned());
+                continue;
+            }
+            let policy = resolve_policy_for_item(src, &fname, &norm_resolutions, default_policy);
+            match policy {
+                ConflictPolicy::Skip => {
+                    outcome.skipped += 1;
+                    continue;
+                }
+                ConflictPolicy::KeepBoth => {
+                    let uniq = unique_target_path(dst_root, &fname);
+                    planned.push(PlannedTransfer {
+                        src,
+                        fname,
+                        dst: uniq,
+                        replacing: false,
+                        merging_dir: false,
+                    });
+                }
+                ConflictPolicy::Replace => {
+                    let src_is_dir = src.is_dir();
+                    let dst_is_dir = direct_dst.is_dir();
+                    if src_is_dir != dst_is_dir {
+                        return Err(if dst_is_dir {
+                            format!("Невозможно заменить папку файлом «{fname}»")
+                        } else {
+                            format!("Невозможно заменить файл папкой «{fname}»")
+                        });
+                    }
+                    planned.push(PlannedTransfer {
+                        src,
+                        fname,
+                        dst: direct_dst,
+                        replacing: true,
+                        merging_dir: src_is_dir && dst_is_dir,
+                    });
+                }
+            }
+        } else {
+            planned.push(PlannedTransfer {
+                src,
+                fname,
+                dst: direct_dst,
+                replacing: false,
+                merging_dir: false,
+            });
+        }
     }
 
     if is_move {
-        // Fast O(1) pass: try instant same-volume `fs::rename` BEFORE walking any directory trees.
-        let mut cross_drive: Vec<(&Path, String, PathBuf)> = Vec::new();
-        let total_items = valid_items.len().max(1) as u64;
+        // Fast O(1) pass: try instant same-volume rename BEFORE walking any directory trees.
+        let mut cross_drive: Vec<PlannedTransfer<'_>> = Vec::new();
+        let total_items = planned.len().max(1) as u64;
         let mut instant_done = 0u64;
         let mut last_renamed_name = String::new();
 
-        for (src, fname) in valid_items {
-            // Skip no-op move into the item's own parent directory
-            if let Some(src_parent) = src.parent()
-                && normalize_path_key(src_parent) == dst_key
-            {
-                created.push(src.to_string_lossy().into_owned());
-                instant_done += 1;
-                last_renamed_name = fname;
+        for item in planned {
+            if item.merging_dir {
+                // Merging two existing directories requires recursive transfer + source cleanup.
+                cross_drive.push(item);
                 continue;
             }
-
-            let dst = unique_target_path(dst_root, &fname);
-            if fs::rename(src, &dst).is_ok() {
-                created.push(dst.to_string_lossy().into_owned());
-                instant_done += 1;
-                last_renamed_name = fname;
+            let rename_res = if item.replacing {
+                move_item_replace_existing(item.src, &item.dst)
             } else {
-                cross_drive.push((src, fname, dst));
+                move_item_no_replace(item.src, &item.dst)
+            };
+            if rename_res.is_ok() {
+                let dst_s = item.dst.to_string_lossy().into_owned();
+                if item.replacing {
+                    outcome.replaced_count += 1;
+                } else {
+                    outcome
+                        .moved_pairs
+                        .push((item.src.to_string_lossy().into_owned(), dst_s.clone()));
+                }
+                outcome.created.push(dst_s);
+                instant_done += 1;
+                last_renamed_name = item.fname;
+            } else {
+                cross_drive.push(item);
             }
         }
 
@@ -1012,67 +1415,85 @@ pub fn copy_or_move_items_with_progress<F: FnMut(TransferProgress<'_>)>(
                     current_name: &last_renamed_name,
                 });
             }
-            return Ok(created);
+            return Ok(outcome);
         }
 
-        // Only walk & measure items that actually require cross-volume copy + delete.
+        // Only walk & measure items that actually require cross-volume copy or dir merge.
         let total_bytes: u64 = cross_drive
             .iter()
-            .map(|(src, _, _)| measure_path_bytes(src))
+            .map(|it| measure_path_bytes(it.src))
             .sum::<u64>()
             .max(1);
         let mut done_bytes: u64 = 0;
 
-        for (src, fname, dst) in cross_drive {
-            let dst = if dst.exists() {
-                unique_target_path(dst_root, &fname)
+        for item in cross_drive {
+            let dst = if !item.replacing && item.dst.exists() {
+                unique_target_path(dst_root, &item.fname)
             } else {
-                dst
+                item.dst
             };
             copy_entry_to_dst(
-                src,
+                item.src,
                 &dst,
-                &fname,
+                &item.fname,
                 true,
+                !item.replacing,
                 &mut done_bytes,
                 total_bytes,
                 &mut on_progress,
             )?;
-            if src.is_dir() {
-                fs::remove_dir_all(src).map_err(|e| {
-                    format!("Скопировано, но не удалось удалить исходную папку «{fname}»: {e}")
+            if item.src.is_dir() {
+                fs::remove_dir_all(item.src).map_err(|e| {
+                    format!(
+                        "Скопировано, но не удалось удалить исходную папку «{}»: {e}",
+                        item.fname
+                    )
                 })?;
             } else {
-                fs::remove_file(src).map_err(|e| {
-                    format!("Скопировано, но не удалось удалить исходный файл «{fname}»: {e}")
+                fs::remove_file(item.src).map_err(|e| {
+                    format!(
+                        "Скопировано, но не удалось удалить исходный файл «{}»: {e}",
+                        item.fname
+                    )
                 })?;
             }
-            created.push(dst.to_string_lossy().into_owned());
+            let dst_s = dst.to_string_lossy().into_owned();
+            if item.replacing {
+                outcome.replaced_count += 1;
+            } else {
+                outcome
+                    .moved_pairs
+                    .push((item.src.to_string_lossy().into_owned(), dst_s.clone()));
+            }
+            outcome.created.push(dst_s);
         }
-        return Ok(created);
+        return Ok(outcome);
     }
 
-    let total_bytes: u64 = valid_items
+    let total_bytes: u64 = planned
         .iter()
-        .map(|(src, _)| measure_path_bytes(src))
+        .map(|it| measure_path_bytes(it.src))
         .sum::<u64>()
         .max(1);
     let mut done_bytes: u64 = 0;
 
-    for (src, fname) in valid_items {
-        let dst = unique_target_path(dst_root, &fname);
+    for item in planned {
         copy_entry_to_dst(
-            src,
-            &dst,
-            &fname,
+            item.src,
+            &item.dst,
+            &item.fname,
             false,
+            !item.replacing,
             &mut done_bytes,
             total_bytes,
             &mut on_progress,
         )?;
-        created.push(dst.to_string_lossy().into_owned());
+        if item.replacing {
+            outcome.replaced_count += 1;
+        }
+        outcome.created.push(item.dst.to_string_lossy().into_owned());
     }
-    Ok(created)
+    Ok(outcome)
 }
 
 #[allow(dead_code)]
@@ -1119,6 +1540,7 @@ pub fn duplicate_items_with_progress<F: FnMut(TransferProgress<'_>)>(
             &dst,
             &fname,
             false,
+            true,
             &mut done_bytes,
             total_bytes,
             &mut on_progress,
@@ -1130,14 +1552,14 @@ pub fn duplicate_items_with_progress<F: FnMut(TransferProgress<'_>)>(
 
 #[allow(dead_code)]
 pub fn move_to_new_folder(paths: &[String], parent_dir: &str) -> Result<String, String> {
-    move_to_new_folder_with_progress(paths, parent_dir, |_| {})
+    move_to_new_folder_with_progress(paths, parent_dir, |_| {}).map(|(folder, _)| folder)
 }
 
 pub fn move_to_new_folder_with_progress<F: FnMut(TransferProgress<'_>)>(
     paths: &[String],
     parent_dir: &str,
     on_progress: F,
-) -> Result<String, String> {
+) -> Result<(String, Vec<(String, String)>), String> {
     if paths.is_empty() {
         return Err("Ничего не выбрано".into());
     }
@@ -1151,8 +1573,15 @@ pub fn move_to_new_folder_with_progress<F: FnMut(TransferProgress<'_>)>(
         format!("Подборка ({})", paths.len())
     };
     let folder = create_folder(parent_dir, &base_name)?;
-    copy_or_move_items_with_progress(paths, &folder, true, on_progress)?;
-    Ok(folder)
+    let outcome = copy_or_move_items_with_policy(
+        paths,
+        &folder,
+        true,
+        &HashMap::new(),
+        ConflictPolicy::KeepBoth,
+        on_progress,
+    )?;
+    Ok((folder, outcome.moved_pairs))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1559,6 +1988,63 @@ pub fn restore_recycle_bin(ids: &[String]) -> Result<usize, String> {
     Ok(count)
 }
 
+/// Restore recently deleted paths from Windows Recycle Bin (for `Ctrl+Z` undo).
+/// Picks the newest matching trash entry per original path and refuses to overwrite
+/// an existing file that already occupies the original path.
+pub fn restore_recent_trash_by_paths(
+    original_paths: &[String],
+    min_deleted_sec: i64,
+) -> Result<Vec<String>, String> {
+    if original_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let all = trash::os_limited::list()
+        .map_err(|e| format!("Не удалось открыть Корзину: {e}"))?;
+
+    let mut by_orig: HashMap<String, trash::TrashItem> = HashMap::new();
+    for item in all {
+        if item.time_deleted < min_deleted_sec.saturating_sub(5) {
+            continue;
+        }
+        let orig = item.original_parent.join(&item.name);
+        let key = normalize_path_key_raw(&orig);
+        match by_orig.get(&key) {
+            Some(prev) if prev.time_deleted >= item.time_deleted => {}
+            _ => {
+                by_orig.insert(key, item);
+            }
+        }
+    }
+
+    let mut to_restore: Vec<trash::TrashItem> = Vec::new();
+    let mut restored_paths: Vec<String> = Vec::new();
+    for raw in original_paths {
+        let p = Path::new(raw);
+        if p.exists() {
+            return Err(format!(
+                "Не удалось восстановить «{}»: файл с таким именем уже существует",
+                p.file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| raw.clone())
+            ));
+        }
+        let key = normalize_path_key_raw(p);
+        if let Some(item) = by_orig.remove(&key) {
+            let full = item.original_parent.join(&item.name);
+            restored_paths.push(full.to_string_lossy().into_owned());
+            to_restore.push(item);
+        }
+    }
+
+    if to_restore.is_empty() {
+        return Err("Удалённые элементы не найдены в Корзине".into());
+    }
+
+    trash::os_limited::restore_all(to_restore)
+        .map_err(|e| format!("Не удалось восстановить из Корзины: {e}"))?;
+    Ok(restored_paths)
+}
+
 pub fn purge_recycle_bin(ids: &[String]) -> Result<usize, String> {
     if ids.is_empty() {
         return Ok(0);
@@ -1633,7 +2119,7 @@ mod tests {
             if dst == occupied {
                 fs::write(dst, b"external")?;
             }
-            move_without_replace(src, dst)
+            move_item_no_replace(src, dst)
         });
         assert!(result.is_err());
         assert_eq!(fs::read(&occupied).unwrap(), b"external");
@@ -1648,6 +2134,15 @@ mod tests {
             assert_eq!(fs::read(&result[i]).unwrap(), paths[i].as_bytes());
         }
         assert!(dir.join("Кадр (4)").is_dir());
+
+        // Windows case-only batch rename must succeed instead of failing with "already exists".
+        let case_paths = [
+            dir.join("Кадр (1).JPG").to_string_lossy().into_owned(),
+            dir.join("Кадр (3).txt").to_string_lossy().into_owned(),
+        ];
+        let cased = rename_batch(&case_paths, "кадр").unwrap();
+        assert_eq!(cased[0], dir.join("кадр (1).JPG"));
+        assert_eq!(cased[1], dir.join("кадр (2).txt"));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1665,7 +2160,7 @@ mod tests {
             if moves == 4 {
                 return Err(std::io::Error::other("simulated sharing violation"));
             }
-            move_without_replace(src, dst)
+            move_item_no_replace(src, dst)
         });
         assert!(result.is_err());
         assert_eq!(fs::read(&paths[0]).unwrap(), b"A");
@@ -1676,6 +2171,105 @@ mod tests {
         assert_eq!(fs::read(&paths[0]).unwrap(), b"B");
         assert_eq!(fs::read(&paths[1]).unwrap(), b"A");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn conflict_detection_and_replace_skip_keep_both_policies() {
+        let root = std::env::temp_dir().join(format!(
+            "rika_conflict_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let s_rep = src_dir.join("rep.txt");
+        let s_skip = src_dir.join("skip.txt");
+        let s_both = src_dir.join("both.txt");
+        let s_fresh = src_dir.join("fresh.txt");
+        fs::write(&s_rep, b"NEW_REP").unwrap();
+        fs::write(&s_skip, b"NEW_SKIP").unwrap();
+        fs::write(&s_both, b"NEW_BOTH").unwrap();
+        fs::write(&s_fresh, b"FRESH").unwrap();
+
+        fs::write(dst_dir.join("rep.txt"), b"OLD_REP").unwrap();
+        fs::write(dst_dir.join("skip.txt"), b"OLD_SKIP").unwrap();
+        fs::write(dst_dir.join("both.txt"), b"OLD_BOTH").unwrap();
+
+        let sources = vec![
+            s_rep.to_string_lossy().into_owned(),
+            s_skip.to_string_lossy().into_owned(),
+            s_both.to_string_lossy().into_owned(),
+            s_fresh.to_string_lossy().into_owned(),
+        ];
+
+        // Same-folder copy must NOT report self-conflicts.
+        assert!(
+            check_transfer_conflicts(&sources, &src_dir.to_string_lossy(), false)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Cross-folder transfer detects exactly 3 conflicts.
+        let conflicts =
+            check_transfer_conflicts(&sources, &dst_dir.to_string_lossy(), true).unwrap();
+        assert_eq!(conflicts.len(), 3);
+
+        let mut policies = HashMap::new();
+        policies.insert(s_rep.to_string_lossy().into_owned(), ConflictPolicy::Replace);
+        policies.insert(s_skip.to_string_lossy().into_owned(), ConflictPolicy::Skip);
+        policies.insert(s_both.to_string_lossy().into_owned(), ConflictPolicy::KeepBoth);
+
+        let outcome = copy_or_move_items_with_policy(
+            &sources,
+            &dst_dir.to_string_lossy(),
+            true,
+            &policies,
+            ConflictPolicy::KeepBoth,
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(outcome.skipped, 1);
+        assert_eq!(outcome.replaced_count, 1);
+        assert_eq!(fs::read(dst_dir.join("rep.txt")).unwrap(), b"NEW_REP");
+        assert!(!s_rep.exists());
+        assert_eq!(fs::read(dst_dir.join("skip.txt")).unwrap(), b"OLD_SKIP");
+        assert!(s_skip.exists()); // skipped move keeps source intact!
+        assert_eq!(fs::read(dst_dir.join("both.txt")).unwrap(), b"OLD_BOTH");
+        assert_eq!(fs::read(dst_dir.join("both — копия.txt")).unwrap(), b"NEW_BOTH");
+        assert_eq!(fs::read(dst_dir.join("fresh.txt")).unwrap(), b"FRESH");
+
+        // Folder merge with Replace preserves unrelated files in target dir
+        let src_sub = src_dir.join("pack");
+        let dst_sub = dst_dir.join("pack");
+        fs::create_dir_all(&src_sub).unwrap();
+        fs::create_dir_all(&dst_sub).unwrap();
+        fs::write(src_sub.join("a.txt"), b"UPDATED").unwrap();
+        fs::write(dst_sub.join("a.txt"), b"OLD").unwrap();
+        fs::write(dst_sub.join("keep.txt"), b"KEEP").unwrap();
+
+        let mut fp = HashMap::new();
+        fp.insert(src_sub.to_string_lossy().into_owned(), ConflictPolicy::Replace);
+        copy_or_move_items_with_policy(
+            &[src_sub.to_string_lossy().into_owned()],
+            &dst_dir.to_string_lossy(),
+            true,
+            &fp,
+            ConflictPolicy::Replace,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(fs::read(dst_sub.join("a.txt")).unwrap(), b"UPDATED");
+        assert_eq!(fs::read(dst_sub.join("keep.txt")).unwrap(), b"KEEP");
+        assert!(!src_sub.exists());
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

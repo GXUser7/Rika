@@ -64,8 +64,12 @@
     return typeof p === 'string' && (p === '__TRASH__' || p.startsWith('__TRASH__::'));
   }
 
+  function isTagPath(p) {
+    return typeof p === 'string' && p.startsWith('__TAG__::');
+  }
+
   function isSpecialPath(p) {
-    return p === '__PC__' || p === '__TRASH__' || p === '__SETTINGS__' || p === '__RICO_BG__';
+    return p === '__PC__' || p === '__TRASH__' || p === '__SETTINGS__' || p === '__RICO_BG__' || isTagPath(p);
   }
 
   function normPath(p) {
@@ -700,13 +704,25 @@
         }
       }
 
-      // 4. Sidebar `[data-goto]` (Trash + folders + drives + cloud)
+      // 4. Sidebar `[data-goto]` (Trash + Tags + folders + drives + cloud)
       const gotoEl = hit.closest('[data-goto]');
       if (gotoEl && gotoEl.dataset.goto !== '__PC__' && gotoEl.dataset.goto !== '__SETTINGS__') {
         const gp = gotoEl.dataset.goto;
         if (gp === '__TRASH__') {
           if (!fromGDrive && !isTrashPath(originPath)) {
             return { el: gotoEl, kind: 'trash', path: '__TRASH__', label: 'Корзину' };
+          }
+          return null;
+        }
+        if (isTagPath(gp)) {
+          if (!fromGDrive && !isTrashPath(originPath)) {
+            return {
+              el: gotoEl,
+              kind: 'tag',
+              path: gp,
+              tagId: gp.slice('__TAG__::'.length),
+              label: extractLabelFromEl(gotoEl, gp)
+            };
           }
           return null;
         }

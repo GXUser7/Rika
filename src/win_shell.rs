@@ -95,9 +95,17 @@ fn resolve_open_working_dir(path: &str) -> Option<String> {
         .map(|par| par.to_string_lossy().into_owned())
 }
 
+#[allow(dead_code)]
 pub fn open_item(path: &str) -> Result<(), String> {
+    open_item_with_siblings(path, None)
+}
+
+pub fn open_item_with_siblings(
+    path: &str,
+    sibling_paths: Option<&[String]>,
+) -> Result<(), String> {
     let _com = ComGuard::init_sta();
-    if try_open_photo_in_windows_photos(path) {
+    if try_open_photo_in_windows_photos(path, sibling_paths) {
         return Ok(());
     }
     open_item_shell_execute(path)
@@ -641,7 +649,56 @@ fn shell_execute_uri(uri: &str) -> bool {
     (res as isize) > 32
 }
 
-fn try_open_photo_in_windows_photos(path: &str) -> bool {
+fn order_sibling_images_preserving_order(
+    siblings: &[String],
+    target: &Path,
+    max_items: usize,
+) -> Vec<PathBuf> {
+    let cap = max_items.max(1);
+    let target_key = target.to_string_lossy().to_ascii_lowercase();
+    let mut seen = std::collections::HashSet::with_capacity(siblings.len() + 1);
+    let mut list = Vec::with_capacity(siblings.len() + 1);
+
+    for raw in siblings {
+        let Some(norm) = normalize_photo_path_for_viewer(raw) else {
+            continue;
+        };
+        let p = PathBuf::from(&norm);
+        if photo_extension_for_path(&norm).is_none() || !p.is_file() {
+            continue;
+        }
+        let key = norm.to_ascii_lowercase();
+        if seen.insert(key) {
+            list.push(p);
+        }
+    }
+    if seen.insert(target_key.clone()) {
+        list.insert(0, target.to_path_buf());
+    }
+
+    let target_idx = list
+        .iter()
+        .position(|p| p.to_string_lossy().to_ascii_lowercase() == target_key)
+        .unwrap_or(0);
+
+    let mut windowed = if list.len() > cap {
+        let half = cap / 2;
+        let max_start = list.len() - cap;
+        let start = target_idx.saturating_sub(half).min(max_start);
+        list[start..start + cap].to_vec()
+    } else {
+        list
+    };
+
+    let rot_idx = windowed
+        .iter()
+        .position(|p| p.to_string_lossy().to_ascii_lowercase() == target_key)
+        .unwrap_or(0);
+    windowed.rotate_left(rot_idx);
+    windowed
+}
+
+fn try_open_photo_in_windows_photos(path: &str, sibling_paths: Option<&[String]>) -> bool {
     let Some(ext_dot) = photo_extension_for_path(path) else {
         return false;
     };
@@ -672,8 +729,13 @@ fn try_open_photo_in_windows_photos(path: &str) -> bool {
     }
 
     // Legacy Windows 10 AppContainer UWP Photos:
-    // Pass naturally-ordered sibling images (clicked image first) via `ActivateForFile`.
-    let siblings = collect_sibling_images_in_folder(target_path, MAX_PHOTOS_SIBLING_ITEMS);
+    // Prefer caller's pane-sorted sibling order when provided; fall back to natural folder order.
+    let siblings = match sibling_paths {
+        Some(list) if !list.is_empty() => {
+            order_sibling_images_preserving_order(list, target_path, MAX_PHOTOS_SIBLING_ITEMS)
+        }
+        _ => collect_sibling_images_in_folder(target_path, MAX_PHOTOS_SIBLING_ITEMS),
+    };
     if siblings.len() > 1 && activate_photos_for_files(&handler.aumid, &siblings) {
         return true;
     }
@@ -4027,11 +4089,12 @@ mod tests {
     fn test_photo_launch_fallback_guards() {
         // Non-images, URLs, missing files, and directories with image-like names must return false
         // so `open_item` cleanly falls back to `ShellExecuteW`.
-        assert!(!try_open_photo_in_windows_photos(""));
-        assert!(!try_open_photo_in_windows_photos("https://example.com/a.png"));
-        assert!(!try_open_photo_in_windows_photos(r"C:\Windows\win.ini"));
+        assert!(!try_open_photo_in_windows_photos("", None));
+        assert!(!try_open_photo_in_windows_photos("https://example.com/a.png", None));
+        assert!(!try_open_photo_in_windows_photos(r"C:\Windows\win.ini", None));
         assert!(!try_open_photo_in_windows_photos(
-            r"C:\__rika_nonexistent_photo_12345__.png"
+            r"C:\__rika_nonexistent_photo_12345__.png",
+            None,
         ));
 
         let fake_dir = std::env::temp_dir().join(format!(
@@ -4039,8 +4102,32 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&fake_dir);
-        assert!(!try_open_photo_in_windows_photos(&fake_dir.to_string_lossy()));
+        assert!(!try_open_photo_in_windows_photos(&fake_dir.to_string_lossy(), None));
         let _ = std::fs::remove_dir_all(&fake_dir);
+    }
+
+    #[test]
+    fn test_sibling_order_preserving_custom_sort() {
+        let dir = std::env::temp_dir().join(format!("rika_photo_sort_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p3 = dir.join("3.png");
+        let p2 = dir.join("2.png");
+        let p1 = dir.join("1.png");
+        for p in [&p3, &p2, &p1] {
+            std::fs::write(p, b"png").unwrap();
+        }
+        // Custom descending sort: [3.png, 2.png, 1.png]; clicking 2.png -> next is 1.png, then 3.png.
+        let ordered = order_sibling_images_preserving_order(
+            &[
+                p3.to_string_lossy().into_owned(),
+                p2.to_string_lossy().into_owned(),
+                p1.to_string_lossy().into_owned(),
+            ],
+            &p2,
+            16,
+        );
+        assert_eq!(ordered, vec![p2.clone(), p1.clone(), p3.clone()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(all(target_os = "windows", not(target_env = "msvc"), target_arch = "x86_64"))]
